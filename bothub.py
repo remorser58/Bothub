@@ -1,0 +1,306 @@
+"""Bot Hub. One explicit destination, one durable request, no inference fallback."""
+import argparse
+from contextlib import ExitStack, contextmanager
+import fcntl
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import stat
+import sys
+import threading
+import time
+
+from core import PRODUCTS, NAMES, ROLES, FINAL, Hub, Routes, Problem, require
+from providers import _read_json, _secret
+from protocol import rpc, check, peer_spec
+from web import Endpoint, LIMIT
+
+
+DEFAULTS = {
+    "duet":{"enabled":True,"port":8087,"key_file":"~/.duetomation/owner.key"},
+    "muse":{"enabled":True,"port":8089,"key_file":"~/.musemation/owner.key"},
+    "dots":{"enabled":False,"socket":"~/.subdots/c.sock","agent":"bothub-worker",
+            "dot":"REV","project":"bothub"},
+    "gemini":{"enabled":False,"port":8083,"model":"gemini-web",
+              "key_file":"~/.bothub/gemini.key","timeout":120},
+    "edges":[], "dispatch_cap_5h":25, "chat_wait":30
+}
+
+
+def home_dir():
+    return Path(os.environ.get("BOTHUB_HOME") or "~/.bothub").expanduser().absolute()
+
+
+def ports():
+    values=[int(os.getenv(k,n)) for k,n in (("BOTHUB_PORT","8091"),("BOTHUB_PEER_PORT","8092"))]
+    require(all(1<=p<=65535 for p in values) and len(set(values))==2,"invalid_ports")
+    return values
+
+
+def validate(path, directory=False):
+    st=path.lstat()
+    ok=stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink==1
+    require(ok and st.st_uid==os.getuid() and not st.st_mode & 0o077, "unsafe_file_permissions")
+
+
+@contextmanager
+def exclusive(home):
+    validate(home,True)
+    with os.fdopen(os.open(home/"hub.lock",os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600),"w") as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Problem(409,"already_running") from None
+        yield
+
+
+def load(home):
+    validate(home, True)
+    path=home/"config.json"
+    validate(path)
+    data=_read_json(path.read_bytes())
+    require(data.keys()==DEFAULTS.keys(),"config_fields")
+    for target in PRODUCTS:
+        obj=data[target]
+        require(type(obj) is dict and type(obj.get("enabled")) is bool,"invalid_route")
+        require(obj.keys()<=DEFAULTS[target].keys() | ({"account"} if target=="gemini" else set()),
+                "invalid_options")
+        if obj["enabled"]:
+            require(DEFAULTS[target].keys()<=obj.keys(),"incomplete_config")
+    edges=data["edges"]
+    allowed={x+">"+y for x in PRODUCTS for y in PRODUCTS if x!=y}
+    require(type(edges) is list and all(type(e) is str and e in allowed for e in edges),
+            "invalid_peer_route")
+    cap,wait=data["dispatch_cap_5h"],data["chat_wait"]
+    require(type(cap) is int and 1<=cap<=10000 and type(wait) is int and 0<=wait<=600,
+            "invalid_limits")
+    tokens={}
+    for name in ("owner",*PRODUCTS):
+        p=home/(name+".key")
+        validate(p)
+        k=_secret(p)
+        require(re.fullmatch(r"[a-zA-Z0-9_-]{43}",k) and k not in tokens.values(),"invalid_key")
+        tokens[name]=k
+    backends=Routes(data)
+    return Hub(home/"ledger.sqlite3",backends,edges,cap),tokens,wait
+
+
+def init(home):
+    home.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with exclusive(home):
+        db=home/"ledger.sqlite3"
+        if not db.exists():
+            require(not any((home/name).exists() for name in
+                    ["config.json",*(n+".key" for n in ("owner",*PRODUCTS))]),"missing_ledger")
+            Hub(db,Routes(DEFAULTS),create=True)
+            with (home/"config.json").open("x") as f:
+                json.dump(DEFAULTS,f,indent=2)
+                f.write("\n")
+            for name in ("owner",*PRODUCTS):
+                with (home/(name+".key")).open("x") as fp:
+                    fp.write(secrets.token_urlsafe(32)+"\n")
+        load(home)
+        return {"ready":True,"home":str(home)}
+
+
+def doctor(home):
+    hub,_,_=load(home)
+    checks={}
+    for name,cfg in hub.routes.settings.items():
+        if name not in PRODUCTS:
+            continue
+        if not cfg["enabled"]:
+            checks[name]={"state":"disabled"}
+        elif name not in ("duet","muse"):
+            checks[name]=hub.routes.backends.probe(name)
+        else:
+            try:
+                binding=hub.routes.precheck(name,"none")
+                checks[name]={"state":"ready","check":"owner_api_only"}
+                if name=="duet":
+                    checks[name]["billing"]=binding.split(":")[1]
+            except Problem as exc:
+                checks[name]={"state":"blocked","error":exc.code}
+    return checks
+
+
+def start(home,host):
+    owner_port,peer_port=ports()
+    if host:
+        peer_spec(host)
+    with exclusive(home),ExitStack() as stack:
+        hub,auth,chat_wait=load(home)
+        owner=stack.enter_context(Endpoint(owner_port,hub,{"owner":auth["owner"]},True,chat_wait=chat_wait))
+        services=[owner]
+        if hub.edges:
+            peers={name:auth[name] for name in PRODUCTS if any(e.startswith(name+">") for e in hub.edges)}
+            services.append(stack.enter_context(Endpoint(peer_port,hub,peers,False,host)))
+        hub.recover()
+        workers=[threading.Thread(target=hub.run,args=(m,),name=m,daemon=True) for m in PRODUCTS]
+        for srv in services:
+            reader=threading.Thread(target=srv.serve_forever,daemon=True)
+            reader.start()
+            stack.callback(srv.shutdown)
+        for t in workers:
+            t.start()
+        print(json.dumps({"listening":[s.server_address for s in services]}),flush=True)
+        try:
+            while all(t.is_alive() for t in workers):
+                time.sleep(.5)
+            raise Problem(503,"dispatcher_stopped")
+        finally:
+            hub.stop.set()
+            for event in hub.wake.values():
+                event.set()
+            hub.notify()
+            for t in workers:
+                t.join(.25)
+
+
+def send(home,user,path,body=None,key=None,wait=0):
+    port=ports()[0 if user=="owner" else 1]
+    token=_secret(home/(user+".key"))
+    require(re.fullmatch("[a-zA-Z0-9_-]{43}",token),"unsafe_token")
+    headers={"Authorization":"Bearer "+token, "Content-Type":"application/json","Host":f"127.0.0.1:{port}"}
+    if key is not None:
+        require(isinstance(key,str) and re.fullmatch("[a-zA-Z0-9._:-]{1,96}",key),"invalid_idempotency_key")
+        headers["Idempotency-Key"]=key
+    conn=http.client.HTTPConnection("127.0.0.1",port,timeout=wait+12)
+    try:
+        conn.request("GET" if body is None else "POST",path,body=None if body is None else
+                     json.dumps(body,ensure_ascii=False,allow_nan=False).encode(),headers=headers)
+        response=conn.getresponse()
+        raw=response.read(LIMIT+1)
+        require(len(raw)<=LIMIT and token.encode() not in raw,"bad_response",502)
+        result=_read_json(raw)
+        if response.status not in (200,201):
+            code=result.get("error",{}).get("code")
+            raise Problem(response.status,code if isinstance(code,str) and
+                          re.fullmatch("[a-z0-9_]{1,80}",code) else "upstream_error")
+        return result
+    except (OSError,ValueError,http.client.HTTPException,RecursionError,TypeError,AttributeError):
+        raise Problem(503,"connection_or_reply_unconfirmed") from None
+    finally:
+        conn.close()
+
+
+def call(home,user,name,args):
+    check(name,args)
+    wait=args.get("wait",0)
+    if user!="owner":
+        return send(home,user,"/peer/"+name,args,wait=wait)
+    if name=="hub_delegate":
+        task=args.copy()
+        key=task.pop("key")
+        return send(home,user,"/v1/jobs",task,key)
+    if name=="hub_status":
+        return send(home,user,"/v1/quota")
+    path="/v1/jobs/"+args["id"]
+    if name=="hub_cancel":
+        return send(home,user,path+"/cancel",{})
+    return send(home,user,path+"?wait="+str(wait),wait=wait)
+
+
+def stdio(home,user):
+    while raw:=sys.stdin.buffer.readline(LIMIT+1):
+        try:
+            if len(raw)>LIMIT:
+                while raw and not raw.endswith(b"\n"):
+                    raw=sys.stdin.buffer.readline(LIMIT+1)
+                raise ValueError
+            request=_read_json(raw)
+            answer=rpc(request,lambda name,args:call(home,user,name,args))
+        except (ValueError,RecursionError,UnicodeError):
+            answer={"jsonrpc":"2.0","id":None,"error":{"code":-32700,"message":"Parse error"}}
+        except (OSError,TypeError):
+            answer={"jsonrpc":"2.0","id":None,"error":{"code":-32603,"message":"Local configuration"}}
+        if answer is not None:
+            print(json.dumps(answer,ensure_ascii=True,separators=(",",":")),flush=True)
+
+
+def main():
+    os.umask(0o077)
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--as-peer",choices=PRODUCTS)
+    cmds=ap.add_subparsers(dest="cmd",required=True)
+    for c in ("init","status","omp","mcp","doctor"):
+        cmds.add_parser(c)
+    cmds.add_parser("peer-spec").add_argument("host")
+    cmds.add_parser("serve").add_argument("--public-host")
+    for c in ("pause","resume"):
+        cmds.add_parser(c).add_argument("model",choices=PRODUCTS)
+    for c in ("submit","ask"):
+        sub=cmds.add_parser(c)
+        sub.add_argument("model",choices=NAMES)
+        sub.add_argument("prompt",help="Use - for stdin")
+        sub.add_argument("--key",required=True)
+        sub.add_argument("--role",choices=ROLES,default="worker")
+        sub.add_argument("--ttl-seconds",type=int,default=3600)
+        sub.add_argument("--workspace",choices=("none","read","write"),default="none")
+        if c=="ask":
+            sub.add_argument("--wait",type=int,default=90)
+    get=cmds.add_parser("get")
+    get.add_argument("id")
+    get.add_argument("--wait",type=int,default=0)
+    cmds.add_parser("cancel").add_argument("id")
+    args=vars(ap.parse_args())
+    cmd,user=args.pop("cmd"),args.pop("as_peer") or "owner"
+    home=home_dir()
+    if user!="owner" and cmd in ("init","serve","pause","resume","doctor"):
+        raise Problem(403,"owner_only")
+    if cmd=="init":
+        return init(home)
+    if cmd=="doctor":
+        return doctor(home)
+    if cmd=="serve":
+        return start(home,args["public_host"])
+    if cmd=="mcp":
+        return stdio(home,user)
+    if cmd=="peer-spec":
+        return peer_spec(args["host"])
+    if cmd=="omp":
+        a,b=ports()
+        return {"mcpServers":{"bothub":{"command":sys.executable,
+                 "args":["-B",str(Path(__file__).resolve())]+
+                  (["--as-peer",user] if user!="owner" else [])+["mcp"],
+                 "env":{"BOTHUB_HOME":str(home),"BOTHUB_PORT":str(a),"BOTHUB_PEER_PORT":str(b)}}}}
+    if cmd in ("pause","resume"):
+        return send(home,user,"/v1/quota/"+args["model"]+"/"+cmd,{})
+    if cmd in ("status","get","cancel"):
+        return call(home,user,{"status":"hub_status","get":"hub_result","cancel":"hub_cancel"}[cmd],args)
+    wait=args.pop("wait",0)
+    require(0<=wait<=3600)
+    if args["prompt"]=="-":
+        args["prompt"]=sys.stdin.buffer.read(32769).decode()
+    item=call(home,user,"hub_delegate",args)
+    deadline=time.monotonic()+wait
+    while cmd=="ask" and item["state"] not in FINAL:
+        left=int(deadline-time.monotonic()+.999)
+        if left<=0:
+            break
+        item=call(home,user,"hub_result",{"id":item["id"],"wait":min(left,25)})
+    return item
+
+
+if __name__=="__main__":
+    def stop(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM,stop)
+    try:
+        result=main()
+        if result is not None:
+            print(json.dumps(result,ensure_ascii=False,indent=2))
+            if result.get("state") in FINAL-{"completed"}:
+                sys.exit(2)
+    except Problem as exc:
+        print(json.dumps({"error":exc.code}),file=sys.stderr)
+        sys.exit(1)
+    except (OSError,ValueError,KeyError,TypeError,RecursionError):
+        print('{"error":"invalid_or_unavailable_local_config"}',file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        pass
