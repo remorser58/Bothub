@@ -3,10 +3,13 @@
 Callers run Python in isolated mode with a fresh, empty -X pycache_prefix.
 As with the launcher, the local account and its Git credential helper are trusted.
 """
+import functools
+import grp
 import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import stat
 import subprocess
@@ -21,9 +24,26 @@ class SourceError(RuntimeError):
     """Safe to display without Git's potentially sensitive diagnostic text."""
 
 
+@functools.lru_cache(maxsize=None)
+def _alone(gid, uid):
+    """Whether the group holds this account and nobody else, like the per-user groups Linux hands out.
+
+    A clone made under the usual Linux umask of 002 is writable by such a group. OpenSSH on Debian
+    accepts the same case and no other.
+    """
+    try:
+        listed = set(grp.getgrgid(gid).gr_mem)
+        name = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return False
+    primary = {user.pw_uid for user in pwd.getpwall() if user.pw_gid == gid}
+    return listed <= {name} and primary <= {uid} and bool(listed or primary)
+
+
 def _trusted(st, directory=False):
     kind = stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink == 1
-    if not kind or st.st_uid != os.getuid() or st.st_mode & 0o022:
+    if (not kind or st.st_uid != os.getuid() or st.st_mode & 0o002
+            or st.st_mode & 0o020 and not _alone(st.st_gid, st.st_uid)):
         raise SourceError("본인 소유의 원본 경로와 파일을 사용하고 그룹·기타 쓰기 권한을 제거하세요.")
 
 

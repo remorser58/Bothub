@@ -1,10 +1,12 @@
 """Only local fixtures and a mocked Git CLI. No provider code is imported."""
+import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -109,7 +111,7 @@ class Sources(unittest.TestCase):
             link.unlink()
         self.git.assert_not_called()
 
-    def test_extra_modules_and_write_permissions(self):
+    def test_extra_modules_block_the_checkout(self):
         dest = self.make("Musemation")
         for name in ["extra.py", "server.pyc", "os.so", "ssl"]:
             path = dest / name
@@ -117,12 +119,45 @@ class Sources(unittest.TestCase):
             with self.assertRaises(SourceError):
                 resolve_sources(self.root, ["muse"])
             path.rmdir() if path.is_dir() else path.unlink()
+
+    @contextlib.contextmanager
+    def group(self, gid, primary, listed):
+        """Pin who is in a group: the accounts whose primary group it is and the names it lists."""
+        users = [SimpleNamespace(pw_name=f"u{uid}", pw_uid=uid, pw_gid=gid) for uid in primary]
+        found = {"return_value": SimpleNamespace(gr_mem=listed)} if listed is not None else {"side_effect": KeyError}
+        sources._alone.cache_clear()
+        try:
+            with patch.object(sources.grp, "getgrgid", **found), \
+                    patch.object(sources.pwd, "getpwuid", return_value=SimpleNamespace(pw_name="me")), \
+                    patch.object(sources.pwd, "getpwall", return_value=users):
+                yield
+        finally:
+            sources._alone.cache_clear()
+
+    def test_group_write_is_trusted_only_when_the_group_is_this_account_alone(self):
+        dest = self.make("Musemation")
+        me, guest = os.getuid(), os.getuid() + 1
+        cases = (  # mode bit, accounts whose primary group it is, names listed in it, trusted
+            (0o020, [me], [], True),          # the per-user group of a Linux account
+            (0o020, [], ["me"], True),        # a group that lists this account and nobody else
+            (0o020, [me, guest], [], False),  # also another account's primary group
+            (0o020, [me], ["guest"], False),  # another account is listed
+            (0o020, [], [], False),           # a group of nobody
+            (0o020, [me], None, False),       # a group the system does not know
+            (0o002, [me], [], False),         # anyone may write
+        )
         for path in (self.root, dest, dest / "server.py"):
             mode = path.stat().st_mode
-            path.chmod(mode | 0o020)
-            with self.assertRaises(SourceError):
-                resolve_sources(self.root, ["muse"])
-            path.chmod(mode)
+            for bit, primary, listed, trusted in cases:
+                path.chmod(mode | bit)
+                with self.subTest(path=path.name, bit=oct(bit), primary=primary, listed=listed), \
+                        self.group(path.stat().st_gid, primary, listed):
+                    if trusted:
+                        self.assertEqual(resolve_sources(self.root, ["muse"]), {"muse": dest})
+                    else:
+                        with self.assertRaises(SourceError):
+                            resolve_sources(self.root, ["muse"])
+                path.chmod(mode)
 
     def test_only_fetch_missing_verify_and_reuse(self):
         duet = self.make("Duetomation")
