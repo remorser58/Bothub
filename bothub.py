@@ -241,6 +241,10 @@ def main():
         cmds.add_parser(c)
     from onboarding import arguments
     arguments(cmds)
+    import discord_bridge
+    discord_bridge.register(cmds)
+    usage=cmds.add_parser("duet-usage",help="Duet의 두 사용량 한도를 로컬에서 확인합니다.")
+    usage.add_argument("--record",action="store_true",help="Claude 사용량 화면에서 복사한 두 항목을 표준 입력으로 받습니다.")
     cmds.add_parser("peer-spec").add_argument("host")
     cmds.add_parser("serve").add_argument("--public-host")
     for c in ("pause","resume"):
@@ -262,8 +266,20 @@ def main():
     args=vars(ap.parse_args())
     cmd,user=args.pop("cmd"),args.pop("as_peer") or "owner"
     home=home_dir()
-    if user!="owner" and cmd in ("init","serve","pause","resume","doctor","connect","verify","web-check"):
+    if user!="owner" and cmd in ("init","serve","pause","resume","doctor","connect","verify","web-check","discord","duet-usage"):
         raise Problem(403,"owner_only")
+    if cmd=="discord":
+        return discord_bridge.execute(sys.modules[__name__],home,**args)
+    if cmd=="duet-usage":
+        import duet_usage
+        try:
+            if args["record"]:
+                if sys.stdin.isatty():
+                    print("https://claude.ai/settings/usage 에서 Claude Duet 크레딧 제목부터 24시간 한도 사용액까지 붙여넣고 새 줄에서 Ctrl+D를 누르세요.",file=sys.stderr)
+                return duet_usage.record(home,sys.stdin.read(8193))
+            return duet_usage.status(home)
+        except duet_usage.UsageError as exc:
+            raise Problem(400,str(exc)) from None
     if cmd in ("connect","verify","web-check"):
         import onboarding
         if cmd=="web-check":
@@ -313,6 +329,8 @@ if __name__=="__main__":
         result=main()
         if result is not None:
             print(json.dumps(result,ensure_ascii=False,indent=2))
+            if result.get("discord_checks_ok") is False:
+                sys.exit(1)
             if result.get("verification")=="pending":
                 sys.exit(3)
             if result.get("verification")=="mismatch":

@@ -8,3 +8,5 @@ __pycache__/
 config.json
 *.lock
 *.db*
+duet-usage.json
+.duet-*

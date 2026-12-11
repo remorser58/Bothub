@@ -15,6 +15,19 @@ CLI 오케스트레이터가 Dots, Claude Duet, Meta Muse, Gemini Web에 직접 
 
 Bot Hub의 작업과 채팅 모델에 `dots2api`, `Duet2api`, `Muse2api`, `gemini2api`를 쓸 수 있습니다. 각 이름의 첫 문자는 대문자와 소문자 모두 허용합니다. 긴 이름 `dotomation`, `duetomation`, `musemation`, `gemination`도 사용할 수 있습니다. Bot Hub에 중앙 추론 모델은 없습니다. 모델 호출, 앱에서 발생하는 사용량, 별도 오케스트레이터의 추론 비용은 해당 서비스에 귀속됩니다.
 
+## Discord에서 시작하기
+
+**[Discord 설정과 복구 안내](DISCORD.md)**에서 봇 생성부터 첫 답글까지 확인하세요. 공용 봇 한 개로 `@Bot dots 질문`, `@Bot duet 질문`, `@Bot muse 질문`, `@Bot gemini 질문`을 보내거나 서비스별 봇 네 개로 `@Muse 질문`처럼 보낼 수 있습니다.
+
+```sh
+python3 -B bothub.py discord guide
+python3 -B bothub.py discord setup
+```
+
+봇 토큰은 본인 터미널의 숨김 입력란에서만 입력하세요. 출력된 초대 링크로 봇을 추가하고, 모델 서버와 허브를 기동한 다음 다른 터미널에서 `discord doctor`와 `discord run`을 실행하세요. 첫 메시지는 모델 사용량이 들지 않는 `@Bot status`를 권합니다. **네 서비스 모두 쓰려면** [각 서버를 준비하고 허브를 `serve`로 실행하세요](#개별-서버-및-네-서비스-전체-실행). 아래의 `connect`는 Muse와 Duet을 처음 연결할 때 쓰는 명령입니다.
+
+Discord가 받는 권한은 소유자 한 명의 텍스트 요청으로 제한됩니다. Discord에서 작업 폴더 권한을 추가하거나 Claude 구독 사용을 승인할 수 없습니다. 기본 설정에서 Duet 전달은 차단됩니다. Muse 커넥터 경로에서는 앱이 작업을 가져와야 답변이 생깁니다.
+
 ## 처음이라면
 
 Mac이나 Linux에서 Python 3.10 이상과 GitHub 비공개 저장소를 읽을 수 있는 Git HTTPS 인증이 필요합니다. Bot Hub를 이미 받았다면 저장소 폴더에서 마지막 줄만 실행하세요.
@@ -89,6 +102,19 @@ python3 -B bothub.py verify muse --key my-first-check --wait 90
 - 등록 시점과 배정 직전에 같은 승인인지 확인합니다. 전달 중 정책이 바뀌는 경우 Duetomation도 같은 승인 번호를 확인합니다. 승인을 철회했다가 다시 허용해도 이전 작업이 새 승인으로 실행되지 않습니다.
 - 승인을 해도 계정 자체의 추가 크레딧 사용 설정이나 Duet 앱에서 사용자가 직접 시작한 작업은 여기서 제어할 수 없습니다. 이 허브는 한도 초기화, 자동 충전, 종량제 API 전환을 수행하지 않습니다.
 
+### 주간 잔액과 24시간 잔액 확인
+
+[Claude 사용량 화면](https://claude.ai/settings/usage)에서 **Claude Duet 크레딧** 제목부터 **24시간 한도**의 사용 금액 줄까지만 복사하세요. `--record` 실행 후 붙여넣고 새 줄에서 Ctrl+D를 누릅니다. 다음부터는 옵션 없이 저장된 수치를 확인할 수 있습니다.
+
+```sh
+python3 -B bothub.py duet-usage --record
+python3 -B bothub.py duet-usage
+```
+
+- `weekly`와 `last_24h`는 각각 사용액, 한도, 남은 금액입니다. `available_usd`는 기록 당시 남은 두 금액 중 더 작은 값입니다. 계정에서 지금 차감 가능한 금액을 보증하지 않습니다.
+- `recorded_at`은 입력한 시각입니다. 기록 후 5분이 지나거나 컴퓨터 시계가 과거로 바뀌면 `stale=true`가 됩니다. 계정 전환·추가 사용·한도 초기화는 자동 감지하지 않습니다. 기록 전에는 금액이 `null`입니다.
+- 로컬 소유자만 실행할 수 있습니다. 숫자 네 개와 기록 시각만 `~/.bothub/duet-usage.json`에 보관합니다. 사용량을 Discord, MCP 또는 API에 공개하지 않습니다. 이 기록은 전송 승인에 쓰이지 않습니다.
+
 ## 개별 서버 및 네 서비스 전체 실행
 
 저장소 루트에서 실행합니다. `init`은 기본적으로 `~/.bothub`에 설정, SQLite 기록, 소유자 키와 제품별 발신자 키를 만듭니다. 자동 설치, 서비스 등록, 앱 로그인, 외부 터널 생성은 수행하지 않습니다.
@@ -124,6 +150,9 @@ python3 -B bothub.py get "$JOB" --wait 25
 ```
 
 ## CLI 오케스트레이터와 MCP
+
+**Muse는 어느 쪽에서 호출하나요?** 오케스트레이터가 Bot Hub의 `hub_delegate`로 요청을 등록하고 `hub_result`로 결과를 읽습니다. Musemation은 원격 작업자용 `/mcp`를 제공합니다. [앱에 연결한 작업자](https://github.com/remorser58/Musemation#원격-커넥터-설정)가 `reserve`, `receive`, `report`를 순서대로 호출해야 합니다. Discord나 로컬 CLI에서 요청을 등록하는 것만으로 앱을 자동 실행하지 않습니다. 이미 페어링된 Linux 기기의 `musegadget`을 사용하는 경우에는 전용 대화로 요청을 보내고 응답을 기다립니다.
+
 
 ```sh
 python3 -B bothub.py omp
