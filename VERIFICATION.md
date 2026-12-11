@@ -4,7 +4,7 @@
 
 ## 1.2.0 일반 OpenAI 클라이언트, 고정 요약, 형제 API 정합성
 
-macOS arm64, Python 3.14.7에서 실행했습니다. Linux와 Python 3.10 런타임에서는 다시 실행하지 않았습니다. 이 기기에는 `openai` 패키지가 없어 실제 SDK로는 확인하지 못했습니다. SDK가 보내는 모양의 요청(키 없음, 조절값, 텍스트 조각, `include_usage`)을 표준 라이브러리 클라이언트로 보냈습니다.
+macOS arm64, Python 3.14.7에서 실행했습니다. 지원한다고 밝힌 최소 버전인 Python 3.10.20에서도 세 저장소의 전체 테스트를 두 번씩 실행했고 모두 통과했습니다(Bot Hub 152건, Duetomation 71건, Musemation 79건). 그보다 앞선 3.10 실행 한 번은 다수 오류로 끝났습니다. 같은 시간대에 이 기기의 디스크 여유 공간이 바닥나 시스템 로그에 `No space left on device`가 139건 기록됐습니다. 그 실행의 오류 내용은 남기지 않았습니다. Linux에서는 다시 실행하지 않았습니다. 이 기기에는 `openai` 패키지가 없어 실제 SDK로는 확인하지 못했습니다. SDK가 보내는 모양의 요청(키 없음, 조절값, 텍스트 조각, `include_usage`)을 표준 라이브러리 클라이언트로 보냈습니다.
 
 - Bot Hub 152건이 통과했습니다. Dotomation 고정 소스가 인접하지 않아 1건은 건너뛰었습니다. Duetomation 71건과 Musemation 79건이 통과했고, Musemation의 Linux 기기 전용 7건은 건너뛰었습니다. `pins.json`과 형제 연동 테스트는 [Duetomation b491c28](https://github.com/remorser58/Duetomation/commit/b491c28d15cd428b72facc485736165cbeaeacd9)와 [Musemation 00a330f](https://github.com/remorser58/Musemation/commit/00a330f85f7e78fc638ed03de1b1a15700e886fe) 기준입니다.
 - 키 없는 채팅 테스트 13건은 같은 요청의 합류·재생·재시작, 필드 순서와 조절값을 구분하지 않는 것, 실패를 처음 돌려준 때부터 반복하고 그 뒤에만 새 작업을 시작하는 것, 16개 동시 요청의 단일 전송, 마지막 사용 기준 정리와 끝나지 않은 작업의 키 보존, 스트림 유지와 주석 줄, 스트림 안의 실패 이벤트, 유지 한도 초과, 끊긴 스트림의 자리 반환과 답 보존, 종료 시 마지막 이벤트, 실제 `serve --keyless-chat` 프로세스를 확인합니다.
