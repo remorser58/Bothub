@@ -693,10 +693,12 @@ class Hub:
     def told(self,key):
         """A client is being sent the failure of this automatic key. The first call starts
         the window in which that failure is repeated. Each call counts as a use of the key."""
+        # Read before the write lock is waited for, and the earliest return is kept, so
+        # neither contention nor two handlers committing out of order moves the window.
+        now=int(time.time())
         with self.tx() as db:
-            now=int(time.time())
-            db.execute("UPDATE auto_keys SET used_at=?,told_at=COALESCE(told_at,?) WHERE key=?",
-                       (now,now,key))
+            db.execute("UPDATE auto_keys SET used_at=MAX(used_at,?),told_at=MIN(COALESCE(told_at,?),?) "
+                       "WHERE key=?",(now,now,now,key))
 
     def delete_thread(self,sender,thread):
         """Owner only. Removes the conversation record. Job results stay in the job table."""

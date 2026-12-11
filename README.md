@@ -282,6 +282,19 @@ python3 -B bothub.py serve --keyless-chat
 
 클라이언트의 기본 주소는 `http://127.0.0.1:8091/v1`, API 키는 `owner.key`의 내용, 모델은 `dots2api`, `Duet2api`, `Muse2api`, `gemini2api` 중 하나입니다.
 
+```python
+from pathlib import Path
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8091/v1",
+                api_key=(Path.home() / ".bothub" / "owner.key").read_text().strip())
+reply = client.chat.completions.create(
+    model="Muse2api", messages=[{"role": "user", "content": "테스트 조건을 세 가지로 요약해 줘."}])
+print(reply.choices[0].message.content)
+```
+
+OpenAI Python SDK는 504 `still_running`을 받으면 스스로 다시 보내 같은 작업에 합류합니다. 기본 설정으로는 두 번까지 다시 보내므로, 답이 `chat_wait`의 세 배보다 오래 걸릴 수 있으면 `stream=True`로 호출하세요. 스트림은 작업이 끝날 때까지 연결을 유지합니다.
+
 - 키가 없는 요청은 같은 모델과 같은 대화 이력을 한 작업으로 묶습니다. 메시지 안의 필드 순서나 적용하지 않는 조절값은 구분하지 않습니다. `X-Bothub-Thread` 헤더가 다르면 다른 요청입니다. 작업이 진행 중이면 다시 보낸 요청이 그 작업에 합류하고, 완료 후 10분 동안은 저장된 답을 돌려줍니다. 그 뒤에 같은 내용을 보내면 새 작업을 시작합니다.
 - 실패한 작업은 같은 요청에 저장된 실패를 돌려줍니다. 실패를 처음 돌려준 때부터 60초 동안은 계속 그 실패를 돌려주고, 그 뒤에 같은 요청이 오면 새 작업을 시작합니다. 응답이 유실되거나 클라이언트가 스스로 재시도해도 두 번째 전송이 생기지 않게 하기 위해서입니다. 더 빨리 다시 시도하려면 요청 내용을 바꾸거나 `Idempotency-Key`를 직접 붙이세요. 이 묶음 기록은 마지막 사용 후 이틀이 지나면 지워집니다.
 - `stream=true`이면 답이 나올 때까지 연결을 유지하고 15초마다 주석 줄을 보냅니다. 연결을 유지하는 중에 생긴 실패는 스트림 안의 `error` 이벤트로 전달합니다. 요청이 도착했을 때 이미 저장돼 있던 실패는 스트림을 열지 않고 HTTP 오류로 돌려줍니다. 동시에 유지하는 스트림은 8개까지입니다. 넘으면 연결을 유지하지 않고 아래의 스트림 아닌 요청처럼 `chat_wait`초만 기다리며, 그 안에 답이 나오면 SSE로 돌려줍니다.

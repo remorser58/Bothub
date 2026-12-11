@@ -1,5 +1,6 @@
 """Chat completions as a stock OpenAI client sends them. Synthetic replies and loopback only."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import http.client
 import json
 import os
@@ -217,6 +218,73 @@ class KeylessChat(unittest.TestCase):
         self.assertEqual(self.hub.auto_key("owner", request), key)
         with patch.object(core, "FAILURE_SECONDS", 0):
             self.assertNotEqual(self.hub.auto_key("owner", request), key)
+
+    def test_a_failure_reply_that_could_not_be_written_starts_no_window(self):
+        self.hub.routes.reply = lambda row: {"state": "failed", "error": "upstream_rejected"}
+        job = self.post(self.chat, 504)[0].getheader("X-Job-Id")
+        self.hub.step("muse")
+        written = web.Handler.send
+
+        def send(handler, status, value=None, extra=None):
+            if status == 409:
+                raise BrokenPipeError  # the client is gone before the stored failure is written
+            return written(handler, status, value, extra)
+
+        with patch.object(web.Handler, "send", send):
+            with self.assertRaises(http.client.RemoteDisconnected):
+                self.open(self.chat)
+        # That client never received the failure, so even a window of no length is not over:
+        # its retry gets the failure instead of a second job. That return then starts the window.
+        with patch.object(core, "FAILURE_SECONDS", 0):
+            self.assertEqual(self.post(self.chat, 409)[0].getheader("X-Job-Id"), job)
+            self.assertNotEqual(self.post(self.chat, 504)[0].getheader("X-Job-Id"), job)
+        self.assertEqual(len(self.hub.routes.prompts), 1)
+
+    def test_nothing_follows_the_failure_event_when_its_return_cannot_be_recorded(self):
+        self.hub.routes.reply = lambda row: {"state": "failed", "error": "upstream_rejected"}
+        # A busy ledger, and the hub's own refusal of a ledger it no longer recognizes.
+        for number, error in enumerate((sqlite3.OperationalError("database is locked"),
+                                        core.Problem(503, "database_version"))):
+            ask = {"model": "muse", "messages": [{"role": "user", "content": f"질문 {number}"}]}
+            response = self.open({**ask, "stream": True})
+            self.assertEqual(response.fp.readline(), b": waiting\n")
+            with patch.object(self.hub, "told", side_effect=error), \
+                    patch.object(self.srv, "handle_error") as reported:
+                self.hub.step("muse")
+                frames = self.frames(response.read())
+            self.assertEqual([f["error"]["code"] for f in frames], ["upstream_rejected"])
+            reported.assert_called_once()
+            # The return was not recorded, so the failure is repeated, and recorded on that return.
+            self.assertEqual(self.post(ask, 409)[0].getheader("X-Job-Id"), response.getheader("X-Job-Id"))
+
+    def test_a_return_is_timed_before_the_ledger_is_waited_for_and_the_earliest_is_kept(self):
+        self.hub.routes.reply = lambda row: {"state": "failed", "error": "upstream_rejected"}
+        request = {"model": "muse", "prompt": "p"}
+        key = self.hub.auto_key("owner", request)
+        self.hub.submit("owner", key, request)
+        self.hub.step("muse")
+        now, opened = [1_800_000_000], self.hub.tx
+
+        @contextmanager
+        def slow(*args, **kwargs):
+            now[0] += 3  # three seconds pass while the write lock is waited for
+            with opened(*args, **kwargs) as db:
+                yield db
+
+        def stored():
+            raw = sqlite3.connect(self.hub.path, isolation_level=None)
+            try:
+                return tuple(raw.execute("SELECT told_at,used_at FROM auto_keys WHERE key=?", (key,)).fetchone())
+            finally:
+                raw.close()
+
+        with patch.object(core.time, "time", lambda: now[0]):
+            with patch.object(self.hub, "tx", slow):
+                self.hub.told(key)
+            self.assertEqual(stored(), (1_800_000_000, 1_800_000_000))
+            now[0] = 1_800_000_000 - 10  # a handler that wrote earlier commits later
+            self.hub.told(key)
+            self.assertEqual(stored(), (1_800_000_000 - 10, 1_800_000_000))
 
     def test_concurrent_identical_requests_share_one_job(self):
         with ThreadPoolExecutor(8) as pool:
