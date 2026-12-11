@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import re
 import sqlite3
 from tempfile import TemporaryDirectory
 import threading
@@ -260,6 +261,23 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(core.Problem):
             self.hub.step("muse")
         self.assertFalse(self.routes.sent)
+
+    def test_every_job_outcome_names_a_next_step(self):
+        # Every error a finished job can carry, read from where the code assigns it.
+        root = Path(core.__file__).parent
+        source = (root / "core.py").read_text() + (root / "providers.py").read_text()
+        codes = set(re.findall(r'"error"\s*:\s*"([a-z_]+)"', source))
+        codes |= set(re.findall(r"""error\s*=\s*["']([a-z_]+)["']""", source))
+        for pair in re.findall(r'reason = "([a-z_]+)" if [^\n]* else "([a-z_]+)"', source):
+            codes |= set(pair)  # an error chosen first and returned on the next line
+        codes |= core.FINAL - {"completed"}
+        # A job blocked at its last check carries the code of that check.
+        codes |= {"route_unavailable", "route_changed", "peer_denied", "not_configured", "wrong_provider",
+                  "preflight_unavailable", "workspace_disabled", "duet_credit_source_unverified",
+                  "duet_consent_unbound"}
+        self.assertGreater(len(codes), 30)
+        silent = sorted(code for code in codes if core.error_body(409, code)["error"]["message"] == code)
+        self.assertEqual(silent, [])
 
     def test_identity_mismatch_and_invalid_completed_payload(self):
         job={"id":str(uuid.uuid4()),"model":"musemation","state":"completed","output":"ok"}

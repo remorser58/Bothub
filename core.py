@@ -118,6 +118,34 @@ HINTS = {
     "expired": "The job passed its deadline before it was delivered. Send it again if you still need it.",
     "deadline": "The job passed its deadline. Check the provider before sending it again.",
     "cancelled": "The job was cancelled. Nothing is sent again on its own.",
+    "blocked": "The job was refused before delivery. Nothing was sent.",
+    "provider_preflight": "The provider's local service was not ready. Nothing was sent. Check it, then send again.",
+    "route_unavailable": "The route could not be checked before delivery. Nothing was sent. Check the provider's server.",
+    "route_changed": "The route's key or settings changed after the job was queued. Nothing was sent. Send it again.",
+    "wrong_provider": "The local server on that port is not the expected provider. Check the port and key file.",
+    "workspace_disabled": "The provider's server was not started with the file access this job asks for.",
+    "duet_consent_unbound": "Duetomation named no billing approval. Nothing was sent.",
+    "muse_transport_changed": "Musemation now uses another transport than the job pinned. Nothing was sent. Send it again.",
+    "late_receipt": "The reply came after the deadline and was not used. Check the provider for that job, "
+                    "then resume the route.",
+    "restart_without_receipt": "The hub stopped between sending and the receipt. Check the provider for that "
+                               "job, then resume the route.",
+    "dots_not_active": "The Dots worker is not registered or not waiting. Nothing was sent. Start it, then send again.",
+    "dots_needs_attention": "The Dots worker asked a question or stopped. Answer it in the sub-dots hub. "
+                            "Nothing is sent again on its own.",
+    "dots_poll_unconfirmed": "The Dots reply could not be read reliably. Check the sub-dots hub for that task, "
+                             "then resume the route.",
+    "gemini_gateway_auth": "The Gemination gateway refused the local key. Check the key file, then resume the route.",
+    "gemini_browser_login": "Sign in to Gemini in the gateway's browser profile, then resume the route.",
+    "gemini_pool_requires_account": "The gateway pools several accounts. Set gemini.account in config.json. "
+                                    "Nothing was sent.",
+    "gemini_unknown_delivery": "The gateway could not say whether the request went out. Check it there, "
+                               "then resume the route.",
+    "gemini_no_receipt": "The gateway answered without a delivery receipt. Check it there, then resume the route.",
+    "gemini_limit": "Gemini reported its limit. Check the account, then resume the route.",
+    "gemini_cooldown": "The gateway refused the request while it cools down. Send it again later.",
+    "gemini_busy": "The gateway refused the request because its browser was busy. Send it again later.",
+    "gemini_rejected": "The gateway rejected the request as invalid. Change it before sending again.",
     "shared_context_workspace_denied": "Thread posts never reach a job with file access. Send share=false.",
     "workspace_unsupported": "Only Duet and Muse support workspace access.",
     "write_scope_denied": "Write access requires role=worker.",
