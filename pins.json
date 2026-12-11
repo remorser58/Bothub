@@ -1,7 +1,7 @@
 {
   "muse": {
     "repo": "Musemation",
-    "commit": "8d4bfadf7c8abe59cf8f6da3699a891db4d4c7ad",
+    "commit": "bccbd06d351cc57af3bcd83108805063e76f83f1",
     "files": {
       "chat.py": "41cbf52b35f8b863cea1c8c1cfc3d82fef04c4a531e135f2c3d91410a6e70baa",
       "client.py": "2ddfef275e6242b03e2d3f683ba9e24f595449e962999c1fd7a3f46367c10fe5",
@@ -9,21 +9,21 @@
       "connect.py": "d2248e64dfb4633c396f25387b251b22e09594f502861d5907c0d1da0143c079",
       "gadget.py": "a7a304cf72526f5b13debedce3f89bc94be526d1826416f5455c7da9c4eab15f",
       "ledger.py": "f4a0251bc0c22bb4dd1d7bb3eecdb74da41f121d68c961ba8d8b80aaced016fe",
-      "server.py": "06875188d2ceb42d5f019d680918449c5c8301c817e5d9fb80ac6f61a2c6dbd0",
+      "server.py": "2c65cbcb6339e100e48b53a994dd16f9077fab727efeb00d1c947fe173cc8615",
       "worker.py": "45e00e31fe8c7dec6159e58defd891931de174f9db8721b31313076ffc6148d0",
       "workspace.py": "6c14746092b47b3802c098666e0e17c6fe475013e2a5b1c80c22ea25d30bd4ac"
     }
   },
   "duet": {
     "repo": "Duetomation",
-    "commit": "cef004bd8d6b27bfce5d58110eb264331140dd22",
+    "commit": "075f51608bfa9096f45f4169acbf6270a9c9ea4e",
     "files": {
       "chat.py": "41cbf52b35f8b863cea1c8c1cfc3d82fef04c4a531e135f2c3d91410a6e70baa",
       "client.py": "28eae168532707f2bc99eacab9917587b8f5825f3e43ec3a36d78355d8a9a2c6",
       "config.py": "68041b3bb1e7fcdb715b9ce36d5694b2eb16566a6b9e733b87106af979231a56",
       "connect.py": "83b947e0962b8f05fe9cb60c80cc1324e8e7248cefa4978e3a85edb91f4c6a02",
       "ledger.py": "14b0fcfb029fba4ea8645d45ff3542915975649f2dda62f87ee31c0ba6a61999",
-      "server.py": "17a970aa858e88a7960f9771f9d5a0c02b10043ab009c7394d21922b9104769b",
+      "server.py": "8e6f9c6550cb8266c567cfce19186ca2849a122664f854b491191a6ee3eb5df7",
       "worker.py": "45e00e31fe8c7dec6159e58defd891931de174f9db8721b31313076ffc6148d0",
       "workspace.py": "6c14746092b47b3802c098666e0e17c6fe475013e2a5b1c80c22ea25d30bd4ac"
     }

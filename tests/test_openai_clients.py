@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -285,6 +286,64 @@ class KeylessChat(unittest.TestCase):
             now[0] = 1_800_000_000 - 10  # a handler that wrote earlier commits later
             self.hub.told(key)
             self.assertEqual(stored(), (1_800_000_000 - 10, 1_800_000_000))
+
+    def told_at(self):
+        raw = sqlite3.connect(self.hub.path, isolation_level=None)
+        try:
+            return [row[0] for row in raw.execute("SELECT told_at FROM auto_keys")]
+        finally:
+            raw.close()
+
+    def test_a_stream_client_that_closed_before_the_failure_starts_no_window(self):
+        self.hub.routes.reply = lambda row: {"state": "failed", "error": "upstream_rejected"}
+        self.srv.holds = threading.BoundedSemaphore(1)
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("POST", PATH, json.dumps({**self.chat, "stream": True}).encode(),
+                     {"Authorization": "Bearer " + self.auth["owner"], "Content-Type": "application/json"})
+        response = conn.getresponse()
+        self.assertEqual(response.fp.readline(), b": waiting\n")
+        job = response.getheader("X-Job-Id")
+        response.close()
+        conn.close()  # the client gives up; the kernel still accepts one more write to it
+        self.hub.step("muse")
+        self.assertTrue(self.srv.holds.acquire(timeout=10))  # the handler has finished
+        self.srv.holds.release()
+        self.assertEqual(self.told_at(), [None])
+        # No client was sent the failure, so even a window of no length is not over.
+        with patch.object(core, "FAILURE_SECONDS", 0):
+            self.assertEqual(self.post(self.chat, 409)[0].getheader("X-Job-Id"), job)
+        self.assertEqual(len(self.hub.routes.prompts), 1)
+
+    def test_a_client_that_closed_its_side_before_the_failure_reply_starts_no_window(self):
+        self.hub.routes.reply = lambda row: {"state": "failed", "error": "upstream_rejected"}
+        self.srv.chat_wait = 10
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("POST", PATH, json.dumps(self.chat).encode(),
+                     {"Authorization": "Bearer " + self.auth["owner"], "Content-Type": "application/json"})
+        for _ in range(500):
+            with self.hub.tx(write=False) as db:
+                if db.execute("SELECT 1 FROM jobs WHERE state='queued'").fetchone():
+                    break
+            time.sleep(.01)
+        # The client closes its sending side while the hub waits. Unlike a full close this
+        # never makes the write fail, so only the check before the write can tell.
+        conn.sock.shutdown(socket.SHUT_WR)
+        done, closing = threading.Event(), self.srv.shutdown_request
+
+        def closed(request):
+            closing(request)
+            done.set()
+
+        with patch.object(self.srv, "shutdown_request", closed):
+            self.hub.step("muse")
+            self.assertTrue(done.wait(10))
+        self.assertEqual(self.told_at(), [None])
+        self.srv.chat_wait = 0
+        with patch.object(core, "FAILURE_SECONDS", 0):
+            self.assertEqual(self.post(self.chat, 409)[1]["error"]["code"], "upstream_rejected")
+        self.assertEqual(len(self.hub.routes.prompts), 1)
 
     def test_concurrent_identical_requests_share_one_job(self):
         with ThreadPoolExecutor(8) as pool:
