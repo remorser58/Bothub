@@ -1,4 +1,5 @@
 """Bothub state-machine tests. No socket, external tool or provider is used."""
+import ast
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import os
@@ -278,6 +279,85 @@ class CoreTests(unittest.TestCase):
         self.assertGreater(len(codes), 30)
         silent = sorted(code for code in codes if core.error_body(409, code)["error"]["message"] == code)
         self.assertEqual(silent, [])
+
+    def test_every_error_code_names_a_next_step(self):
+        # Read from the syntax tree: the code argument of each require, Problem and valid_text call.
+        root, codes = Path(core.__file__).parent, {"invalid_or_unavailable_local_config", "upstream_error"}
+        position = {"require": 1, "Problem": 1, "valid_text": 2}
+        default = {"require": "invalid_request", "valid_text": "invalid_text"}
+        computed = []
+        for path in sorted(root.glob("*.py")):
+            tree = ast.parse(path.read_text())
+            for node in ast.walk(tree):
+                if path.name == "discord_http.py" and isinstance(node, ast.Constant) and \
+                        isinstance(node.value, str) and re.fullmatch("discord_[a-z_]+", node.value):
+                    codes.add(node.value)
+                name = isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", None))
+                if name not in position:
+                    continue
+                index = position[name]
+                arg = node.args[index] if len(node.args) > index else next(
+                    (k.value for k in node.keywords if k.arg == "code"), None)
+                if arg is None:
+                    codes.add(default.get(name))
+                elif isinstance(arg, ast.Constant):
+                    codes.add(arg.value)
+                else:
+                    computed.append(ast.unparse(arg))
+        codes.discard(None)
+        self.assertGreater(len(codes), 130)
+        # Codes built at run time. Each family is listed here with the names it can take.
+        self.assertEqual(sorted(set(computed)), sorted({
+            "code", "exc.code", "str(exc)", "name + '_disabled'", "name + '_local_check_failed'",
+            "name + '_server_stopped'",
+            "code if isinstance(code, str) and re.fullmatch('[a-z0-9_]{1,80}', code) else 'upstream_error'"}))
+        codes |= {name + tail for name in core.SINGLES
+                  for tail in ("_disabled", "_local_check_failed", "_server_stopped")}
+        silent = sorted(code for code in codes if core.error_body(400, code)["error"]["message"] == code)
+        self.assertEqual(silent, [])
+
+    def test_the_job_board_shows_what_was_asked_without_prompts_or_answers(self):
+        first, _ = self.submit("owner", "one")
+        mine, _ = self.submit("dots", "two")
+        other, _ = self.submit("duet", "three")
+        board = self.hub.jobs("owner")
+        self.assertEqual([j["id"] for j in board["jobs"]], [other["id"], mine["id"], first["id"]])
+        self.assertEqual((board["more"], board["next_after"]), (False, 3))
+        # An agent sees its own requests only, and counts only those.
+        self.assertEqual([(j["id"], j["sender"]) for j in self.hub.jobs("dots")["jobs"]], [(mine["id"], "dots")])
+        self.assertEqual((self.hub.status("owner")["muse"]["queued"], self.hub.status("dots")["muse"]["queued"]), (3, 1))
+        self.hub.step("muse")
+        self.hub.step("muse")
+        done = self.hub.get("owner", first["id"])
+        self.assertEqual((done["state"], done["output"]), ("completed", "검증 완료"))
+        listed = {j["id"]: j for j in self.hub.jobs("owner")["jobs"]}
+        self.assertEqual(listed[first["id"]]["state"], "completed")
+        self.assertTrue(all(not {"output", "prompt", "handle", "idem", "fingerprint"} & set(j) for j in listed.values()))
+        self.assertEqual([j["id"] for j in self.hub.jobs("owner", active=True)["jobs"]], [other["id"], mine["id"]])
+        self.assertEqual([j["id"] for j in self.hub.jobs("duet", active=True)["jobs"]], [other["id"]])
+        status = self.hub.status("owner")["muse"]
+        self.assertEqual((status["queued"], status["in_flight"]), (2, 0))
+        self.routes.on_poll = lambda: {"state": "running", "handle": self.routes.handle}
+        self.hub.step("muse")
+        status = self.hub.status("owner")["muse"]
+        self.assertEqual((status["queued"], status["in_flight"]), (1, 1))
+        room = self.hub.open_thread("owner", "방", ["muse", "dots"])["id"]
+        threaded, _ = self.hub.submit("dots", "four", {"model": "muse", "prompt": "p", "thread": room})
+        self.assertEqual(self.hub.jobs("dots")["jobs"][0], {
+            "id": threaded["id"], "sender": "dots", "model": "muse", "role": "worker", "workspace": "none",
+            "state": "queued", "created_at": threaded["created_at"], "deadline": threaded["deadline"],
+            "thread": room})
+        for bad in ({"active": 1}, {"after": -1}, {"after": "0"}):
+            with self.assertRaisesRegex(core.Problem, "invalid_read"):
+                self.hub.jobs("owner", **bad)
+
+    def test_the_job_board_pages_newest_first(self):
+        ids = [self.submit("owner", f"k{n}", prompt=f"p{n}")[0]["id"] for n in range(core.LIST_JOBS + 3)]
+        page = self.hub.jobs("owner")
+        self.assertEqual(([j["id"] for j in page["jobs"]], page["more"], page["next_after"]),
+                         (ids[::-1][:core.LIST_JOBS], True, core.LIST_JOBS))
+        rest = self.hub.jobs("owner", after=page["next_after"])
+        self.assertEqual(([j["id"] for j in rest["jobs"]], rest["more"]), (ids[::-1][core.LIST_JOBS:], False))
 
     def test_identity_mismatch_and_invalid_completed_payload(self):
         job={"id":str(uuid.uuid4()),"model":"musemation","state":"completed","output":"ok"}

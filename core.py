@@ -35,6 +35,7 @@ CONTEXT_POST_BYTES = 6000
 READ_POSTS = 50
 READ_BYTES = 256 * 1024
 LIST_THREADS = 100
+LIST_JOBS = 50
 WAITING_SHOWN = 50
 BRIEF_BYTES = 4096
 # A chat request that arrives without a key replays its answer for this long.
@@ -153,7 +154,198 @@ HINTS = {
     "shared_context_workspace_denied": "Thread posts never reach a job with file access. Send share=false.",
     "workspace_unsupported": "Only Duet and Muse support workspace access.",
     "write_scope_denied": "Write access requires role=worker.",
-    "connection_or_reply_unconfirmed": "Check the job before sending again. Reuse the same key.",
+    "connection_or_reply_unconfirmed": "The hub did not answer on its local port, or its reply could not be "
+                                       "read. Start it with python3 -B bothub.py serve if it is not running. "
+                                       "If a request was being sent, read its state with the same key before "
+                                       "sending again.",
+    # Requests: a field, a header or the transport.
+    "invalid_request": "A field is missing, unknown or of the wrong type. Compare the request with the README "
+                       "example for this path or tool.",
+    "invalid_text": f"Send non-empty text without NUL characters. A prompt holds at most {PROMPT_BYTES} UTF-8 bytes.",
+    "invalid_title": "Send a non-empty title of at most 720 UTF-8 bytes.",
+    "invalid_note": f"Send a non-empty note of at most {NOTE_BYTES} UTF-8 bytes.",
+    "invalid_ttl": "ttl_seconds must be a whole number from 10 to 86400.",
+    "invalid_thread": "thread must be the id that opening the thread returned.",
+    "invalid_share": "share only applies to a request in a thread. Remove it, or name a thread.",
+    "invalid_members": "members must name each agent once, by a name that GET /v1/models lists.",
+    "invalid_id": "Send the 36-character job id that the hub returned.",
+    "invalid_read": "after must be a whole number of at least 0 and wait from 0 to 25.",
+    "invalid_after": "after must be a whole number of at least 0.",
+    "invalid_wait": "wait must be a whole number of seconds: at most 25 for a read, at most 600 for verify.",
+    "invalid_tool_arguments": "Unknown tool, a missing required argument or one the tool does not have. "
+                              "Read the tool's schema from tools/list.",
+    "invalid_messages": "Send messages as a list of 1 to 128 items.",
+    "last_user_message_required": "The last message must have the role user.",
+    "invalid_message_content": "Each message needs non-empty text content without NUL characters.",
+    "invalid_thread_fields": "Send exactly title and members.",
+    "invalid_post_fields": "Send exactly text.",
+    "invalid_query": "Query parameters must be whole numbers, each named once, and only those this path accepts.",
+    "invalid_path": "The request path could not be parsed. Check the URL.",
+    "not_found": "No such job or path for this caller. Check the id. An agent reads only its own jobs, "
+                 "on the agents' listener.",
+    "post_only": "Use POST on this path.",
+    "json_only": "Send Content-Type: application/json.",
+    "length_required": "Send a Content-Length header.",
+    "oversize": "Send a non-empty body of at most 512 KiB.",
+    "truncated_request": "The body was shorter than its Content-Length. Nothing was accepted. Send it again.",
+    "malformed_json": "The body must be one JSON object without duplicate keys or non-finite numbers.",
+    "unsupported_encoding": "Send the body with Content-Length, not chunked.",
+    "duplicate_header": "A header this request depends on was sent more than once. Send it once.",
+    "browser_origin_forbidden": "Requests from a browser page are refused. Call the hub from a local program, "
+                                "without an Origin header.",
+    "invalid_host": "Address the hub as 127.0.0.1 with its port, or by the exact DNS name given with "
+                    "--public-host. For peer-spec pass that name without a scheme or port.",
+    "unsupported_protocol": "Use an MCP protocol version that the hub's initialize reply accepts.",
+    "upstream_error": "The hub refused the request without a readable reason. Run python3 -B bothub.py doctor.",
+    "bad_response": "The hub's reply was too large or echoed a key, so it was discarded. Read the job's state "
+                    "with the same key before sending again.",
+    # A provider's local server answered in a way the hub does not accept.
+    "invalid_port": "The port of this route in config.json must be a whole number from 1 to 65535.",
+    "invalid_muse_transport": "The stored route of this job names an unknown Musemation transport. "
+                              "Send the request again with a new key.",
+    "upstream_protocol": "The provider's local server did not answer with JSON. Check that the port in "
+                         "config.json belongs to that provider.",
+    "upstream_secret": "The provider's local server echoed its key in a reply, which the hub does not pass on. "
+                       "Check that server.",
+    "invalid_receipt": "The provider's server answered about a different job than the one sent. Check the "
+                       "provider before sending again.",
+    "invalid_state": "The provider's server reported a job state the hub does not know. Check that its "
+                     "checkout matches pins.json.",
+    # The hub's own files and start-up.
+    "invalid_or_unavailable_local_config": "A file in the hub's home is missing, unreadable or malformed. "
+                                           "Run python3 -B bothub.py init for a new home, or check "
+                                           "BOTHUB_HOME and restore the file.",
+    "invalid_ports": "BOTHUB_PORT and BOTHUB_PEER_PORT must be two different ports from 1 to 65535.",
+    "unsafe_file_permissions": "A file or folder in the hub's home is not private to you. It must be yours "
+                               "with no access for others: chmod 700 the folder, chmod 600 its files. "
+                               "A file must have one link.",
+    "already_running": "Another hub process already owns this home folder. Use that one, or stop it first.",
+    "config_fields": "config.json must hold exactly duet, muse, dots, gemini, edges, dispatch_cap_5h and chat_wait.",
+    "invalid_route": "Each of duet, muse, dots and gemini in config.json must be an object whose enabled is "
+                     "true or false.",
+    "invalid_options": "A route in config.json has a field the hub does not know. Keep the fields init wrote "
+                       "for it. Only gemini may add account.",
+    "incomplete_config": "An enabled route in config.json lacks one of the fields init wrote for it. "
+                         "Restore them, or set enabled to false.",
+    "invalid_peer_route": "edges in config.json must be a list of directions such as dots>muse between two "
+                          "different products.",
+    "invalid_limits": "dispatch_cap_5h must be a whole number from 1 to 10000 and chat_wait from 0 to 600.",
+    "invalid_key": "A key file in the hub's home is malformed or repeats another key. Restore it from a backup.",
+    "unsafe_token": "The key file for this caller is malformed. Restore it from a backup.",
+    "missing_ledger": "This home has keys or a config but no ledger. Restore ledger.sqlite3 from a backup, "
+                      "or point BOTHUB_HOME at an empty folder and run init.",
+    "unfinished_jobs_use_serve": "This home has queued or running jobs. Start it with python3 -B bothub.py "
+                                 "serve instead, so they are not left behind.",
+    "dispatcher_stopped": "A dispatch thread stopped, so the hub shut down. Start it again, then check any "
+                          "job it reports as uncertain.",
+    "unsafe_database": "ledger.sqlite3 must be a regular file that only you can read and write (chmod 600), "
+                       "with one link.",
+    "database_corrupt": "ledger.sqlite3 failed SQLite's integrity check. Stop the hub and restore the ledger "
+                        "from a backup.",
+    "database_changed": "ledger.sqlite3 was replaced or its permissions changed while the hub ran. Stop the "
+                        "hub, check the file, then start it again.",
+    "database_version": "ledger.sqlite3 was written by another Bot Hub release. Use that release, or start "
+                        "with a new home.",
+    # connect, verify and web-check.
+    "duet_disabled": "Duet is disabled in config.json. Enable it before connect.",
+    "muse_disabled": "Muse is disabled in config.json. Enable it before connect.",
+    "duet_local_check_failed": "Duetomation's local server did not pass the check. Read its output, then run "
+                               "connect again.",
+    "muse_local_check_failed": "Musemation's local server did not pass the check. Read its output, then run "
+                               "connect again.",
+    "duet_server_stopped": "The Duetomation server that connect started has exited. Read its output, then "
+                           "run connect again.",
+    "muse_server_stopped": "The Musemation server that connect started has exited. Read its output, then "
+                           "run connect again.",
+    "connect_requires_owner_key_path": "For connect, key_file of that route in config.json must be the "
+                                       "absolute path of the provider's own owner.key.",
+    "overlapping_private_storage": "Duet, Muse and the hub must each keep their keys in a different folder.",
+    "connect_port_collision": "The ports of the hub and of the providers must all differ and lie between 1 "
+                              "and 65535.",
+    "invalid_verification_key": "Pass duet or muse and a key of 1 to 72 characters from a-z, A-Z, 0-9 and ._:-.",
+    "verification_route_mismatch": "The job under this key is not an owner request to that provider. Use the "
+                                   "key that connect printed.",
+    "manual_muse_only": "web-check works for muse only.",
+    "web_check_interrupted": "Musemation's connector refused a step of the check. Start web-check again.",
+    "no_check_job": "Musemation offered no job for the check. Start web-check again.",
+    "wrong_check_job": "Musemation handed over a different job than the one the check created. Stop, and "
+                       "make sure no other worker is connected.",
+    "unexpected_response_format": "Paste the reply exactly as shown, in the form BH-XXXXXXXXXX-NN.",
+    "web_check_incomplete": "The pasted reply was not stored as the job's answer. Start web-check again.",
+    # Discord setup.
+    "discord_invalid_id": "Discord ids are numbers of 15 to 20 digits. Copy them with Developer Mode on.",
+    "discord_invalid_bot_token": "That does not have the shape of a Discord bot token. Copy it again from "
+                                 "the Developer Portal.",
+    "discord_invalid_bot_count": "Configure one to four bots.",
+    "discord_invalid_config": "A bot entry in discord/config.json has missing or unknown fields. Restore the "
+                              "file that setup wrote.",
+    "discord_invalid_owner": "The owner id must be your own Discord user, not the bot's id.",
+    "discord_invalid_models": "Each bot needs a list of one or more different products out of dots, duet, "
+                              "muse and gemini.",
+    "discord_duplicate_bot": "Each bot may be configured once.",
+    "discord_duplicate_token": "Two bots share one token. Each bot needs its own.",
+    "discord_unsafe_directory": "The discord folder must be yours, with mode 700.",
+    "discord_unsafe_file": "A file in the discord folder must be a non-empty regular file of yours with "
+                           "mode 600 and one link.",
+    "discord_file_changed": "A file in the discord folder changed while it was read. Run the command again.",
+    "discord_config_unavailable": "The Discord setup could not be read. Run python3 -B bothub.py discord "
+                                  "setup first, or restore the discord folder.",
+    "discord_setup_cancelled": "Nothing was saved. Run setup again and type SAVE to store the mapping.",
+    "discord_interactive_terminal_required": "Run this in an interactive terminal. Tokens are never read "
+                                             "from a pipe.",
+    "discord_setup_exists": "This home already has a Discord setup, and it is never overwritten. Move the "
+                            "discord folder away to start over.",
+    "discord_setup_changed": "The saved setup did not read back as entered. Move the discord folder away "
+                             "and run setup again.",
+    "discord_setup_failed": "Setup could not write its files. Check the home folder's permissions and free "
+                            "space, then run it again.",
+    # Discord delivery.
+    "invalid_discord_output": "The answer does not fit into 40 Discord messages. Read it with python3 -B "
+                              "bothub.py get and the job id.",
+    "discord_wrong_bot": "The token belongs to another bot than the configured bot id. Check the token.",
+    "discord_wrong_channel": "The configured channel is not a text channel of the configured server, or the "
+                             "bot cannot see it.",
+    "discord_unsafe_database": "The Discord journal must be a regular file of yours with mode 600 and one link.",
+    "discord_invalid_cursor": "The Discord journal has no valid starting message id. Nothing was read.",
+    "discord_not_initialized": "The Discord journal has no starting message id yet. Nothing was read.",
+    "discord_stale_event": "Another process changed this message's record first. Run only one discord run "
+                           "per home.",
+    "discord_bad_page": "Discord returned messages from another channel or with invalid ids. Nothing was "
+                        "processed.",
+    "discord_empty_result": "There was no text to post.",
+    "discord_wrong_model": "This bot may not reach that product. Mention it with one of its configured products.",
+    "discord_job_mismatch": "The hub's job does not match the Discord message it was recorded for. Nothing "
+                            "was posted.",
+    "discord_missing_receipt": "No Discord message id is recorded for that answer. Pass the id of the posted "
+                               "answer to reconcile.",
+    "discord_receipt_mismatch": "That Discord message is not this bot's answer to the original message in "
+                                "the configured channel.",
+    "discord_not_an_uncertain_submission": "recover applies only to a message held because its hand-over to "
+                                           "the hub could not be confirmed.",
+    "discord_no_matching_job": "The hub holds no job for that message, so nothing was sent. Ask again in Discord.",
+    "discord_not_an_uncertain_post": "reconcile applies only to a message held because posting its answer "
+                                     "could not be confirmed.",
+    "discord_unknown_bot": "No configured bot has that id.",
+    "discord_listeners_stopped": "Every Discord listener stopped. Read the output above, then start "
+                                 "python3 -B bothub.py discord run again.",
+    # Discord's own answers. An answer that may have been posted is held, never posted again.
+    "discord_invalid_request": "The bridge built a Discord request it refuses to send. Check the ids in "
+                               "discord/config.json.",
+    "discord_invalid_token": "The stored bot token is not usable. Move the discord folder away and run "
+                             "setup again with a new token.",
+    "discord_unauthorized": "Discord refused the bot token. Create a new token in the Developer Portal, "
+                            "then set the bot up again.",
+    "discord_forbidden": "The bot lacks a permission it needs in that channel. Check the permissions "
+                         "that DISCORD.md lists.",
+    "discord_not_found": "Discord does not know that channel or message. Check the ids.",
+    "discord_rejected": "Discord rejected the request. Check the ids and the bot's permissions.",
+    "discord_rate_limited": "Discord asked the bot to slow down. The bridge waits before it tries again.",
+    "discord_unavailable": "Discord had a server error. Reading continues later. An answer that may have "
+                           "been posted is held for reconcile.",
+    "discord_network": "Discord could not be reached. Check the network. An answer that may have been "
+                       "posted is held for reconcile.",
+    "discord_protocol": "Discord's reply could not be read safely. An answer that may have been posted is "
+                        "held for reconcile.",
 }
 ERROR_TYPES = {401:"authentication_error", 403:"permission_error", 429:"rate_limit_error"}
 
@@ -761,14 +953,47 @@ class Hub:
         self.notify()
         return self.status("owner")[model]
 
+    @staticmethod
+    def _unfinished(sender,alias=""):
+        """WHERE clause and values for the unfinished jobs this sender may see. Naming the routes
+        lets the index of unfinished work answer without reading finished jobs."""
+        # The plus keeps SQLite on that index for an agent too, instead of reading the agent's whole history.
+        return (f"{alias}model IN ({','.join('?'*len(PRODUCTS))}) AND {alias}state IN "
+                f"({','.join('?'*len(ACTIVE))})"+("" if sender=="owner" else f" AND +{alias}sender=?"),
+                [*PRODUCTS,*ACTIVE,*(() if sender=="owner" else (sender,))])
+
     def status(self,sender):
+        scope,values=self._unfinished(sender)
         with self.tx(write=False) as db:
             held=dict(db.execute("SELECT model,reason FROM holds"))
+            # The owner counts every sender's unfinished jobs on a route, an agent its own.
+            unfinished={(row[0],row[1]):row[2] for row in db.execute(
+                f"SELECT model,state,count(*) FROM jobs WHERE {scope} GROUP BY model,state",values)}
             return {m:{"configured":bool(self.routes.settings.get(m,{}).get("enabled",False)),
                        "paused":held.get(m),"remote_remaining":None,
                        "dispatch_cap_5h":self.cap,
-                       "dispatches_5h":self._count(db,m,int(time.time()))}
+                       "dispatches_5h":self._count(db,m,int(time.time())),
+                       "queued":unfinished.get((m,"queued"),0),
+                       "in_flight":unfinished.get((m,"sending"),0)+unfinished.get((m,"running"),0)}
                     for m in PRODUCTS if sender=="owner" or sender+">"+m in self.edges}
+
+    def jobs(self,sender,active=False,after=0):
+        """What was asked, newest first, without prompts or answers. The owner sees every sender's
+        jobs, an agent its own. after skips that many."""
+        require(type(active) is bool and type(after) is int and 0<=after<2**62,"invalid_read")
+        if active:
+            scope,values=self._unfinished(sender,"j.")
+        else:
+            scope,values=("1=1",[]) if sender=="owner" else ("j.sender=?",[sender])
+        fields=("id","sender","model","role","workspace","state","created_at","deadline",
+                "sent_at","ended_at","error")
+        with self.tx(write=False) as db:
+            rows=db.execute(f"""SELECT {','.join('j.'+f for f in fields)},t.thread FROM jobs j
+                                LEFT JOIN thread_jobs t ON t.job=j.id WHERE {scope}
+                                ORDER BY j.rowid DESC LIMIT ? OFFSET ?""",
+                            (*values,LIST_JOBS+1,after)).fetchall()
+        items=[{k:row[k] for k in (*fields,"thread") if row[k] is not None} for row in rows[:LIST_JOBS]]
+        return {"jobs":items,"next_after":after+len(items),"more":len(rows)>LIST_JOBS}
 
     @staticmethod
     def _count(db,model,now):

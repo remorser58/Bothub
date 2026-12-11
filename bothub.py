@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-from core import PRODUCTS, NAMES, ROLES, FINAL, Hub, Routes, Problem, require
+from core import PRODUCTS, NAMES, ROLES, FINAL, Hub, Routes, Problem, error_body, require
 from providers import _read_json, _secret
 from protocol import rpc, check, peer_spec
 from web import Endpoint, LIMIT
@@ -212,6 +212,8 @@ def call(home,user,name,args):
         return send(home,user,"/v1/jobs",task,key)
     if name=="hub_status":
         return send(home,user,"/v1/quota")
+    if name=="hub_jobs":
+        return send(home,user,f"/v1/jobs?active={int(args.get('active',False))}&after={args.get('after',0)}")
     if name=="hub_thread_open":
         return send(home,user,"/v1/threads",{"title":args["title"],"members":args["members"]})
     if name=="hub_thread_post":
@@ -282,6 +284,9 @@ def main():
                          help="Do not give the target the earlier thread messages.")
         if c=="ask":
             sub.add_argument("--wait",type=int,default=90)
+    listing=cmds.add_parser("jobs",help="List what was asked, newest first, without prompts or answers.")
+    listing.add_argument("--active",action="store_true",help="Only queued and running jobs.")
+    listing.add_argument("--after",type=int,default=0,help="Skip that many. Use next_after of the last page.")
     get=cmds.add_parser("get")
     get.add_argument("id")
     get.add_argument("--wait",type=int,default=0)
@@ -363,8 +368,9 @@ def main():
             return call(home,user,"hub_thread_brief",{"thread":args["thread"],"text":text})
         options={k:args[k] for k in ("thread","after","wait") if args[k] is not None}
         return call(home,user,"hub_thread_read",options)
-    if cmd in ("status","get","cancel"):
-        return call(home,user,{"status":"hub_status","get":"hub_result","cancel":"hub_cancel"}[cmd],args)
+    if cmd in ("status","jobs","get","cancel"):
+        return call(home,user,{"status":"hub_status","jobs":"hub_jobs","get":"hub_result",
+                               "cancel":"hub_cancel"}[cmd],args)
     wait=args.pop("wait",0)
     require(0<=wait<=3600)
     if args["prompt"]=="-":
@@ -380,6 +386,13 @@ def main():
             break
         item=call(home,user,"hub_result",{"id":item["id"],"wait":min(left,25)})
     return item
+
+
+def report(code,status):
+    """One JSON line on stderr: the code for programs, and the next step for the person reading."""
+    hint=error_body(status,code)["error"]["message"]
+    print(json.dumps({"error":code,**({"message":hint} if hint!=code else {})},ensure_ascii=False),
+          file=sys.stderr)
 
 
 if __name__=="__main__":
@@ -399,10 +412,10 @@ if __name__=="__main__":
             if result.get("state") in FINAL-{"completed"}:
                 sys.exit(2)
     except Problem as exc:
-        print(json.dumps({"error":exc.code}),file=sys.stderr)
+        report(exc.code,exc.status)
         sys.exit(1)
     except (OSError,ValueError,KeyError,TypeError,RecursionError,sqlite3.Error):
-        print('{"error":"invalid_or_unavailable_local_config"}',file=sys.stderr)
+        report("invalid_or_unavailable_local_config",400)
         sys.exit(1)
     except KeyboardInterrupt:
         pass

@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from core import NAMES, FINAL, Problem, require, digest, fingerprint, visible
+from core import HINTS, NAMES, FINAL, Problem, require, digest, fingerprint, visible
 from discord_http import DiscordHTTP, DiscordError
 import discord_setup
 
@@ -370,7 +370,10 @@ class Bridge:
 
 
 def show(bot,event,**fields):
-    print(json.dumps({"bot":bot.bot_id,"event":event,**fields},ensure_ascii=False),file=sys.stderr,flush=True)
+    # An event that is an error code carries its next step for the person reading the log.
+    hint=HINTS.get(event)
+    print(json.dumps({"bot":bot.bot_id,"event":event,**({"message":hint} if hint else {}),**fields},
+                     ensure_ascii=False),file=sys.stderr,flush=True)
 
 
 def listen(bridge,stop,interval):

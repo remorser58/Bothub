@@ -157,6 +157,61 @@ class FrontEnds(unittest.TestCase):
             t.join(2)
         self.assertFalse(t.is_alive())
 
+    def test_the_job_board_over_http_mcp_and_cli(self):
+        mine=self.http("/v1/jobs",{"model":"muse","prompt":"a"},key="a",status=201)
+        peer=self.http("/peer/hub_delegate",{"model":"muse","key":"b","prompt":"b"},"dots")
+        self.hub.step("muse")
+        board=self.http("/v1/jobs")
+        self.assertEqual([(j["id"],j["sender"],j["state"]) for j in board["jobs"]],
+                         [(peer["id"],"dots","queued"),(mine["id"],"owner","completed")])
+        self.assertEqual([j["id"] for j in self.http("/v1/jobs?active=1")["jobs"]],[peer["id"]])
+        self.assertEqual(self.http("/v1/jobs?after=1")["jobs"][0]["id"],mine["id"])
+        for bad in ("/v1/jobs?active=2","/v1/jobs?active=true","/v1/jobs?wait=1","/v1/jobs?after=1&after=2"):
+            self.assertEqual(self.http(bad,status=400)["error"]["code"],"invalid_query")
+        # An agent lists its own requests on the agents' listener, by tool call or plain POST.
+        self.assertEqual([j["id"] for j in self.http("/peer/hub_jobs",{},"dots")["jobs"]],[peer["id"]])
+        self.assertEqual(self.http("/peer/hub_jobs",{"active":True},"duet")["jobs"],[])
+        call={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hub_jobs","arguments":{"active":True}}}
+        listed=json.loads(self.http("/mcp",call)["result"]["content"][0]["text"])
+        self.assertEqual([j["id"] for j in listed["jobs"]],[peer["id"]])
+        wrong=self.http("/mcp",{**call,"params":{"name":"hub_jobs","arguments":{"active":"yes"}}})["result"]
+        self.assertEqual((wrong["isError"],json.loads(wrong["content"][0]["text"])["error"]["code"]),
+                         (True,"invalid_tool_arguments"))
+        self.assertEqual([j["id"] for j in json.loads(self.cli("jobs","--active"))["jobs"]],[peer["id"]])
+        self.assertEqual([j["id"] for j in json.loads(self.cli("--as-peer","dots","jobs"))["jobs"]],[peer["id"]])
+        status=json.loads(self.cli("status"))["muse"]
+        self.assertEqual((status["queued"],status["in_flight"]),(1,0))
+
+    def test_cli_and_mcp_errors_name_the_next_step(self):
+        result=subprocess.run([sys.executable,"-B",str(ROOT/"bothub.py"),"get","0"*8+"-0000-0000-0000-"+"0"*12],
+                              capture_output=True,env=self.env,timeout=12)
+        shown=json.loads(result.stderr)
+        self.assertEqual((result.returncode,shown["error"]),(1,"not_found"))
+        self.assertEqual(shown["message"],core.HINTS["not_found"])
+        # Nothing answers on this port: the first thing a new user meets.
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1",0))
+            closed=str(probe.getsockname()[1])
+        offline=subprocess.run([sys.executable,"-B",str(ROOT/"bothub.py"),"status"],capture_output=True,
+                               env={**self.env,"BOTHUB_PORT":closed},timeout=12)
+        shown=json.loads(offline.stderr)
+        self.assertEqual((offline.returncode,shown["error"]),(1,"connection_or_reply_unconfirmed"))
+        self.assertEqual(shown["message"],core.HINTS["connection_or_reply_unconfirmed"])
+        # No home yet.
+        fresh=subprocess.run([sys.executable,"-B",str(ROOT/"bothub.py"),"status"],capture_output=True,
+                             env={**self.env,"BOTHUB_HOME":str(self.home/"none")},timeout=12)
+        shown=json.loads(fresh.stderr)
+        self.assertEqual((fresh.returncode,shown["error"]),(1,"invalid_or_unavailable_local_config"))
+        self.assertEqual(shown["message"],core.HINTS["invalid_or_unavailable_local_config"])
+        # The same guidance reaches a model through a stdio tool call.
+        reqs=[{"id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}},
+              {"id":2,"method":"tools/call","params":{"name":"hub_delegate","arguments":
+                  {"model":"muse","prompt":"x","key":"k","share":True}}}]
+        answer=self.cli("mcp",data="".join(json.dumps({**x,"jsonrpc":"2.0"})+"\n" for x in reqs)).splitlines()
+        failed=json.loads(answer[-1])["result"]
+        self.assertTrue(failed["isError"])
+        self.assertEqual(json.loads(failed["content"][0]["text"]),core.error_body(400,"invalid_share"))
+
     def test_doctor_on_fresh_local_settings(self):
         info=json.loads(self.cli("doctor"))
         self.assertEqual(info["duet"]["state"],"blocked")
@@ -166,7 +221,7 @@ class FrontEnds(unittest.TestCase):
     def test_safe_configuration(self):
         paths=json.loads(self.cli("peer-spec","peer.example.com"))["paths"]
         self.assertEqual(set(paths),{"/peer/hub_"+n for n in
-                         ("delegate","result","cancel","status","thread_post","thread_read")})
+                         ("delegate","result","cancel","status","jobs","thread_post","thread_read")})
         self.assertIn("bothub",json.loads(self.cli("omp"))["mcpServers"])
         path=self.home/"config.json"
         cfg=json.loads(path.read_text())

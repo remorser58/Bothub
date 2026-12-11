@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from urllib.parse import parse_qsl,urlsplit
 
 import chat
-from core import (BRIEF_BYTES, FINAL, NAMES, NOTE_BYTES, PRODUCTS, PROMPT_BYTES, READ_POSTS,
+from core import (BRIEF_BYTES, FINAL, LIST_JOBS, NAMES, NOTE_BYTES, PRODUCTS, PROMPT_BYTES, READ_POSTS,
                   FAILURE_SECONDS, REPLAY_SECONDS, THREAD_POSTS, THREADS, Problem, error_body,
                   require)
 from protocol import VERSION, VERSIONS, rpc, invoke
@@ -243,6 +243,7 @@ class Handler(BaseHTTPRequestHandler):
                     "idempotency":{"header":"Idempotency-Key","unknown_outcome":"not_resent"},
                     "chat_wait_seconds":self.server.chat_wait,"prompt_bytes":PROMPT_BYTES,
                     "usage":False,"chat_controls_ignored":list(chat.IGNORED),
+                    "jobs":{"list":"newest_first_without_text","page":LIST_JOBS,"agents":"own_jobs_only"},
                     "keyless_chat":{"enabled":self.server.keyless,"replay_seconds":REPLAY_SECONDS,
                                     "failure_seconds":FAILURE_SECONDS,
                                     "same_request":"joins_or_replays",
@@ -261,6 +262,10 @@ class Handler(BaseHTTPRequestHandler):
             if target.path=="/v1/threads":
                 options=query(target.query,{"after"})
                 return self.send(200,hub.read(user,None,options.get("after",0)))
+            if target.path=="/v1/jobs":
+                options=query(target.query,{"after","active"})
+                require(options.get("active",0) in (0,1),"invalid_query")
+                return self.send(200,hub.jobs(user,options.get("active",0)==1,options.get("after",0)))
             match=re.fullmatch(r"/v1/threads/([a-f0-9-]{36})",target.path)
             if match:
                 options=query(target.query,{"after","wait"})

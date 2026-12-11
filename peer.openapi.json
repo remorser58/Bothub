@@ -197,7 +197,7 @@
     "/peer/hub_status": {
       "post": {
         "operationId": "hub_status",
-        "description": "List local dispatch counters and paused routes. Not provider balances.",
+        "description": "List local dispatch counters, paused routes and how many of your jobs are queued or in flight per route. Not provider balances.",
         "requestBody": {
           "required": true,
           "content": {
@@ -205,6 +205,47 @@
               "schema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Accepted. Read state before using output.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Stop. No resubmission or route change."
+          }
+        }
+      }
+    },
+    "/peer/hub_jobs": {
+      "post": {
+        "operationId": "hub_jobs",
+        "description": "List what you asked for, newest first, without prompts or answers: id, target, state, error and thread. The owner sees every sender's jobs. active keeps only unfinished jobs. after skips that many. Use it to find jobs again after losing their ids.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "active": {
+                    "type": "boolean"
+                  },
+                  "after": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
                 "additionalProperties": false
               }
             }

@@ -248,7 +248,9 @@ class ThreadTests(unittest.TestCase):
                 "params": {"name": "hub_thread_post", "arguments": {"thread": 7, "text": "x"}}}
         answer = protocol.rpc(call, lambda name, args: self.fail("must not run"))
         self.assertEqual((answer["id"], answer["result"]["isError"]), (5, True))
-        self.assertEqual(answer["result"]["content"][0]["text"], "invalid_thread")
+        # The model that reads a tool error gets the code, its type and the next step, as over HTTP.
+        self.assertEqual(json.loads(answer["result"]["content"][0]["text"]),
+                         core.error_body(400, "invalid_thread"))
 
     def test_status_read_never_outlasts_the_next_queued_deadline(self):
         with patch("core.time.time", return_value=1000):
@@ -432,7 +434,8 @@ class ThreadSurfaces(unittest.TestCase):
                          ["error"]["code"], "invalid_brief")
         null = {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
             "name": "hub_thread_brief", "arguments": {"thread": room["id"], "text": None}}}
-        self.assertEqual(self.http("/mcp", null)["result"]["content"][0]["text"], "invalid_brief")
+        self.assertEqual(json.loads(self.http("/mcp", null)["result"]["content"][0]["text"])["error"]["code"],
+                         "invalid_brief")
         self.assertEqual(self.http(f"/v1/threads/{room['id']}")["thread"]["brief"], "남는 요약")
         self.assertFalse(self.http(f"/v1/threads/{room['id']}/brief", {})["has_brief"])
         self.cli("--as-peer", "dots", "thread", "delete", room["id"], expected=1)
