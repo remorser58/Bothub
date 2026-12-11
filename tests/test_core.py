@@ -33,7 +33,7 @@ class FakeRoutes:
         self.sent.append(row["id"])
         return self.on_send()
 
-    def poll(self, row, cancel=False):
+    def poll(self, row, cancel=False, wait=core.POLL_WAIT):
         self.polled.append((row["id"], row["handle"], cancel))
         return {"state": "cancelled"} if cancel else self.on_poll()
 

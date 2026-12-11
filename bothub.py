@@ -144,7 +144,8 @@ def start(home,host,*,providers=None):
             hub.edges.clear()
         services=[owner]
         if hub.edges:
-            peers={name:auth[name] for name in PRODUCTS if any(e.startswith(name+">") for e in hub.edges)}
+            # Every agent key reaches its own results and threads. Delegation still needs an edge.
+            peers={name:auth[name] for name in PRODUCTS}
             services.append(stack.enter_context(Endpoint(peer_port,hub,peers,False,host)))
         hub.recover()
         workers=[threading.Thread(target=hub.run,args=(m,),name=m,daemon=True) for m in PRODUCTS]
@@ -209,6 +210,16 @@ def call(home,user,name,args):
         return send(home,user,"/v1/jobs",task,key)
     if name=="hub_status":
         return send(home,user,"/v1/quota")
+    if name=="hub_thread_open":
+        return send(home,user,"/v1/threads",{"title":args["title"],"members":args["members"]})
+    if name=="hub_thread_post":
+        return send(home,user,"/v1/threads/"+args["thread"]+"/posts",{"text":args["text"]})
+    if name=="hub_thread_delete":
+        return send(home,user,"/v1/threads/"+args["thread"]+"/delete",{})
+    if name=="hub_thread_read":
+        if "thread" not in args:
+            return send(home,user,f"/v1/threads?after={args.get('after',0)}")
+        return send(home,user,f"/v1/threads/{args['thread']}?after={args.get('after',0)}&wait={wait}",wait=wait)
     path="/v1/jobs/"+args["id"]
     if name=="hub_cancel":
         return send(home,user,path+"/cancel",{})
@@ -223,7 +234,7 @@ def stdio(home,user):
                     raw=sys.stdin.buffer.readline(LIMIT+1)
                 raise ValueError
             request=_read_json(raw)
-            answer=rpc(request,lambda name,args:call(home,user,name,args))
+            answer=rpc(request,lambda name,args:call(home,user,name,args),peer=user!="owner")
         except (ValueError,RecursionError,UnicodeError):
             answer={"jsonrpc":"2.0","id":None,"error":{"code":-32700,"message":"Parse error"}}
         except (OSError,TypeError):
@@ -257,12 +268,28 @@ def main():
         sub.add_argument("--role",choices=ROLES,default="worker")
         sub.add_argument("--ttl-seconds",type=int,default=3600)
         sub.add_argument("--workspace",choices=("none","read","write"),default="none")
+        sub.add_argument("--thread",help="Shared thread id. The request and its outcome are posted there.")
+        sub.add_argument("--no-share",dest="share",action="store_false",
+                         help="Do not give the target the earlier thread messages.")
         if c=="ask":
             sub.add_argument("--wait",type=int,default=90)
     get=cmds.add_parser("get")
     get.add_argument("id")
     get.add_argument("--wait",type=int,default=0)
     cmds.add_parser("cancel").add_argument("id")
+    thread=cmds.add_parser("thread",help="Shared conversation between the lead and its agents.")
+    acts=thread.add_subparsers(dest="action",required=True)
+    opened=acts.add_parser("open",help="Owner only. Open a thread for the named agents.")
+    opened.add_argument("title")
+    opened.add_argument("--members",required=True,help="Comma separated, e.g. dots,muse")
+    posted=acts.add_parser("post",help="Post a note. Use - for stdin.")
+    posted.add_argument("thread")
+    posted.add_argument("text")
+    acts.add_parser("delete",help="Owner only. Delete an idle thread and its posts.").add_argument("thread")
+    reading=acts.add_parser("read",help="List threads, or read posts of one thread.")
+    reading.add_argument("thread",nargs="?")
+    reading.add_argument("--after",type=int,default=0)
+    reading.add_argument("--wait",type=int,default=0)
     args=vars(ap.parse_args())
     cmd,user=args.pop("cmd"),args.pop("as_peer") or "owner"
     home=home_dir()
@@ -305,12 +332,27 @@ def main():
                  "env":{"BOTHUB_HOME":str(home),"BOTHUB_PORT":str(a),"BOTHUB_PEER_PORT":str(b)}}}}
     if cmd in ("pause","resume"):
         return send(home,user,"/v1/quota/"+args["model"]+"/"+cmd,{})
+    if cmd=="thread":
+        action=args.pop("action")
+        if action=="open":
+            members=[m.strip() for m in args["members"].split(",") if m.strip()]
+            return call(home,user,"hub_thread_open",{"title":args["title"],"members":members})
+        if action=="post":
+            text=sys.stdin.buffer.read(8193).decode() if args["text"]=="-" else args["text"]
+            return call(home,user,"hub_thread_post",{"thread":args["thread"],"text":text})
+        if action=="delete":
+            return call(home,user,"hub_thread_delete",{"thread":args["thread"]})
+        options={k:args[k] for k in ("thread","after","wait") if args[k] is not None}
+        return call(home,user,"hub_thread_read",options)
     if cmd in ("status","get","cancel"):
         return call(home,user,{"status":"hub_status","get":"hub_result","cancel":"hub_cancel"}[cmd],args)
     wait=args.pop("wait",0)
     require(0<=wait<=3600)
     if args["prompt"]=="-":
         args["prompt"]=sys.stdin.buffer.read(32769).decode()
+    if args["thread"] is None:
+        del args["thread"]
+        require(args.pop("share"),"invalid_share")
     item=call(home,user,"hub_delegate",args)
     deadline=time.monotonic()+wait
     while cmd=="ask" and item["state"] not in FINAL:

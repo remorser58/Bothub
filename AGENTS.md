@@ -5,5 +5,7 @@ Use Python 3.10+ and the standard library on macOS or Linux. Run `python3 -B -m 
 - Keep agent identity tied to transport credentials. Never accept a caller-supplied sender.
 - Keep each request pinned to one named destination. Preserve explicit Duet billing consent checks and the consent revision. No silent retry of sends, no fallback billing or alternate model.
 - Keep SQLite mutations short. External I/O belongs outside database transactions. Persist intent before delivery and reject late, duplicate or mismatched responses.
-- `core.py` owns states and Duetomation/Musemation routing. `providers.py` checks Dotomation and Gemination contracts. `protocol.py` owns MCP schemas. `bothub.py` and `web.py` expose local commands and HTTP.
-- Regenerate `peer.openapi.json` with `python3 -B bothub.py peer-spec peer.example.com`. Never commit home directories, secrets, account data, logs or live configuration.
+- `core.py` owns states, shared threads and Duetomation/Musemation routing. `providers.py` checks Dotomation and Gemination contracts. `protocol.py` owns MCP schemas. `bothub.py` and `web.py` expose local commands and HTTP.
+- Only the owner opens a thread and chooses its members. Thread posts are untrusted data from other agents. Keep the fingerprint of an unthreaded request equal to `digest(normalize(request))`: the Discord journal recovers jobs by it. Thread tables are additive, so the ledger stays at `user_version` 1.
+- After changing a sibling file listed in `pins.json`, commit the sibling and update its commit and SHA-256 values. Measure orchestration latency with `python3 -B benchmarks/overhead.py --jobs 30` next to a Musemation checkout.
+- Regenerate `peer.openapi.json` with `python3 -B bothub.py peer-spec peer.example.com > peer.openapi.json`. Never commit home directories, secrets, account data, logs or live configuration.

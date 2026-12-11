@@ -164,7 +164,9 @@ class FrontEnds(unittest.TestCase):
         self.assertFalse(self.hub.routes.sent)
 
     def test_safe_configuration(self):
-        self.assertEqual(len(json.loads(self.cli("peer-spec","peer.example.com"))["paths"]),4)
+        paths=json.loads(self.cli("peer-spec","peer.example.com"))["paths"]
+        self.assertEqual(set(paths),{"/peer/hub_"+n for n in
+                         ("delegate","result","cancel","status","thread_post","thread_read")})
         self.assertIn("bothub",json.loads(self.cli("omp"))["mcpServers"])
         path=self.home/"config.json"
         cfg=json.loads(path.read_text())

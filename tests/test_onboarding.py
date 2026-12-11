@@ -236,18 +236,28 @@ class ManualCheck(unittest.TestCase):
             proc=subprocess.Popen(CMD+["web-check","muse"],stdin=slave,stdout=slave,
                                   stderr=subprocess.PIPE,cwd=tmp,env={"HOME":tmp,"LC_ALL":"C.UTF-8"})
             os.close(slave)
+
+            def more():
+                self.assertTrue(select.select([master],[],[],10)[0])
+                try:
+                    chunk=os.read(master,4096)
+                except OSError:
+                    chunk=b""
+                if not chunk:
+                    # A closed terminal reads empty forever. Fail instead of spinning;
+                    # the cleanup below reports the exit code and stderr.
+                    self.fail("web-check closed its terminal early")
+                return chunk
             try:
                 data=b""
                 needle=rb"Connection check ([A-F0-9]+)\..*?Add (\d+) and (\d+)\."
                 while not (found:=re.search(needle,data)):
-                    self.assertTrue(select.select([master],[],[],10)[0])
-                    data+=os.read(master,4096)
+                    data+=more()
                     self.assertLess(len(data),8000)
                 tag,a,b=found.groups()
                 os.write(master,b"BH-"+tag+b"-"+str(int(a)+int(b)).encode()+b"\n")
                 while b'"billing_verified": false' not in data:
-                    self.assertTrue(select.select([master],[],[],10)[0])
-                    data+=os.read(master,4096)
+                    data+=more()
                     self.assertLess(len(data),14000)
                 self.assertIn(b'"verification": "matched"',data)
                 self.assertIn(b'"automatic_connection": false',data)

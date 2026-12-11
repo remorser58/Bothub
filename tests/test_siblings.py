@@ -11,6 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import core
 
@@ -138,6 +139,11 @@ class SiblingTests(unittest.TestCase):
             self.assertTrue(fresh)
             hub.step("muse")
             self.assertEqual(hub.get("owner",job["id"])["state"],"running")
+            # A status read that times out on the real sibling leaves the job running, unheld.
+            with patch.object(core, "POLL_WAIT", 1):
+                self.assertFalse(hub.step("muse"))
+            self.assertEqual(hub.get("owner",job["id"])["state"],"running")
+            self.assertIsNone(hub.status("owner")["muse"]["paused"])
             ticket = self.command(agent, "reserve")
             proof = {k:ticket[k] for k in ("id", "ticket")}
             task = self.command(agent, "receive", proof)

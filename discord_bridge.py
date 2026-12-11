@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from core import NAMES, FINAL, Problem, require, digest, normalize, visible
+from core import NAMES, FINAL, Problem, require, digest, fingerprint, visible
 from discord_http import DiscordHTTP, DiscordError
 import discord_setup
 
@@ -249,7 +249,7 @@ class Bridge:
             return self.reply(row,"인증 정보가 포함된 요청을 차단했습니다.")
         request={"model":model,"prompt":row["prompt"],"role":"worker","workspace":"none",
                  "ttl_seconds":1800}
-        self.store.move(row,"submitting",fingerprint=digest(normalize(request)),prompt=None)
+        self.store.move(row,"submitting",fingerprint=fingerprint(request),prompt=None)
         try:
             job=self.call("hub_delegate",{"key":self.key(row["mid"]),**request})
         except Problem as exc:

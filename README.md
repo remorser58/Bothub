@@ -162,10 +162,14 @@ python3 -B bothub.py omp
 
 | 도구 | 동작 |
 |---|---|
-| `hub_delegate` | `model`, `prompt`, `key`로 작업합니다. 선택 필드는 `role`, `ttl_seconds`, `workspace`입니다. |
+| `hub_delegate` | `model`, `prompt`, `key`로 작업합니다. 선택 필드는 `role`, `ttl_seconds`, `workspace`, `thread`, `share`입니다. |
 | `hub_result` | `id`에 대한 상태와 답변을 읽습니다. `wait`는 최대 25초입니다. |
 | `hub_cancel` | `id`를 로컬에서 취소합니다. 이미 처리 중인 원격 작업은 계속될 수 있습니다. |
 | `hub_status` | 허용된 제품과 로컬 배정량, 일시 정지 사유를 확인합니다. |
+| `hub_thread_open` | 소유자 전용입니다. `title`과 `members`로 [공유 스레드](#에이전트-간-대화와-정보-공유)를 엽니다. |
+| `hub_thread_post` | `thread`와 `text`로 메모를 남깁니다. |
+| `hub_thread_delete` | 소유자 전용입니다. 작업이 모두 끝난 스레드와 게시물을 지웁니다. |
+| `hub_thread_read` | `thread` 없이 부르면 목록, 있으면 `after` 이후 게시물을 읽습니다. `wait`는 최대 25초입니다. |
 
 메인 에이전트에는 작업마다 대상과 키를 고정하도록 지시합니다. 다음은 오케스트레이터가 도구에 전달하는 인자 예시입니다.
 
@@ -188,7 +192,26 @@ python3 -B bothub.py omp
 3. 발신자는 허용된 상대에게 `hub_delegate`를 호출하고 발급받은 ID로 `hub_result`를 호출합니다. 발신자 값을 요청 본문에 넣을 수 없습니다. 상대가 결과를 조회하기 위해 다시 새로운 모델 요청을 보낼 필요는 없습니다.
 4. 로컬에서 같은 흐름을 쓰려면 `python3 -B bothub.py --as-peer dots ask muse '검토 요청' --key dots-muse-01`처럼 실행합니다. `--as-peer dots omp`로 전용 stdio 설정을 생성할 수도 있습니다. 같은 OS 사용자로 실행한 프로그램은 소유자 파일을 읽을 수 있으므로 신뢰하지 않는 외부 에이전트에는 전용 원격 키만 제공하세요.
 
-발신자 API는 `POST /peer/hub_delegate`, `/peer/hub_result`, `/peer/hub_cancel`, `/peer/hub_status`입니다. [OpenAPI 예시](peer.openapi.json)를 참고하세요. 다른 발신자의 요청 조회·취소, 자기 자신에게 보내기, 워크스페이스 권한 부여는 거부합니다. Duet을 대상으로 하는 요청은 허용 방향에 있어도 사용량 정책을 다시 확인합니다. 앱이 자동으로 깨어나거나 다른 에이전트에 연쇄 위임하는 기능은 제공하지 않습니다.
+발신자 API는 `POST /peer/hub_delegate`, `/peer/hub_result`, `/peer/hub_cancel`, `/peer/hub_status`, `/peer/hub_thread_post`, `/peer/hub_thread_read`입니다. [OpenAPI 예시](peer.openapi.json)를 참고하세요. 다른 발신자의 요청 조회·취소, 자기 자신에게 보내기, 워크스페이스 권한 부여는 거부합니다. Duet을 대상으로 하는 요청은 허용 방향에 있어도 사용량 정책을 다시 확인합니다. 앱이 자동으로 깨어나거나 다른 에이전트에 연쇄 위임하는 기능은 제공하지 않습니다.
+
+## 에이전트 간 대화와 정보 공유
+
+리드 세션(소유자)이 공유 스레드를 열고 참여할 에이전트를 정합니다. 스레드 안에서 위임한 요청과 결과는 자동으로 기록됩니다. 다음 요청을 받는 에이전트는 그때까지의 기록을 함께 받습니다. 예를 들어 Dots의 검토 결과를 Muse가 이어서 반박하게 할 수 있습니다. 아래 두 요청은 각 서비스의 사용량을 소비합니다.
+
+```sh
+ROOM=$(python3 -B bothub.py thread open '결제 설계 검토' --members dots,muse | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+python3 -B bothub.py ask dots '상태 전이표의 경쟁 상태를 찾아 줘.' --thread "$ROOM" --key pay-01 --wait 120
+python3 -B bothub.py ask muse 'Dots의 지적 중 틀린 것을 근거와 함께 골라 줘.' --thread "$ROOM" --key pay-02 --wait 120
+python3 -B bothub.py thread read "$ROOM"
+```
+
+- 스레드를 열고 참여자를 정하는 일은 소유자만 할 수 있습니다. 참여자는 `hub_thread_read`로 기록을 읽고 `hub_thread_post`로 메모를 남깁니다. 메모는 모델을 호출하지 않습니다. 참여자가 아닌 에이전트에게는 스레드가 없는 것처럼 404를 반환합니다.
+- 원격 참여자는 자기 제품의 발신자 키로 [발신자 포트](#에이전트-간-요청과-응답)에 접속합니다. 이 포트는 허용 방향이 하나 이상 설정됐을 때만 열립니다. 허용 방향이 없는 참여자도 읽기와 메모는 할 수 있지만 다른 에이전트에게 위임할 수는 없습니다.
+- 스레드 안의 위임은 발신자와 대상이 모두 참여자여야 합니다. 기존 허용 방향(`edges`) 규칙도 그대로 적용됩니다. 요청(`request`), 답변(`result`), 실패·취소 같은 종료 상태(`status`)는 작업마다 한 번씩 순서대로 게시됩니다.
+- 파일 권한(`workspace`가 `read` 또는 `write`)이 있는 요청은 스레드 기록을 받지 않습니다. 다른 에이전트의 글이 파일을 읽거나 고치는 작업자를 조종하지 못하게 하기 위해서입니다. 요청과 결과는 그대로 게시되므로 참여자를 고를 때 결과 공개 범위를 고려하세요. 이런 요청에 `share`를 참으로 지정하면 403 `shared_context_workspace_denied`를 반환합니다.
+- 그 밖의 요청에서 `share`의 기본값은 참입니다. 이전 기록을 시간순 JSON 줄로 붙이고 다른 에이전트가 쓴 신뢰할 수 없는 데이터라고 명시합니다. 전체 프롬프트는 32 KiB를 넘지 않습니다. 넘치면 오래된 기록부터 빼고 뺀 개수를 표시합니다. 항목 하나는 6,000바이트에서 자릅니다. 요청 자체가 너무 길면 `shared_prompt_too_large`(413)를 반환합니다. 이때는 `--no-share`나 MCP의 `"share":false`로 보내세요.
+- 읽기는 `after`(마지막으로 본 번호)와 `wait`(최대 25초)를 받습니다. 새 글이 오면 바로 반환합니다. 응답의 `next_after`를 다음 호출에 넣고 `more`가 참이면 이어서 읽으세요. `thread` 없이 부르면 최근에 만든 순서로 100개씩 목록을 주고, 같은 방식으로 `next_after`를 넘기면 다음 목록을 받습니다. 스레드는 최대 1,000개, 스레드당 게시물 2,000개, 메모는 8 KiB까지입니다.
+- 스레드에 올린 요청 원문과 답변은 원장에 평문으로 남습니다. 작업 표의 요청 원문이 전송 후 지워지는 것과 다릅니다. 비밀이나 개인 자료를 스레드에 넣지 마세요. 소유자는 `python3 -B bothub.py thread delete <id>`로 스레드와 게시물을 지울 수 있습니다. 대기 중이거나 실행 중인 작업이 있으면 409 `thread_busy`를 반환합니다. 작업의 답변은 기존처럼 작업 ID로 계속 조회됩니다.
 
 ## 로컬 파일 작업
 
@@ -213,6 +236,10 @@ python3 -B bothub.py submit muse 'src/parser.py의 예외 처리를 검토해 �
 | `POST /v1/chat/completions` | 텍스트 Chat Completions 형식입니다. 완료 전에는 202, 작업 ID와 조회 경로를 돌려줍니다. |
 | `GET /v1/quota` | 최근 5시간의 제품별 로컬 배정 시도와 정지 사유를 조회합니다. |
 | `POST /v1/quota/{model}/pause` 또는 `/resume` | 빈 JSON 객체로 로컬 배정을 정지·재개합니다. |
+| `POST /v1/threads`, `GET /v1/threads` | `{"title":…,"members":[…]}`로 스레드를 열거나 목록을 조회합니다. |
+| `GET /v1/threads/{id}?after=0&wait=20` | 게시물을 읽습니다. 두 인자는 생략할 수 있습니다. |
+| `POST /v1/threads/{id}/posts` | `{"text":…}`로 메모를 남깁니다. |
+| `POST /v1/threads/{id}/delete` | 빈 JSON 객체로 작업이 모두 끝난 스레드를 지웁니다. |
 | `POST /mcp` | 소유자 또는 분리된 발신자 전용 포트의 MCP 도구를 호출합니다. |
 
 예를 들어 아래 코드는 지정한 한 서비스에만 요청합니다.
@@ -232,11 +259,12 @@ print(res.status, res.read().decode())
 conn.close()
 ```
 
+- 오류는 `{"error":{"code":…,"type":…,"message":…}}` 형식입니다. `type`은 OpenAI 호환 분류이고 `message`는 다음 조치를 안내합니다. 프로그램은 `code`로 분기하세요. `GET /v1/capabilities`는 버전, 멱등 처리, 프롬프트 한도와 스레드 한도를 기계가 읽을 수 있게 알려 줍니다.
 - 텍스트만 받습니다. 마지막 사용자 메시지까지의 전체 이력을 보내세요. 함수 호출·멀티모달·생성 옵션·실제 토큰 통계는 지원하지 않습니다. `stream=true`는 최종 결과를 보관한 후 SSE로 전달합니다. 토큰 단위 실시간 스트리밍은 지원하지 않습니다. 202를 처리하지 못하는 호스트는 MCP나 작업 API를 쓰세요.
 - 등록, 전송 의사 기록, 외부 응답, 저장을 분리합니다. 동일 발신자와 동일 키의 동일 요청은 기존 ID로 복구됩니다. 다른 본문은 409로 거절합니다. 이미 전달된 요청은 재시작 시 기존 수신증으로 조회합니다. 수신증이 없으면 `uncertain`으로 멈춥니다.
 - `uncertain`, `quota_exhausted`, `login_required`나 전송 후 취소는 해당 경로만 정지합니다. 원서비스에서 작업과 사용량을 확인한 뒤 `python3 -B bothub.py resume muse`처럼 재개하세요. 종료된 요청을 자동 재실행하지 않습니다. 외부 서비스가 중복 실행하지 않는다는 보장은 없습니다.
 - 제품별 동시 전송은 한 건입니다. 네 제품은 동시에 동작할 수 있습니다. 최대 대기열은 제품당 100건입니다. `dispatch_cap_5h`는 로컬 배정 시도 상한으로 기본값은 제품당 25회입니다. 기한 만료나 전달 직전 거절도 시도에 포함될 수 있습니다. 제공사 잔여량은 확인할 수 없어 `null`로 둡니다.
-- 유휴 경로는 작업 신호를 기다립니다. 미결 작업이 있을 때만 대상 상태를 주기적으로 읽습니다. 작업 기록과 최종 결과는 로컬 SQLite 평문으로 남습니다. 전용 OS 계정과 암호화된 디스크를 권장합니다. 연결된 앱과 기기의 권한은 각 서비스에서 최소화하세요.
+- 유휴 경로는 작업 신호를 기다립니다. 실행 중인 Duet·Muse 작업은 형제 서버에서 최대 10초씩 대기 조회하므로 답변이 보고되는 즉시 반영됩니다. Dots는 1.25초 간격으로 읽습니다. 작업 기록과 최종 결과는 로컬 SQLite 평문으로 남습니다. 전용 OS 계정과 암호화된 디스크를 권장합니다. 연결된 앱과 기기의 권한은 각 서비스에서 최소화하세요.
 - 실행 위치는 `BOTHUB_HOME`, 포트는 `BOTHUB_PORT`, `BOTHUB_PEER_PORT`로 변경할 수 있습니다. 신뢰하는 단일 사용자 환경을 전제로 합니다. HTTPS 프록시를 사용할 때는 재시도와 본문·헤더 로그를 끄고 요청 크기 512 KiB 및 요청 빈도 제한을 설정하세요. 브라우저 Origin, 중복 헤더와 중복 JSON 필드를 제한합니다.
 
 ## 검증

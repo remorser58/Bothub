@@ -4,10 +4,12 @@ import json
 import re
 import threading
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+from urllib.parse import parse_qsl,urlsplit
 
 import chat
-from core import FINAL, PRODUCTS, Problem, require
-from protocol import VERSIONS, rpc, invoke
+from core import (FINAL, NAMES, NOTE_BYTES, PRODUCTS, PROMPT_BYTES, READ_POSTS, THREAD_POSTS,
+                  THREADS, Problem, error_body, require)
+from protocol import VERSION, VERSIONS, rpc, invoke
 
 LIMIT=512*1024
 
@@ -21,6 +23,19 @@ def unique(pairs):
 
 def invalid_number(_):
     raise ValueError
+
+
+def query(raw, allowed):
+    """Unique non-negative integer parameters only."""
+    try:
+        pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=bool(raw),
+                          max_num_fields=len(allowed))
+    except ValueError:
+        raise Problem(400, "invalid_query") from None
+    values = dict(pairs)
+    require(len(values) == len(pairs) and values.keys() <= allowed and
+            all(re.fullmatch("[0-9]{1,15}", v) for v in values.values()), "invalid_query")
+    return {k: int(v) for k, v in values.items()}
 
 
 class Endpoint(ThreadingHTTPServer):
@@ -51,7 +66,7 @@ class Endpoint(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "BotHub/1.0"
+    server_version = "BotHub/" + VERSION
     sys_version = ""
     timeout = 10
 
@@ -121,7 +136,7 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/mcp":
             require(post,"post_only",405)
             require(self.header("MCP-Protocol-Version",VERSIONS[0]) in VERSIONS,"unsupported_protocol")
-            response=rpc(body,lambda name,args:invoke(hub,user,name,args))
+            response=rpc(body,lambda name,args:invoke(hub,user,name,args),peer=not self.server.owner)
             return self.send(202 if response is None else 200,response)
         if not self.server.owner and path.startswith("/peer/"):
             require(post,"post_only",405)
@@ -130,12 +145,32 @@ class Handler(BaseHTTPRequestHandler):
         if not post:
             if path=="/v1/models":
                 return self.send(200,{"object":"list","data":[{"id":m,"object":"model",
-                    "created":0,"owned_by":v} for m,v in PRODUCTS.items()]})
+                    "created":0,"owned_by":v,"aliases":sorted(a for a,n in NAMES.items() if n==m and a!=m)}
+                    for m,v in PRODUCTS.items()]})
             if path=="/v1/quota":
                 return self.send(200,hub.status(user))
             if path=="/v1/capabilities":
-                return self.send(200,{"fallback":False,"chat":"text_only","stream":"buffered_sse",
-                    "tools":False,"duet":"upstream_attestation_required","models":PRODUCTS})
+                return self.send(200,{"object":"bothub.capabilities","version":VERSION,
+                    "fallback":False,"chat":"text_only","stream":"buffered_sse",
+                    "tools":False,"duet":"upstream_attestation_required","models":PRODUCTS,
+                    "idempotency":{"header":"Idempotency-Key","unknown_outcome":"not_resent"},
+                    "chat_wait_seconds":self.server.chat_wait,"prompt_bytes":PROMPT_BYTES,
+                    "threads":{"members":"owner_selected","context":"json_lines_untrusted",
+                               "workspace_context":"never","delete":"owner_when_idle",
+                               "max_threads":THREADS,"max_posts":THREAD_POSTS,
+                               "note_bytes":NOTE_BYTES,"read_posts":READ_POSTS,"read_wait_seconds":25}})
+            try:
+                target=urlsplit(path)
+            except ValueError:
+                raise Problem(400,"invalid_path") from None
+            if target.path=="/v1/threads":
+                options=query(target.query,{"after"})
+                return self.send(200,hub.read(user,None,options.get("after",0)))
+            match=re.fullmatch(r"/v1/threads/([a-f0-9-]{36})",target.path)
+            if match:
+                options=query(target.query,{"after","wait"})
+                require(options.get("wait",0)<=25,"invalid_wait")
+                return self.send(200,hub.read(user,match[1],options.get("after",0),options.get("wait",0)))
             match=re.fullmatch(r"/v1/jobs/([a-f0-9-]{36})(?:\?wait=([0-9]{1,2}))?",path)
             require(match,"not_found",404)
             wait=int(match[2] or 0)
@@ -144,6 +179,17 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/v1/jobs":
             item,fresh=hub.submit(user,self.header("Idempotency-Key"),body)
             return self.send(201 if fresh else 200,item)
+        if path=="/v1/threads":
+            require(body.keys()=={"title","members"},"invalid_thread_fields")
+            return self.send(201,hub.open_thread(user,body["title"],body["members"]))
+        match=re.fullmatch(r"/v1/threads/([a-f0-9-]{36})/posts",path)
+        if match:
+            require(body.keys()=={"text"},"invalid_post_fields")
+            return self.send(201,hub.post(user,match[1],body["text"]))
+        match=re.fullmatch(r"/v1/threads/([a-f0-9-]{36})/delete",path)
+        if match:
+            require(body=={})
+            return self.send(200,hub.delete_thread(user,match[1]))
         if path=="/v1/chat/completions":
             request,stream=chat.parse(body)
             job,_=hub.submit(user,self.header("Idempotency-Key"),request)
@@ -154,8 +200,8 @@ class Handler(BaseHTTPRequestHandler):
             if job["state"] not in FINAL:
                 return self.send(202,job,more)
             err=job.get("error",job["state"])
-            return self.send(429 if job["state"]=="quota_exhausted" else 409,
-                             {"error":{"code":err,"message":err,"job_id":job["id"]}},more)
+            status=429 if job["state"]=="quota_exhausted" else 409
+            return self.send(status,error_body(status,err,job_id=job["id"]),more)
         require(body=={})
         match=re.fullmatch(r"/v1/jobs/([a-f0-9-]{36})/cancel",path)
         if match:
@@ -169,10 +215,11 @@ class Handler(BaseHTTPRequestHandler):
             user=self.authenticate()
             self.route(user,self.read_object() if self.command=="POST" else None)
         except Problem as exc:
-            self.send(exc.status,{"error":{"code":exc.code,"message":exc.code}})
+            self.send(exc.status,error_body(exc.status,exc.code))
         except (ConnectionError,TimeoutError):
             pass
         except Exception:
-            self.send(503,{"error":{"code":"service_error","message":"Check stored job state."}})
+            self.send(503,{"error":{"code":"service_error","type":"api_error",
+                                    "message":"Check stored job state."}})
 
     do_POST=do_GET=dispatch
