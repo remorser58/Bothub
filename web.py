@@ -157,6 +157,7 @@ class Handler(BaseHTTPRequestHandler):
                     "chat_wait_seconds":self.server.chat_wait,"prompt_bytes":PROMPT_BYTES,
                     "threads":{"members":"owner_selected","context":"json_lines_untrusted",
                                "workspace_context":"never","delete":"owner_when_idle",
+                               "chat_header":"X-Bothub-Thread",
                                "max_threads":THREADS,"max_posts":THREAD_POSTS,
                                "note_bytes":NOTE_BYTES,"read_posts":READ_POSTS,"read_wait_seconds":25}})
             try:
@@ -192,6 +193,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200,hub.delete_thread(user,match[1]))
         if path=="/v1/chat/completions":
             request,stream=chat.parse(body)
+            thread=self.header("X-Bothub-Thread",None)
+            if thread is not None:
+                # OpenAI-compatible clients join a shared thread with one header.
+                request["thread"]=thread
             job,_=hub.submit(user,self.header("Idempotency-Key"),request)
             job=hub.get(user,job["id"],self.server.chat_wait)
             more={"X-Job-Id":job["id"],"Location":"/v1/jobs/"+job["id"]}

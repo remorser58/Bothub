@@ -295,13 +295,14 @@ class ThreadSurfaces(unittest.TestCase):
         self.env = {"HOME": str(self.home), "BOTHUB_HOME": str(self.home), "LC_ALL": "C.UTF-8",
                     "BOTHUB_PORT": str(self.owner.server_port), "BOTHUB_PEER_PORT": str(self.peer.server_port)}
 
-    def http(self, path, data=None, actor="owner", status=200):
+    def http(self, path, data=None, actor="owner", status=200, headers=None):
         port = (self.owner if actor == "owner" else self.peer).server_port
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
             conn.request("GET" if data is None else "POST", path,
                          None if data is None else json.dumps(data).encode(),
-                         {"Authorization": "Bearer " + self.auth[actor], "Content-Type": "application/json"})
+                         {"Authorization": "Bearer " + self.auth[actor], "Content-Type": "application/json",
+                          **(headers or {})})
             response = conn.getresponse()
             body = json.loads(response.read())
             self.assertEqual(response.status, status, body)
@@ -344,6 +345,19 @@ class ThreadSurfaces(unittest.TestCase):
         posted = json.loads(self.cli("--as-peer", "dots", "thread", "post", room["id"], "끝"))
         self.assertEqual(posted["seq"], 4)
         self.cli("--as-peer", "dots", "thread", "open", "t", "--members", "dots", expected=1)
+        chat = {"model": "muse2api", "messages": [{"role": "user", "content": "채팅으로 합류"}]}
+        joined = self.http("/v1/chat/completions", chat, status=202,
+                           headers={"Idempotency-Key": "chat-1", "X-Bothub-Thread": room["id"]})
+        self.assertEqual(joined["thread"], room["id"])
+        self.hub.step("muse")
+        self.assertIn("dots 메모", self.hub.routes.prompts[-1])
+        answer = self.http("/v1/chat/completions", chat,
+                           headers={"Idempotency-Key": "chat-1", "X-Bothub-Thread": room["id"]})
+        self.assertEqual(answer["choices"][0]["message"]["content"], "answer from muse")
+        self.http("/v1/chat/completions", chat, status=409, headers={"Idempotency-Key": "chat-1"})
+        outsider = self.http("/v1/chat/completions", {**chat, "model": "gemini"}, status=403,
+                             headers={"Idempotency-Key": "chat-2", "X-Bothub-Thread": room["id"]})
+        self.assertEqual(outsider["error"]["code"], "thread_member_required")
         self.cli("--as-peer", "dots", "thread", "delete", room["id"], expected=1)
         self.assertTrue(json.loads(self.cli("thread", "delete", room["id"]))["deleted"])
         self.http(f"/v1/threads/{room['id']}", status=404)
