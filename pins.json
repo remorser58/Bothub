@@ -1,30 +1,30 @@
 {
   "muse": {
     "repo": "Musemation",
-    "commit": "c4e8ee1402638f10ccd9883a01a6744f52f80ede",
+    "commit": "00a330f85f7e78fc638ed03de1b1a15700e886fe",
     "files": {
-      "chat.py": "229eae57bba2cdb5318399b026e757c3ef26515c3acc8e312418b73cea082f22",
-      "client.py": "2fbc57973785b0e09728e7020f4021f2afdacd97c206dd0829e340eab6d65df5",
-      "config.py": "024b943bc313ebcc7c6c1d5d66f98dac51c6d03e9f67c301fa49413690f50a1c",
+      "chat.py": "1cc25735ef1d82f1ce20b860f91b7e88d196fb2f95c94e31349443daa75bfe34",
+      "client.py": "2ddfef275e6242b03e2d3f683ba9e24f595449e962999c1fd7a3f46367c10fe5",
+      "config.py": "dd2896c3342b1a8ed1aa70420867b9365ec7cbd1542c2417a4b851b8f9de6bba",
       "connect.py": "d2248e64dfb4633c396f25387b251b22e09594f502861d5907c0d1da0143c079",
       "gadget.py": "a7a304cf72526f5b13debedce3f89bc94be526d1826416f5455c7da9c4eab15f",
-      "ledger.py": "a44044b1d3c7fb200df685944ae612e1b512a69a2abd120d8ad16f949ae233a1",
-      "server.py": "c9d6ee8317f7ce0bfef49d726e2714d0087e15fd074b8b7e9218500d1428b8d6",
-      "worker.py": "1160e4b3cc0f1f087f93d05ed28b3017c1fce3a33bbba039a18750f63192e5e4",
+      "ledger.py": "aea7f366343864dc1e507d6cd92594b0af6a6da3aaa4f8f00016e4a7be4ba022",
+      "server.py": "c95178e60e0949c1cfd3af6c9a16b51c08f9e04475aa69ed511fce25e7061409",
+      "worker.py": "45e00e31fe8c7dec6159e58defd891931de174f9db8721b31313076ffc6148d0",
       "workspace.py": "6c14746092b47b3802c098666e0e17c6fe475013e2a5b1c80c22ea25d30bd4ac"
     }
   },
   "duet": {
     "repo": "Duetomation",
-    "commit": "d5f3e1b15aa4cbab4b2973c43c5d8c584eddc6cb",
+    "commit": "b491c28d15cd428b72facc485736165cbeaeacd9",
     "files": {
-      "chat.py": "229eae57bba2cdb5318399b026e757c3ef26515c3acc8e312418b73cea082f22",
-      "client.py": "52b13f4ae4b54db9937d42a5b00730674e5a6238105f9e91f897186af4ba0e58",
-      "config.py": "bb5395a24fa96e1ee8bb5b8dd19ac20c2e82f97c75d3695eded52c13bb16c684",
+      "chat.py": "1cc25735ef1d82f1ce20b860f91b7e88d196fb2f95c94e31349443daa75bfe34",
+      "client.py": "28eae168532707f2bc99eacab9917587b8f5825f3e43ec3a36d78355d8a9a2c6",
+      "config.py": "68041b3bb1e7fcdb715b9ce36d5694b2eb16566a6b9e733b87106af979231a56",
       "connect.py": "83b947e0962b8f05fe9cb60c80cc1324e8e7248cefa4978e3a85edb91f4c6a02",
-      "ledger.py": "ed6359e911aa2e669639e9a0c57264209cac937ba69c6e547f814f4391308718",
-      "server.py": "fe70409914f5635acf1f57792391673e46af4f7bb324377603f57fd78a9f32b7",
-      "worker.py": "1160e4b3cc0f1f087f93d05ed28b3017c1fce3a33bbba039a18750f63192e5e4",
+      "ledger.py": "671e43474507e87f191adcf47d917b1caf51404ec0b1ea37272712a8e4f6d98b",
+      "server.py": "6eddcef54e5b79bea5a3917659b07047343f9548f9ac7901ba00cc34efd8e91b",
+      "worker.py": "45e00e31fe8c7dec6159e58defd891931de174f9db8721b31313076ffc6148d0",
       "workspace.py": "6c14746092b47b3802c098666e0e17c6fe475013e2a5b1c80c22ea25d30bd4ac"
     }
   }

@@ -124,13 +124,14 @@ def doctor(home,targets=None):
     return checks
 
 
-def start(home,host,*,providers=None):
+def start(home,host,*,providers=None,keyless=False):
     owner_port,peer_port=ports()
     if host:
         peer_spec(host)
     with exclusive(home),ExitStack() as stack:
         hub,auth,chat_wait=load(home)
-        owner=stack.enter_context(Endpoint(owner_port,hub,{"owner":auth["owner"]},True,chat_wait=chat_wait))
+        owner=stack.enter_context(Endpoint(owner_port,hub,{"owner":auth["owner"]},True,
+                                           chat_wait=chat_wait,keyless=keyless))
         if providers is not None:
             # First-run mode is deliberately scoped. Never resume an older job,
             # start another provider or expose a previously configured peer port.
@@ -168,6 +169,7 @@ def start(home,host,*,providers=None):
             for event in hub.wake.values():
                 event.set()
             hub.notify()
+            owner.drain(1)
             for t in workers:
                 t.join(.25)
 
@@ -216,6 +218,9 @@ def call(home,user,name,args):
         return send(home,user,"/v1/threads/"+args["thread"]+"/posts",{"text":args["text"]})
     if name=="hub_thread_delete":
         return send(home,user,"/v1/threads/"+args["thread"]+"/delete",{})
+    if name=="hub_thread_brief":
+        return send(home,user,"/v1/threads/"+args["thread"]+"/brief",
+                    {"text":args["text"]} if "text" in args else {})
     if name=="hub_thread_read":
         if "thread" not in args:
             return send(home,user,f"/v1/threads?after={args.get('after',0)}")
@@ -257,7 +262,11 @@ def main():
     usage=cmds.add_parser("duet-usage",help="Duet의 두 사용량 한도를 로컬에서 확인합니다.")
     usage.add_argument("--record",action="store_true",help="Claude 사용량 화면에서 복사한 두 항목을 표준 입력으로 받습니다.")
     cmds.add_parser("peer-spec").add_argument("host")
-    cmds.add_parser("serve").add_argument("--public-host")
+    serve=cmds.add_parser("serve")
+    serve.add_argument("--public-host")
+    serve.add_argument("--keyless-chat",action="store_true",
+                       help="Accept chat completions without Idempotency-Key from stock OpenAI clients. "
+                            "Identical requests then join one job or replay its recent answer.")
     for c in ("pause","resume"):
         cmds.add_parser(c).add_argument("model",choices=PRODUCTS)
     for c in ("submit","ask"):
@@ -286,6 +295,10 @@ def main():
     posted.add_argument("thread")
     posted.add_argument("text")
     acts.add_parser("delete",help="Owner only. Delete an idle thread and its posts.").add_argument("thread")
+    pinned=acts.add_parser("brief",help="Owner only. Set or clear the standing summary of a thread.")
+    pinned.add_argument("thread")
+    pinned.add_argument("text",nargs="?",help="Summary text, or - for stdin. Leave out with --clear.")
+    pinned.add_argument("--clear",action="store_true")
     reading=acts.add_parser("read",help="List threads, or read posts of one thread.")
     reading.add_argument("thread",nargs="?")
     reading.add_argument("--after",type=int,default=0)
@@ -319,7 +332,7 @@ def main():
     if cmd=="doctor":
         return doctor(home)
     if cmd=="serve":
-        return start(home,args["public_host"])
+        return start(home,args["public_host"],keyless=args["keyless_chat"])
     if cmd=="mcp":
         return stdio(home,user)
     if cmd=="peer-spec":
@@ -342,6 +355,12 @@ def main():
             return call(home,user,"hub_thread_post",{"thread":args["thread"],"text":text})
         if action=="delete":
             return call(home,user,"hub_thread_delete",{"thread":args["thread"]})
+        if action=="brief":
+            require((args["text"] is None)==args["clear"],"invalid_brief")
+            if args["clear"]:
+                return call(home,user,"hub_thread_brief",{"thread":args["thread"]})
+            text=sys.stdin.buffer.read(4097).decode() if args["text"]=="-" else args["text"]
+            return call(home,user,"hub_thread_brief",{"thread":args["thread"],"text":text})
         options={k:args[k] for k in ("thread","after","wait") if args[k] is not None}
         return call(home,user,"hub_thread_read",options)
     if cmd in ("status","get","cancel"):

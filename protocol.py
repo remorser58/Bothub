@@ -3,8 +3,8 @@ import json
 from core import NAMES, PRODUCTS, ROLES, UUID, Problem, require
 
 VERSIONS=("2025-11-25","2025-06-18","2025-03-26","2024-11-05")
-VERSION="1.1.0"
-OWNER_ONLY={"hub_thread_open","hub_thread_delete"}
+VERSION="1.2.0"
+OWNER_ONLY={"hub_thread_open","hub_thread_delete","hub_thread_brief"}
 
 
 def tool(name, description, fields, required=()):
@@ -37,6 +37,9 @@ TOOLS=[
          {"title":{"type":"string","minLength":1,"maxLength":240},
           "members":{"type":"array","minItems":1,"maxItems":len(PRODUCTS),"uniqueItems":True,
                      "items":{"type":"string","enum":list(NAMES)}}},("title","members")),
+    tool("hub_thread_brief","Owner only. Set the lead's standing summary of a thread. Every shared "
+         "request starts with it, also after old posts no longer fit. Omit text to clear it.",
+         {"thread":THREAD,"text":{"type":"string","minLength":1,"maxLength":4096}},("thread",)),
     tool("hub_thread_delete","Owner only. Delete a thread and its posts once none of its jobs are "
          "queued or running. Job results stay readable by id.",{"thread":THREAD},("thread",)),
     tool("hub_thread_post","Post a note to a thread you belong to. Other members can read it. No model is called.",
@@ -65,6 +68,8 @@ def check(name,args):
     require(type(after) is int and after>=0,"invalid_after")
     if "thread" in args:
         require(isinstance(args["thread"],str) and UUID.fullmatch(args["thread"]),"invalid_thread")
+    if name=="hub_thread_brief" and "text" in args:
+        require(isinstance(args["text"],str),"invalid_brief")
 
 
 def invoke(hub,user,name,args):
@@ -82,6 +87,8 @@ def invoke(hub,user,name,args):
         return hub.post(user,args["thread"],args["text"])
     if name=="hub_thread_delete":
         return hub.delete_thread(user,args["thread"])
+    if name=="hub_thread_brief":
+        return hub.brief(user,args["thread"],args.get("text"))
     if name=="hub_thread_read":
         return hub.read(user,args.get("thread"),args.get("after",0),args.get("wait",0))
     return hub.cancel(user,args["id"])

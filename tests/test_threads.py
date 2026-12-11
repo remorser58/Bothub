@@ -196,12 +196,17 @@ class ThreadTests(unittest.TestCase):
             self.assertEqual(self.hub.read("owner", self.room)["thread"]["posts"], 4)
 
     def test_pages_fit_the_client_limit_after_json_escaping(self):
+        self.hub.brief("owner", self.room, '"' * core.BRIEF_BYTES)
         for number in range(40):
             self.hub.post("owner", self.room, '"' * (core.NOTE_BYTES - 1) + str(number % 10))
         seen, after = [], 0
         while True:
             page = self.hub.read("dots", self.room, after=after)
-            self.assertLess(len(json.dumps(page, ensure_ascii=False).encode()), core.READ_BYTES + 32768)
+            # The largest form of a page: an MCP text field, JSON inside a JSON string.
+            call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "hub_thread_read", "arguments": {"thread": self.room, "after": after}}}
+            wrapped = protocol.rpc(call, lambda name, args: protocol.invoke(self.hub, "dots", name, args))
+            self.assertLessEqual(len(json.dumps(wrapped, ensure_ascii=False).encode()), web.LIMIT)
             seen += [p["seq"] for p in page["posts"]]
             after = page["next_after"]
             if not page["more"]:
@@ -222,15 +227,21 @@ class ThreadTests(unittest.TestCase):
         self.assertEqual(pages, [["t3", "t2"], ["t1", "t0"], ["설계 검토"]])
         self.assertEqual([t["title"] for t in self.hub.read("dots")["threads"]], ["설계 검토"])
 
-    def test_a_prompt_that_fits_an_empty_thread_is_accepted(self):
-        empty = self.hub.open_thread("owner", "빈 방", ["muse"])["id"]
-        with self.hub.tx(write=False) as db:
-            info = self.hub._thread(db, "owner", empty)
-            overhead = len(core.Hub._context(db, info, "owner", "x").encode()) - 1
-        exact = "x" * (core.PROMPT_BYTES - overhead)
-        job, _ = self.hub.submit("owner", "fit", {"model": "muse", "prompt": exact, "thread": empty})
-        self.hub.step("muse")
-        self.assertEqual(len(self.routes.prompts[0].encode()), core.PROMPT_BYTES)
+    def test_a_prompt_that_fits_exactly_is_accepted(self):
+        for number, brief in enumerate((None, "합의 사항")):
+            empty = self.hub.open_thread("owner", "빈 방", ["muse"])["id"]
+            if brief:
+                self.hub.brief("owner", empty, brief)
+            with self.hub.tx(write=False) as db:
+                info = self.hub._thread(db, "owner", empty)
+                overhead = len(core.Hub._context(db, info, "owner", "x").encode()) - 1
+            exact = "x" * (core.PROMPT_BYTES - overhead)
+            request = {"model": "muse", "prompt": exact, "thread": empty}
+            self.hub.submit("owner", f"fit{number}", request)
+            self.hub.step("muse")
+            self.assertEqual(len(self.routes.prompts[-1].encode()), core.PROMPT_BYTES)
+            with self.assertRaisesRegex(core.Problem, "shared_prompt_too_large"):
+                self.hub.submit("owner", f"over{number}", {**request, "prompt": exact + "x"})
 
     def test_bad_thread_arguments_keep_the_request_id(self):
         call = {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
@@ -248,6 +259,36 @@ class ThreadTests(unittest.TestCase):
             self.assertEqual(self.hub._poll_wait("muse"), 3)
         with patch("core.time.time", return_value=1020):
             self.assertEqual(self.hub._poll_wait("muse"), 1)
+
+    def test_the_brief_leads_shared_context_and_survives_overflow(self):
+        self.hub.brief("owner", self.room, "합의: 재시도는 멱등 키로만 한다")
+        for number in range(10):
+            self.hub.post("dots", self.room, str(number) + "가" * 2700)
+        self.ask("owner", "muse", "요약해", "a")
+        shared = self.routes.prompts[0]
+        lines = context(shared)
+        self.assertEqual(lines[0], {"from": "owner", "kind": "brief", "text": "합의: 재시도는 멱등 키로만 한다"})
+        self.assertGreater(lines[1]["omitted"], 0)
+        self.assertLessEqual(len(shared.encode()), core.PROMPT_BYTES)
+        self.assertIn("lead's own summary", shared)
+        with self.assertRaisesRegex(core.Problem, "owner_only"):
+            self.hub.brief("dots", self.room, "가로채기")
+        with self.assertRaisesRegex(core.Problem, "invalid_brief"):
+            self.hub.brief("owner", self.room, "x" * (core.BRIEF_BYTES + 1))
+        self.assertEqual(self.hub.read("dots", self.room)["thread"]["brief"], "합의: 재시도는 멱등 키로만 한다")
+        listed = self.hub.read("dots")["threads"][0]
+        self.assertEqual((listed["has_brief"], "brief" in listed), (True, False))
+        self.assertFalse(self.hub.brief("owner", self.room)["has_brief"])
+        self.ask("owner", "muse", "다시", "b")
+        self.assertNotIn("brief", [line.get("kind") for line in context(self.routes.prompts[1])])
+        self.assertNotIn("lead's own summary", self.routes.prompts[1])
+        self.hub.brief("owner", self.room, "지워질 요약")
+        # An earlier release deletes the thread row without knowing the briefs table.
+        with sqlite3.connect(self.path, isolation_level=None) as db:
+            db.execute("DELETE FROM threads WHERE id=?", (self.room,))
+        db.close()
+        with self.hub.tx(write=False) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM briefs").fetchone()[0], 0)
 
     def test_long_poll_wakes_on_a_new_post(self):
         last = self.hub.read("dots", self.room)["next_after"]
@@ -325,7 +366,8 @@ class ThreadSurfaces(unittest.TestCase):
         listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
         peer_tools = {t["name"] for t in self.http("/mcp", listing, "dots")["result"]["tools"]}
         owner_tools = {t["name"] for t in self.http("/mcp", listing)["result"]["tools"]}
-        self.assertEqual(owner_tools - peer_tools, {"hub_thread_open", "hub_thread_delete"})
+        self.assertEqual(owner_tools - peer_tools,
+                         {"hub_thread_open", "hub_thread_delete", "hub_thread_brief"})
         self.http("/peer/hub_thread_post", {"thread": room["id"], "text": "dots 메모"}, "dots")
         self.http("/peer/hub_thread_read", {"thread": room["id"]}, "duet", 404)
         read = self.http(f"/v1/threads/{room['id']}?after=0&wait=0")
@@ -358,6 +400,23 @@ class ThreadSurfaces(unittest.TestCase):
         outsider = self.http("/v1/chat/completions", {**chat, "model": "gemini"}, status=403,
                              headers={"Idempotency-Key": "chat-2", "X-Bothub-Thread": room["id"]})
         self.assertEqual(outsider["error"]["code"], "thread_member_required")
+        pinned = self.http(f"/v1/threads/{room['id']}/brief", {"text": "합의: 재시도 금지"})
+        self.assertEqual((pinned["brief"], pinned["has_brief"]), ("합의: 재시도 금지", True))
+        self.assertEqual(json.loads(self.cli("--as-peer", "dots", "thread", "read", room["id"]))
+                         ["thread"]["brief"], "합의: 재시도 금지")
+        self.cli("--as-peer", "dots", "thread", "brief", room["id"], "가로채기", expected=1)
+        self.cli("thread", "brief", room["id"], expected=1)
+        self.assertEqual(json.loads(self.cli("thread", "brief", room["id"], "CLI 요약"))["brief"], "CLI 요약")
+        self.assertFalse(json.loads(self.cli("thread", "brief", room["id"], "--clear"))["has_brief"])
+        self.http(f"/v1/threads/{room['id']}/brief", {"text": "남는 요약"})
+        # A null is refused. Only leaving text out clears the brief.
+        self.assertEqual(self.http(f"/v1/threads/{room['id']}/brief", {"text": None}, status=400)
+                         ["error"]["code"], "invalid_brief")
+        null = {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+            "name": "hub_thread_brief", "arguments": {"thread": room["id"], "text": None}}}
+        self.assertEqual(self.http("/mcp", null)["result"]["content"][0]["text"], "invalid_brief")
+        self.assertEqual(self.http(f"/v1/threads/{room['id']}")["thread"]["brief"], "남는 요약")
+        self.assertFalse(self.http(f"/v1/threads/{room['id']}/brief", {})["has_brief"])
         self.cli("--as-peer", "dots", "thread", "delete", room["id"], expected=1)
         self.assertTrue(json.loads(self.cli("thread", "delete", room["id"]))["deleted"])
         self.http(f"/v1/threads/{room['id']}", status=404)
@@ -369,7 +428,8 @@ class ThreadSurfaces(unittest.TestCase):
         self.assertTrue(reply.startswith(b"HTTP/1.0 400"), reply[:80])
         self.assertIn(b'"invalid_path"', reply)
         info = self.http("/v1/capabilities")
-        self.assertEqual((info["version"], info["threads"]["max_posts"]), ("1.1.0", core.THREAD_POSTS))
+        self.assertEqual((info["version"], info["threads"]["max_posts"]),
+                         (protocol.VERSION, core.THREAD_POSTS))
         self.assertIn("muse2api", next(m for m in self.http("/v1/models")["data"] if m["id"] == "muse")["aliases"])
 
 

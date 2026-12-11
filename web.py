@@ -3,12 +3,14 @@ import hmac
 import json
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from urllib.parse import parse_qsl,urlsplit
 
 import chat
-from core import (FINAL, NAMES, NOTE_BYTES, PRODUCTS, PROMPT_BYTES, READ_POSTS, THREAD_POSTS,
-                  THREADS, Problem, error_body, require)
+from core import (BRIEF_BYTES, FINAL, NAMES, NOTE_BYTES, PRODUCTS, PROMPT_BYTES, READ_POSTS,
+                  FAILURE_SECONDS, REPLAY_SECONDS, THREAD_POSTS, THREADS, Problem, error_body,
+                  require)
 from protocol import VERSION, VERSIONS, rpc, invoke
 
 LIMIT=512*1024
@@ -38,15 +40,34 @@ def query(raw, allowed):
     return {k: int(v) for k, v in values.items()}
 
 
+def failure(job):
+    """Status and body for a chat job that has no answer."""
+    if job["state"] not in FINAL:
+        return 504, error_body(504, "still_running", job_id=job["id"])
+    status = 429 if job["state"] == "quota_exhausted" else 409
+    return status, error_body(status, job.get("error", job["state"]), job_id=job["id"])
+
+
 class Endpoint(ThreadingHTTPServer):
     request_queue_size = 32
     daemon_threads = True
+    keepalive = 15  # seconds between comment lines on a held stream
+    held = 8        # streams kept open at once, well below the request slots
 
-    def __init__(self, port, store, auth, owner, public_host=None, chat_wait=30):
+    def __init__(self, port, store, auth, owner, public_host=None, chat_wait=30, keyless=False):
         self.store, self.auth, self.owner = store, auth, owner
-        self.public_host, self.chat_wait = public_host, chat_wait
+        self.public_host, self.chat_wait, self.keyless = public_host, chat_wait, keyless
         self.slots = threading.BoundedSemaphore(32 if owner else 12)
+        self.holds = threading.BoundedSemaphore(self.held)
         super().__init__(("127.0.0.1", port), Handler)
+
+    def drain(self, seconds):
+        """Let held streams send their last event before the process exits."""
+        until, taken = time.monotonic() + seconds, 0
+        while taken < self.held and self.holds.acquire(timeout=max(0, until - time.monotonic())):
+            taken += 1
+        for _ in range(taken):
+            self.holds.release()
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
@@ -69,6 +90,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "BotHub/" + VERSION
     sys_version = ""
     timeout = 10
+    committed = False  # True once a held stream has sent its 200 and headers
 
     def log_message(self, *args):
         pass
@@ -118,16 +140,55 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
+        headers = {}
         if status >= 400 or status == 202:
-            self.send_header("X-Should-Retry", "false")
+            headers["X-Should-Retry"] = "false"
         if status == 401:
-            self.send_header("WWW-Authenticate", "Bearer")
+            headers["WWW-Authenticate"] = "Bearer"
         if status == 405:
-            self.send_header("Allow", "POST")
-        for key, val in (extra or {}).items():
+            headers["Allow"] = "POST"
+        headers.update(extra or {})
+        for key, val in headers.items():
             self.send_header(key, val)
         self.end_headers()
         self.wfile.write(body)
+
+    def hold(self, user, key, job, extra):
+        """Keep one keyless stream open until its job ends. False when no hold is free."""
+        hub = self.server.store
+        if not self.server.holds.acquire(blocking=False):
+            return False
+        try:
+            self.send_response(200)
+            for name, value in {"Content-Type":"text/event-stream; charset=utf-8",
+                                "Cache-Control":"no-store", "Connection":"close",
+                                "X-Accel-Buffering":"no", **extra}.items():
+                self.send_header(name, value)
+            # From the first byte on, any failure is reported inside the stream.
+            self.committed = True
+            self.end_headers()
+            while job["state"] not in FINAL and not hub.stop.is_set():
+                # A comment line keeps idle timers quiet. No blank line follows it:
+                # some clients read one as an empty event.
+                self.wfile.write(b": waiting\n")
+                job = hub.get(user, job["id"], self.server.keepalive)
+            if job["state"] == "completed":
+                self.wfile.write(chat.completion(job, True))
+            else:
+                if job["state"] in FINAL:
+                    hub.told(key)
+                self.wfile.write(chat.stream_error(failure(job)[1]))
+        finally:
+            self.server.holds.release()
+        return True
+
+    def fail(self, status, body):
+        if not self.committed:
+            return self.send(status, body)
+        try:
+            self.wfile.write(chat.stream_error(body))
+        except OSError:
+            pass
 
     def route(self,user,body):
         hub=self.server.store
@@ -155,7 +216,14 @@ class Handler(BaseHTTPRequestHandler):
                     "tools":False,"duet":"upstream_attestation_required","models":PRODUCTS,
                     "idempotency":{"header":"Idempotency-Key","unknown_outcome":"not_resent"},
                     "chat_wait_seconds":self.server.chat_wait,"prompt_bytes":PROMPT_BYTES,
+                    "usage":False,"chat_controls_ignored":list(chat.IGNORED),
+                    "keyless_chat":{"enabled":self.server.keyless,"replay_seconds":REPLAY_SECONDS,
+                                    "failure_seconds":FAILURE_SECONDS,
+                                    "same_request":"joins_or_replays",
+                                    "stream":"held_sse_with_comments",
+                                    "unfinished":"504_still_running"},
                     "threads":{"members":"owner_selected","context":"json_lines_untrusted",
+                               "brief":"owner_written","brief_bytes":BRIEF_BYTES,
                                "workspace_context":"never","delete":"owner_when_idle",
                                "chat_header":"X-Bothub-Thread",
                                "max_threads":THREADS,"max_posts":THREAD_POSTS,
@@ -187,6 +255,12 @@ class Handler(BaseHTTPRequestHandler):
         if match:
             require(body.keys()=={"text"},"invalid_post_fields")
             return self.send(201,hub.post(user,match[1],body["text"]))
+        match=re.fullmatch(r"/v1/threads/([a-f0-9-]{36})/brief",path)
+        if match:
+            # Leaving text out clears the brief. A null is a mistake, not a request to clear.
+            require(body.keys()<={"text"} and ("text" not in body or isinstance(body["text"],str)),
+                    "invalid_brief")
+            return self.send(200,hub.brief(user,match[1],body.get("text")))
         match=re.fullmatch(r"/v1/threads/([a-f0-9-]{36})/delete",path)
         if match:
             require(body=={})
@@ -197,16 +271,28 @@ class Handler(BaseHTTPRequestHandler):
             if thread is not None:
                 # OpenAI-compatible clients join a shared thread with one header.
                 request["thread"]=thread
-            job,_=hub.submit(user,self.header("Idempotency-Key"),request)
-            job=hub.get(user,job["id"],self.server.chat_wait)
+            key=self.header("Idempotency-Key",None)
+            keyless=key is None and self.server.keyless
+            if keyless:
+                # A stock OpenAI client sends no key. Identical requests share one job instead.
+                request=chat.canonical(request)
+                key=hub.auto_key(user,request)
+            job,_=hub.submit(user,key or "",request)
             more={"X-Job-Id":job["id"],"Location":"/v1/jobs/"+job["id"]}
+            if keyless and stream and job["state"] not in FINAL and self.hold(user,key,job,more):
+                return
+            job=hub.get(user,job["id"],self.server.chat_wait)
             if job["state"]=="completed":
                 return self.send(200,chat.completion(job,stream),more)
-            if job["state"] not in FINAL:
+            if job["state"] not in FINAL and not keyless:
                 return self.send(202,job,more)
-            err=job.get("error",job["state"])
-            status=429 if job["state"]=="quota_exhausted" else 409
-            return self.send(status,error_body(status,err,job_id=job["id"]),more)
+            status,body=failure(job)
+            if status==504:
+                # The same request sent again joins this job, so a client may retry at once.
+                more.update({"X-Should-Retry":"true","Retry-After":"1"})
+            elif keyless:
+                hub.told(key)
+            return self.send(status,body,more)
         require(body=={})
         match=re.fullmatch(r"/v1/jobs/([a-f0-9-]{36})/cancel",path)
         if match:
@@ -220,11 +306,11 @@ class Handler(BaseHTTPRequestHandler):
             user=self.authenticate()
             self.route(user,self.read_object() if self.command=="POST" else None)
         except Problem as exc:
-            self.send(exc.status,error_body(exc.status,exc.code))
+            self.fail(exc.status,error_body(exc.status,exc.code))
         except (ConnectionError,TimeoutError):
             pass
         except Exception:
-            self.send(503,{"error":{"code":"service_error","type":"api_error",
+            self.fail(503,{"error":{"code":"service_error","type":"api_error",
                                     "message":"Check stored job state."}})
 
     do_POST=do_GET=dispatch
