@@ -1,7 +1,9 @@
 """Bothub state-machine tests. No socket, external tool or provider is used."""
 import ast
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import copy
+import json
 import os
 from pathlib import Path
 import re
@@ -202,13 +204,17 @@ class CoreTests(unittest.TestCase):
                 self.hub.runs(sender, job)
             self.assertEqual(refused.exception.code, "owner_only")
         routes = core.Routes({"muse": {"enabled": True, "port": 1, "key_file": "unused"}})
-        row = {"model": "muse", "handle": self.routes.handle}
+        key = patch.object(core, "_secret", return_value="local-fixture-owner")
+        key.start()
+        self.addCleanup(key.stop)
+        row = {"model": "muse", "handle": self.routes.handle, "account":None, "route":routes.binding("muse")}
         leaked = dict(RUN, output="never shown", server_note="free text")
         def page(*items):  # a page that is valid apart from its records
             return {"object": "list", "data": list(items), "next_after": 9, "more": False}
         with patch.object(core, "remote", return_value=(200, {**page(leaked), "more": True})) as sent:
             self.assertEqual(routes.runs(row, 3), {"runs": [RUN], "next_after": 9, "more": True})
-            sent.assert_called_once_with(routes.settings["muse"], f"/v1/jobs/{self.routes.handle}/runs?after=3")
+            sent.assert_called_once_with(routes.settings["muse"], f"/v1/jobs/{self.routes.handle}/runs?after=3",
+                                         token="local-fixture-owner")
         for answer, code in (((404, {"error": {"code": "not_found"}}), "run_record_unavailable"),
                              ((200, {"data": "text"}), "invalid_run_record"),
                              ((200, {"data": [RUN] * 51, "next_after": 9, "more": True}), "invalid_run_record"),
@@ -438,13 +444,14 @@ class CoreTests(unittest.TestCase):
         self.assertGreater(len(codes), 130)
         # Codes built at run time. Each family is listed here with the names it can take.
         self.assertEqual(sorted(set(computed)), sorted({
-            "code", "exc.code", "str(exc)", "job.get('error', job['state'])", "state",
+            "code", "exc.code", "str(exc)", "job.get('error', job['state'])", "state", "result['error']",
             "name + '_disabled'", "name + '_local_check_failed'",
             "name + '_server_stopped'",
             "code if isinstance(code, str) and re.fullmatch('[a-z0-9_]{1,80}', code) else 'upstream_error'"}))
         codes |= {name + tail for name in core.SINGLES
                   for tail in ("_disabled", "_local_check_failed", "_server_stopped")}
         codes |= set(core.HOLDS)  # the state that pauses a route is shown as the reason of the pause
+        codes |= core.ACCOUNT_HOLDS
         # Events of the Discord run log that are not raised codes.
         log = ast.parse((root / "discord_bridge.py").read_text())
         codes |= {node.args[1].value for node in ast.walk(log) if isinstance(node, ast.Call)
@@ -541,3 +548,328 @@ class CoreTests(unittest.TestCase):
             self.assertFalse(self.hub.step("duet"))
             self.assertTrue(all(call.args[1] == "/v1/capabilities" and len(call.args)==2
                                 for call in request.call_args_list))
+
+
+class PoolLedgerTests(unittest.TestCase):
+    def setUp(self):
+        tmp=TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home=Path(tmp.name)
+        self.key=self.home/"owner.key"
+        self.key.write_text("temporary-owner-key")
+        self.key.chmod(0o600)
+        self.cfg={"enabled":True,"port":1,"key_file":str(self.key),"accounts":["alpha","beta"]}
+        self.policy={"fallback":False,"worker_accounts":["default","alpha","beta"],
+                     "transport":{"musemation":"connector"}}
+        self.routes=core.Routes({"muse":self.cfg})
+        self.path=self.home/"ledger.sqlite3"
+        self.hub=core.Hub(self.path,self.routes,create=True)
+        self.posts,self.polls=[],[]
+        self.wire={}
+        # What the sibling itself says: each worker account's own stop, and a refusal of new jobs.
+        self.stops,self.refusal={},None
+        wire=patch.object(core,"remote",side_effect=self.remote)
+        wire.start()
+        self.addCleanup(wire.stop)
+
+    def remote(self,cfg,path,body=None,key=None,epoch=None,**options):
+        if path=="/v1/capabilities":
+            return 200,self.policy
+        if path=="/v1/accounts":
+            return 200,{"object":"list","data":[{"account":name,"paused":self.stops.get(name)}
+                                                for name in self.policy["worker_accounts"]]}
+        if "/runs?" in path:
+            return 200,{"data":[],"next_after":0,"more":False}
+        if path=="/v1/jobs" and self.refusal:
+            return self.refusal[0],{"error":{"code":self.refusal[1]}}
+        if path=="/v1/jobs":
+            self.posts.append((body.copy(),key,epoch,options))
+            uid=str(uuid.uuid4())
+            job={**body,"id":uid,"state":"queued"}
+            self.wire[uid]=job
+            return 201,job.copy()
+        uid=path.split("/")[-1].split("?")[0]
+        self.polls.append(uid)
+        job=self.wire[uid]
+        return 200,{**job,"state":"completed","output":job.get("account","legacy")}
+
+    def submit(self,key,model="muse"):
+        return self.hub.submit("owner",key,{"model":model,"prompt":"turn"})
+
+    def reopen(self):
+        self.hub=core.Hub(self.path,self.routes)
+        self.hub.recover()
+
+    def test_account_disappears_after_admission_and_removed_handle_is_never_polled(self):
+        left,_=self.submit("old")
+        right,_=self.submit("other")
+        self.cfg["accounts"].reverse()
+        self.policy["worker_accounts"].remove("alpha")
+        self.hub.step("muse",left["account"])
+        self.assertEqual(self.hub.get("owner",left["id"])["state"],"blocked")
+        self.assertFalse(self.posts)
+        self.hub.step("muse",right["account"])
+        self.assertEqual([(b["account"],o["muse_transport"]) for b,_,_,o in self.posts],[("beta","connector")])
+        self.cfg["accounts"]=["alpha"]
+        self.reopen()
+        final=self.hub.get("owner",right["id"])
+        self.assertEqual((final["account"],final["state"],final["error"]),("beta","uncertain","route_changed"))
+        self.cfg["accounts"].append("beta")
+        self.reopen()
+        self.assertEqual([row["paused"] for row in self.hub.status("owner")["muse"]["accounts"]],
+                         ["unknown_account","uncertain"])
+        self.assertFalse(self.submit("other")[1])
+        self.hub.step("muse","beta")
+        self.assertFalse(self.polls)
+        self.assertEqual(len(self.posts),1)
+
+    def test_mismatched_sibling_poll_quarantines_only_its_account(self):
+        one,_=self.submit("one")
+        two,_=self.submit("two")
+        self.hub.step("muse","alpha")
+        self.hub.step("muse","beta")
+        self.cfg["accounts"].reverse()
+        self.reopen()
+        first,second=self.wire
+        self.wire[first]["account"]="beta"
+        self.hub.step("muse","alpha")
+        self.hub.step("muse","beta")
+        wrong=self.hub.get("owner",one["id"])
+        self.assertEqual((wrong["state"],wrong["account"]),("uncertain","alpha"))
+        self.assertNotIn("output",wrong)
+        self.assertEqual(self.hub.get("owner",two["id"])["output"],"beta")
+        self.assertEqual(self.polls,[first,second])
+        self.assertEqual(len(self.posts),2)
+        self.assertEqual(self.submit("fresh")[0]["account"],"beta")
+
+    def test_missing_sibling_receipt_pin_cannot_claim_a_different_workers_answer(self):
+        first,_=self.submit("one")
+        held,_=self.submit("held")
+        self.hub.control("muse",True,account="beta")
+        def no_pin(*args,**kwargs):
+            status,job=self.remote(*args,**kwargs)
+            if args[1]=="/v1/jobs":
+                job.pop("account")
+            return status,job
+        with patch.object(core,"remote",side_effect=no_pin):
+            self.hub.step("muse","alpha")
+        self.assertEqual(self.hub.get("owner",first["id"])["state"],"uncertain")
+        self.assertFalse(self.hub.step("muse","beta"))
+        self.assertEqual(self.hub.get("owner",held["id"])["state"],"queued")
+        self.assertFalse(self.submit("one")[1])
+        self.assertEqual(len(self.posts),1)
+
+    def test_competing_workers_reserve_the_last_route_slot_only_once(self):
+        self.hub.cap=1
+        self.submit("one")
+        self.submit("two")
+        barrier=threading.Barrier(2)
+        def compete(account):
+            barrier.wait(2)
+            return self.hub.claim("muse",account)
+        with ThreadPoolExecutor(2) as calls:
+            claimed=list(calls.map(compete,("alpha","beta")))
+        self.assertEqual(sum(row is not None for row in claimed),1)
+        state=self.hub.status("owner")["muse"]
+        self.assertEqual((state["queued"],state["in_flight"],state["dispatches_5h"]),(1,1,1))
+        self.assertEqual(sorted(row["in_flight"] for row in state["accounts"]),[0,1])
+
+    def test_sending_without_receipt_survives_resume_on_original_member_only(self):
+        one,_=self.submit("one")
+        two,_=self.submit("two")
+        self.assertEqual(self.hub.claim("muse","alpha")["id"],one["id"])
+        self.reopen()
+        self.assertEqual(self.hub.get("owner",one["id"])["error"],"restart_without_receipt")
+        self.hub.step("muse","beta")
+        self.hub.step("muse","beta")
+        self.assertEqual(self.hub.get("owner",two["id"])["output"],"beta")
+        self.hub.control("muse",False,account="alpha")
+        replay,fresh=self.submit("one")
+        self.assertEqual((replay["state"],replay["id"],fresh),("uncertain",one["id"],False))
+        self.assertFalse(self.hub.step("muse","alpha"))
+        self.assertEqual([body["account"] for body,_,_,_ in self.posts],["beta"])
+
+    def test_pooled_duet_consent_and_owner_key_fence_the_actual_post(self):
+        self.policy.update(transport={"duetomation":"connector"},duet_billing="claude_plan_opt_in",
+                           duet_consent_epoch="a"*32)
+        self.routes=core.Routes({"duet":self.cfg})
+        self.reopen()
+        one,_=self.submit("one","duet")
+        self.policy["duet_consent_epoch"]="b"*32
+        self.hub.step("duet","alpha")
+        self.assertEqual(self.hub.get("owner",one["id"])["error"],"route_changed")
+        two,_=self.submit("two","duet")
+        original=self.routes.submit
+        def rotate_just_before_post(row):
+            self.key.write_text("replacement-local-key")
+            return original(row)
+        with patch.object(self.routes,"submit",side_effect=rotate_just_before_post):
+            self.hub.step("duet",two["account"])
+        self.assertEqual(self.hub.get("owner",two["id"])["error"],"route_changed")
+        self.assertFalse(self.posts)
+        three,_=self.submit("three","duet")
+        self.hub.step("duet",three["account"])
+        self.assertEqual([(b["account"],key,epoch,o["token"]) for b,key,epoch,o in self.posts],
+                         [(three["account"],"bothub-"+three["id"],"b"*32,"replacement-local-key")])
+
+    def test_a_member_its_provider_stopped_gets_no_new_job(self):
+        self.stops["alpha"]="account_dispatch_cap"
+        self.assertEqual(self.submit("one")[0]["account"],"beta")
+        self.stops["beta"]="manual"
+        with self.assertRaisesRegex(core.Problem,"accounts_unavailable"):
+            self.submit("two")
+        self.stops.clear()
+        self.assertEqual(self.submit("two")[0]["account"],"alpha")
+        self.assertFalse(self.posts)
+
+    def test_a_refusal_for_the_whole_sibling_holds_no_member(self):
+        def paused():
+            state=self.hub.status("owner")["muse"]
+            return state["paused"],[row["paused"] for row in state["accounts"]]
+        one,_=self.submit("one")
+        self.refusal=(409,"manual")  # the owner paused the sibling's route after admission
+        self.hub.step("muse","alpha")
+        done=self.hub.get("owner",one["id"])
+        self.assertEqual((done["state"],done["error"]),("failed","upstream_rejected"))
+        self.assertEqual(paused(),(None,[None,None]))
+        # The same answer while the sibling stopped this worker account itself holds that member.
+        two,_=self.submit("two")
+        self.assertEqual(two["account"],"beta")
+        self.stops["beta"]="manual"
+        self.hub.step("muse","beta")
+        self.assertEqual(self.hub.get("owner",two["id"])["error"],"upstream_account_paused")
+        self.assertEqual(paused(),(None,[None,"upstream_account_paused"]))
+        # A stop of the whole sibling that needs a check holds the route, as without a pool.
+        three,_=self.submit("three")
+        self.assertEqual(three["account"],"alpha")
+        self.refusal=(409,"uncertain")
+        self.hub.step("muse","alpha")
+        self.assertEqual(self.hub.get("owner",three["id"])["state"],"uncertain")
+        self.assertEqual(paused(),("uncertain",[None,"upstream_account_paused"]))
+        self.assertFalse(self.posts)
+
+    def test_command_records_stay_readable_after_the_pool_changes(self):
+        one,_=self.submit("one")
+        self.hub.step("muse","alpha")
+        with self.hub.tx(write=False) as db:
+            pooled=dict(db.execute("SELECT * FROM jobs WHERE id=?",(one["id"],)).fetchone())
+        plain={k:v for k,v in self.cfg.items() if k!="accounts"}
+        legacy={"model":"muse","account":None,"handle":str(uuid.uuid4()),
+                "route":core.digest(["muse",plain,core.digest("temporary-owner-key")])+":connector"}
+        empty={"runs":[],"next_after":0,"more":False}
+        for accounts in (["alpha","beta"],["beta"],None):  # as sent, the member removed, the pool removed
+            self.cfg.pop("accounts",None)
+            if accounts:
+                self.cfg["accounts"]=accounts
+            for row in (pooled,legacy):
+                with self.subTest(accounts=accounts,member=row["account"]):
+                    self.assertEqual(self.routes.runs(row),empty)
+        # Another endpoint or another key is another provider: nothing is read from it.
+        self.cfg["port"]=2
+        with self.assertRaisesRegex(core.Problem,"run_record_unavailable"):
+            self.routes.runs(legacy)
+        self.cfg["port"]=1
+        self.key.write_text("another-owner-key")
+        for row in (pooled,legacy):
+            with self.assertRaisesRegex(core.Problem,"run_record_unavailable"):
+                self.routes.runs(row)
+
+    def test_long_status_reads_on_one_sibling_are_bounded(self):
+        with patch.object(core,"POLL_SLOTS",1):
+            self.reopen()
+        one,_=self.submit("one")
+        two,_=self.submit("two")
+        self.hub.step("muse","alpha")
+        self.hub.step("muse","beta")
+        entered,release,waits=threading.Event(),threading.Event(),[]
+        def slow(cfg,path,body=None,key=None,epoch=None,**options):
+            if body is not None or "/v1/jobs/" not in path:
+                return self.remote(cfg,path,body,key,epoch,**options)
+            waits.append(options["wait"])
+            if options["wait"]:
+                entered.set()
+                release.wait(3)
+                return self.remote(cfg,path,body,key,epoch,**options)
+            return 200,dict(self.wire[path.split("/")[-1].split("?")[0]])  # still running
+        with patch.object(core,"remote",side_effect=slow),ThreadPoolExecutor(1) as calls:
+            waiting=calls.submit(self.hub.step,"muse","alpha")
+            try:
+                self.assertTrue(entered.wait(2))
+                # The one waiting read is taken: beta reads once without waiting and asks again later.
+                self.assertFalse(self.hub.step("muse","beta"))
+                self.assertEqual(waits[-1],0)
+                self.assertEqual(self.hub.next_delay("muse","beta"),1.25)
+            finally:
+                release.set()
+            self.assertTrue(waiting.result(2))
+            self.assertTrue(self.hub.step("muse","beta"))
+        self.assertGreater(waits[-1],0)
+        self.assertEqual([self.hub.get("owner",job["id"])["state"] for job in (one,two)],["completed"]*2)
+
+    def test_legacy_v1_job_is_polled_with_its_stored_handle_and_fingerprint(self):
+        self.cfg.pop("accounts")
+        uid,handle=str(uuid.uuid4()),str(uuid.uuid4())
+        request={"model":"muse","prompt":"turn"}
+        path=self.home/"v1.db"
+        path.touch(mode=0o600)
+        cfg_hash=core.digest(["muse",self.cfg,core.digest("temporary-owner-key")])
+        now=int(time.time())
+        with closing(sqlite3.connect(path)) as old, old:
+            old.executescript("""PRAGMA user_version=1;
+              CREATE TABLE jobs(id TEXT PRIMARY KEY,sender TEXT,model TEXT,idem TEXT,fingerprint TEXT,
+                 role TEXT,workspace TEXT,prompt TEXT,route TEXT,state TEXT,created_at INTEGER,deadline INTEGER,
+                 sent_at INTEGER,ended_at INTEGER,handle TEXT,output TEXT,error TEXT,UNIQUE(sender,idem));
+              CREATE TABLE holds(model TEXT PRIMARY KEY,reason TEXT NOT NULL);""")
+            old.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (uid,"owner","muse",core.digest("old"),core.digest(core.normalize(request)),
+                         "worker","none",None,cfg_hash+":connector","running",now,now+600,now,None,handle,None,None))
+        self.wire[handle]={"id":handle,"model":"musemation"}
+        self.path=path
+        self.reopen()
+        self.hub.step("muse")
+        replay,fresh=self.submit("old")
+        self.assertFalse(fresh)
+        self.assertEqual((replay["id"],replay["output"]),(uid,"legacy"))
+        self.assertNotIn("account",replay)
+        self.assertFalse(self.posts)
+        self.assertEqual(self.polls,[handle])
+
+
+class PoolConfigTests(unittest.TestCase):
+    def test_load_validates_explicit_members_including_dots_physical_identity(self):
+        import bothub
+        with TemporaryDirectory() as tmp:
+            home=Path(tmp)
+            old_mode=os.umask(0o077)
+            try:
+                bothub.init(home)
+            finally:
+                os.umask(old_mode)
+            config=copy.deepcopy(bothub.DEFAULTS)
+            def load(route,changes):
+                doc={**config,route:changes}
+                (home/"config.json").write_text(json.dumps(doc))
+                return bothub.load(home)[0].routes
+            for target in ("duet","muse","gemini"):
+                cfg={**config[target],"accounts":["alpha","b_2"]}
+                self.assertEqual(load(target,cfg).accounts(target),("alpha","b_2"))
+                boundary = "A" + "x" * 63
+                invalid = [[boundary+"x"]] if target == "gemini" else [["A"],["x"*33]]
+                if target == "gemini":
+                    self.assertEqual(load(target,{**cfg,"accounts":[boundary]}).accounts(target),(boundary,))
+                for bad in ([],["alpha","alpha"],[True],"alpha",[f"a{i}" for i in range(33)],*invalid):
+                    with self.subTest(target=target,accounts=bad),self.assertRaisesRegex(core.Problem,"invalid_account_pool"):
+                        load(target,{**cfg,"accounts":bad})
+            legacy={**config["gemini"],"account":"Legacy-7"}
+            self.assertEqual(load("gemini",legacy).accounts("gemini"),())
+            with self.assertRaisesRegex(core.Problem,"invalid_account_pool"):
+                load("gemini",{**legacy,"accounts":["alpha"]})
+            one={"account":"alpha","agent":"Worker.1","dot":"TEST"}
+            two={"agent":"second","dot":"NEXT","project":"other","socket":"/tmp/second.sock"}
+            dots={"enabled":True,"socket":"/tmp/first.sock","project":"proj","agents":[one,two]}
+            self.assertEqual(load("dots",dots).accounts("dots"),("alpha","second"))
+            for bad in ([one,{**one,"account":"beta","dot":"different"}],
+                        [one,{**two,"account":"alpha"}],[{**two,"socket":"relative.sock"}],
+                        [{"agent":"second"}],[{**one,"oops":1}]):
+                with self.subTest(agents=bad),self.assertRaisesRegex(core.Problem,"invalid_account_pool"):
+                    load("dots",{**dots,"agents":bad})

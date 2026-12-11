@@ -29,6 +29,11 @@ code,.id{font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wr
 .meter{height:6px;border-radius:3px;background:var(--bar);overflow:hidden}
 .meter i{display:block;height:100%;background:var(--ok)}
 .meter i.full{background:var(--warn)}
+.accounts{margin-top:12px;border-top:1px solid var(--line);padding-top:8px;font-size:13px}
+.accounts summary{cursor:pointer}
+.accounts ul{margin:4px 0 0;padding:0;list-style:none}
+.accounts li{padding:6px 0;overflow-wrap:anywhere}
+.accounts li+li{border-top:1px solid var(--line)}
 ul.todo{list-style:none;margin:0;padding:0;display:grid;gap:8px}
 ul.todo li{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--warn);
 border-radius:8px;padding:10px 14px}
@@ -96,7 +101,13 @@ def attention(data, now):
             held = whole(route.get("queued")) + whole(route.get("in_flight"))
             items.append(("bad", f"{NAMES.get(name, name)} 경로가 멈춰 있습니다 ({route['paused']})."
                           + (f" 끝나지 않은 작업 {held}건이 기다립니다." if held else ""), hint(route["paused"])))
-        elif route.get("configured") and whole(route.get("dispatches_5h")) >= (whole(route.get("dispatch_cap_5h")) or 1 << 62):
+            continue
+        for member in route.get("accounts", []):
+            queued = whole(member.get("queued"))
+            if member.get("paused") and queued:
+                items.append(("warn", f"{NAMES.get(name, name)}의 {member['account']} 계정이 보류되어 "
+                              f"작업 {queued}건이 기다립니다.", hint(member["paused"])))
+        if route.get("configured") and whole(route.get("dispatches_5h")) >= (whole(route.get("dispatch_cap_5h")) or 1 << 62):
             items.append(("warn", f"{NAMES.get(name, name)} 경로가 5시간 배정 한도에 닿았습니다.",
                           "가장 오래된 배정이 5시간을 넘기면 다시 보냅니다."))
     for job in data["recent"]["jobs"]:
@@ -111,13 +122,30 @@ def attention(data, now):
     return items
 
 
+def accounts_view(members):
+    if not members:
+        return ""
+    rows = []
+    for member in members:
+        paused = member.get("paused")
+        hold = f' <span class="warn">보류 · {text(paused)}</span>' if paused else ""
+        rows.append(f'<li><b>{text(member["account"])}</b>{hold}<div class="soft">'
+                    f'대기 {whole(member.get("queued"))} · 진행 {whole(member.get("in_flight"))} · '
+                    f'5시간 배정 {whole(member.get("dispatches_5h"))}</div></li>')
+    return f'<details class="accounts"><summary>계정 {len(rows)}개</summary><ul>{"".join(rows)}</ul></details>'
+
+
 def routes(status):
     cards = []
     for name, route in status.items():
+        members = route.get("accounts", [])
+        held = sum(bool(member.get("paused")) for member in members)
         if not route.get("configured"):
             state, label = "idle", "꺼짐"
         elif route.get("paused"):
             state, label = "bad", "멈춤"
+        elif held:
+            state, label = ("bad", "전체 보류") if held == len(members) else ("warn", "일부 보류")
         else:
             state, label = "ok", "정상"
         used, cap = whole(route.get("dispatches_5h")), whole(route.get("dispatch_cap_5h"))
@@ -130,7 +158,8 @@ def routes(status):
             f'<div><b>{text(route.get("in_flight", 0))}</b><span class="soft small">진행</span></div>'
             f'<div><b>{text(used)}</b><span class="soft small">5시간 배정'
             + (f" / {text(cap)}" if cap else "") + "</span></div></div>"
-            f'<div class="meter"><i class="{"full" if share >= 100 else ""}" style="width:{share}%"></i></div></div>')
+            f'<div class="meter"><i class="{"full" if share >= 100 else ""}" style="width:{share}%"></i></div>'
+            + accounts_view(members) + '</div>')
     return '<div class="grid">' + "".join(cards) + "</div>"
 
 
@@ -144,10 +173,11 @@ def jobs(listing, now, finished):
         code = job.get("error")
         when = job.get("ended_at") if finished else job.get("created_at")
         age = span(now - when) + " 전" if type(when) is int else "—"
+        account = " · " + text(job["account"]) if job.get("account") else ""
         rows.append(
             f'<tr><td><span class="pill {tone}">{text(state)}</span>'
             + (f'<div class="soft small" title="{text(hint(code))}">{text(code)}</div>' if code and code != state else "")
-            + f'</td><td>{text(job.get("sender"))} → {text(job.get("model"))}'
+            + f'</td><td>{text(job.get("sender"))} → {text(job.get("model"))}{account}'
             f'<div class="soft small">{text(job.get("role"))} · {text(job.get("workspace"))}</div></td>'
             f'<td class="when">{clock(when)}<div class="soft small">{age}</div></td>'
             f'<td class="id">{text(job.get("thread") or "—")}</td><td class="id">{text(job.get("id"))}</td></tr>')

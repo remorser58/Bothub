@@ -75,6 +75,28 @@ class Probes(unittest.TestCase):
             with patch("core.remote",return_value=(200,{"fallback":False,"transport":t})):
                 self.assertEqual(onboarding.inspect_route(self.routes,name)["error"],"wrong_provider")
 
+    def test_account_diagnostics_export_only_requested_aliases_and_typed_state(self):
+        members=["red","blue"]
+        sample={"object":"list","data":[{"account":"red","paused":"login_required","in_flight":1,
+                                          "dispatches_5h":2,"key":"private-value"},
+                                         {"account":"other","job":{"id":"private-job"}}]}
+        with patch("onboarding.remote",return_value=(200,sample)) as read:
+            state=onboarding.account_evidence(self.routes,"muse",members)
+        self.assertEqual(state,{"red":{"state":"paused","reason":"login_required","dispatches_5h":2,"in_flight":1},
+                                "blue":{"state":"unregistered"}})
+        read.assert_called_once_with(self.routes.settings["muse"],"/v1/accounts")
+        self.routes.settings["gemini"]={"enabled":True}
+        sample={"object":"gemination.pool","accounts":[{"id":"red","state":"cooldown","retry_after_seconds":90,
+                                                      "email":"private-value"},{"id":"blue","state":"ready"}]}
+        with patch("onboarding.remote",return_value=(200,sample)) as read:
+            state=onboarding.account_evidence(self.routes,"gemini",members)
+        self.assertEqual(state,{"red":{"state":"cooldown","retry_after_seconds":90},"blue":{"state":"ready"}})
+        read.assert_called_once_with(self.routes.settings["gemini"],"/v1/pool")
+        sample["accounts"].append(sample["accounts"][0])
+        with patch("onboarding.remote",return_value=(200,sample)):
+            unknown=onboarding.account_evidence(self.routes,"gemini",members)
+        self.assertEqual([unknown[m]["state"] for m in members],["unknown","unknown"])
+
     def test_switch_from_connector_to_gadget_never_dispatched(self):
         with tempfile.TemporaryDirectory() as tmp,patch("core.remote") as http:
             hub=core.Hub(Path(tmp)/"test.sqlite",self.routes,create=True)

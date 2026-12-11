@@ -49,7 +49,7 @@ class SiblingTests(unittest.TestCase):
         self.python = [sys.executable, "-B", "-E", "-s"]
 
     @contextmanager
-    def service(self, repo):
+    def service(self, repo, accounts=()):
         private = self.root / "state"
         model = repo.name.lower()
         self.env = {"HOME": str(self.root), model.upper() + "_HOME": str(private),
@@ -57,6 +57,9 @@ class SiblingTests(unittest.TestCase):
         cmd = self.python + [str(repo / "server.py")]
         subprocess.run(cmd + ["init"], cwd=self.root, env=self.env,
                        capture_output=True, check=True, timeout=10)
+        for account in accounts:
+            subprocess.run(cmd + ["account-add", account], cwd=self.root, env=self.env,
+                           capture_output=True, check=True, timeout=10)
         owner, worker = local_ports()
         args = ["serve", "--port", str(owner), "--worker-port", str(worker)]
         if repo == MUSE:
@@ -96,6 +99,54 @@ class SiblingTests(unittest.TestCase):
                   "Ledger(sys.argv[1]).set_plan_consent(sys.argv[2] == 'allow')")
         subprocess.run(self.python + ["-c", script, str(path), "allow" if allow else "deny"],
                        cwd=DUET, env=self.env, check=True, capture_output=True, timeout=10)
+
+    def pooled_roundtrip(self, repo, model):
+        accounts = ("default", "team")
+        with self.service(repo, accounts=("team",)) as (owner, default):
+            if repo == DUET:
+                self.synthetic_policy(True)
+            routes = core.Routes({model: {**owner, "accounts": list(accounts)}})
+            db = self.root / "hub.sqlite3"
+            hub = core.Hub(db, routes, create=True)
+            requests = [{"model": model, "prompt": text} for text in ("계약 검토", "결과 요약")]
+            jobs = [hub.submit("owner", str(i), task)[0] for i, task in enumerate(requests)]
+            self.assertEqual({job["account"] for job in jobs}, set(accounts))
+            workers = {"default": default, "team": {**default, "key_file": str(self.root/"state"/"account.team.key")}}
+            proof = {}
+            # Both jobs reach their own worker while neither has returned its result.
+            for job, task in zip(jobs, requests):
+                account = job["account"]
+                hub.step(model, account=account)
+                offer = self.command(workers[account], "reserve")
+                self.assertTrue(offer["available"])
+                proof[account] = {k: offer[k] for k in ("id", "ticket")}
+                received = self.command(workers[account], "receive", proof[account])
+                self.assertEqual(received["input"], task["prompt"])
+            self.assertEqual(hub.status("owner")[model]["in_flight"], 2)
+            self.command(workers["team"], "report", {**proof["team"], "outcome": "quota_exhausted"})
+            self.command(workers["default"], "report", {**proof["default"], "outcome": "completed", "output": "완료"})
+
+            restored = core.Hub(db, routes)
+            restored.recover()
+            for account in accounts:
+                restored.step(model, account=account)
+            for i, (job, task) in enumerate(zip(jobs, requests)):
+                again, fresh = restored.submit("owner", str(i), task)
+                state = "completed" if job["account"] == "default" else "quota_exhausted"
+                self.assertEqual((fresh, again["id"], again["account"], again["state"]),
+                                 (False, job["id"], job["account"], state))
+            route = restored.status("owner")[model]
+            self.assertEqual((route["paused"], route["dispatches_5h"]), (None, 2))
+            self.assertEqual({m["account"]: m["paused"] for m in route["accounts"]},
+                             {"default": None, "team": "quota_exhausted"})
+
+    @unittest.skipUnless((MUSE / "server.py").is_file(), "requires sibling Musemation")
+    def test_muse_pool_keeps_both_worker_receipts_across_recovery(self):
+        self.pooled_roundtrip(MUSE, "muse")
+
+    @unittest.skipUnless((DUET / "server.py").is_file(), "requires sibling Duetomation")
+    def test_duet_pool_keeps_both_worker_receipts_across_recovery(self):
+        self.pooled_roundtrip(DUET, "duet")
 
     @unittest.skipUnless((DUET / "server.py").is_file(), "requires sibling Duetomation")
     def test_duet_default_gate_and_queued_consent_rotation(self):

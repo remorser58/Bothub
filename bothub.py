@@ -16,7 +16,7 @@ import threading
 import time
 
 from core import GRANTS, HINTS, PRODUCTS, NAMES, ROLES, FINAL, Hub, Routes, Problem, error_body, require
-from providers import _read_json, _secret
+from providers import account_configs, valid_account, _read_json, _secret
 from protocol import rpc, check, peer_spec
 from web import Endpoint, LIMIT
 
@@ -86,10 +86,17 @@ def load(home):
     for target in PRODUCTS:
         obj=data[target]
         require(type(obj) is dict and type(obj.get("enabled")) is bool,"invalid_route")
-        require(obj.keys()<=DEFAULTS[target].keys() | ({"account"} if target=="gemini" else set()),
-                "invalid_options")
+        extra = {"agents"} if target=="dots" else {"accounts"}
+        if target=="gemini":
+            extra.add("account")
+        require(obj.keys()<=DEFAULTS[target].keys() | extra, "invalid_options")
+        try:
+            pool = account_configs(target, obj)
+        except (ValueError, TypeError, RuntimeError):
+            raise Problem(400,"invalid_account_pool") from None
         if obj["enabled"]:
-            require(DEFAULTS[target].keys()<=obj.keys(),"incomplete_config")
+            required = {"enabled"} if target=="dots" and pool else DEFAULTS[target].keys()
+            require(required<=obj.keys(),"incomplete_config")
     edges=data["edges"]
     allowed={x+">"+y for x in PRODUCTS for y in PRODUCTS if x!=y}
     require(type(edges) is list and all(type(e) is str and e in allowed for e in edges),
@@ -133,18 +140,32 @@ def explained(check):
 
 
 def doctor(home,targets=None):
+    from onboarding import account_evidence, inspect_route
     hub,_,_=load(home)
+    status=hub.status("owner")
     checks={}
     for name,cfg in hub.routes.settings.items():
         if name not in PRODUCTS or (targets is not None and name not in targets):
             continue
         if not cfg["enabled"]:
             checks[name]={"state":"disabled"}
-        elif name not in ("duet","muse"):
-            checks[name]=hub.routes.backends.probe(name)
+            continue
+        members=status[name].get("accounts", [])
+        if name in ("duet","muse"):
+            check=inspect_route(hub.routes,name)
+        elif not hub.routes.accounts(name):
+            check=hub.routes.backends.probe(name)  # no pool: one destination, with or without a fixed account
+        elif name=="gemini":
+            check=hub.routes.backends.probe(name,account=members[0]["account"])
         else:
-            from onboarding import inspect_route
-            checks[name]=inspect_route(hub.routes,name)
+            check={}
+        if members:
+            observed=account_evidence(hub.routes,name,[m["account"] for m in members])
+            check["accounts"]=[{**m,"provider":explained(observed[m["account"]])} for m in members]
+            if name=="dots":
+                ready=sum(row["state"]=="ready" for row in observed.values())
+                check["state"]="ready" if ready==len(members) else "degraded" if ready else "blocked"
+        checks[name]=check
     return {name:explained(check) for name,check in checks.items()}
 
 
@@ -173,7 +194,9 @@ def start(home,host,*,providers=None,keyless=False):
             peers={name:auth[name] for name in PRODUCTS}
             services.append(stack.enter_context(listener(peer_port,hub,peers,False,host)))
         hub.recover()
-        workers=[threading.Thread(target=hub.run,args=(m,),name=m,daemon=True) for m in PRODUCTS]
+        workers=[threading.Thread(target=hub.run,args=(m,account),
+                                  name=f"{m}-{account}" if account is not None else m,daemon=True)
+                 for m in PRODUCTS for account in (hub.routes.accounts(m) or (None,))]
         for srv in services:
             reader=threading.Thread(target=srv.serve_forever,daemon=True)
             reader.start()
@@ -298,7 +321,9 @@ def main():
                        help="Accept chat completions without Idempotency-Key from stock OpenAI clients. "
                             "Identical requests then join one job or replay its recent answer.")
     for c in ("pause","resume"):
-        cmds.add_parser(c).add_argument("model",choices=PRODUCTS)
+        control=cmds.add_parser(c)
+        control.add_argument("model",choices=PRODUCTS)
+        control.add_argument("--account",help="Apply to one configured pool member.")
     for c in ("submit","ask"):
         sub=cmds.add_parser(c)
         sub.add_argument("model",choices=NAMES)
@@ -388,7 +413,11 @@ def main():
                   (["--as-peer",user] if user!="owner" else [])+["mcp"],
                  "env":{"BOTHUB_HOME":str(home),"BOTHUB_PORT":str(a),"BOTHUB_PEER_PORT":str(b)}}}}
     if cmd in ("pause","resume"):
-        return send(home,user,"/v1/quota/"+args["model"]+"/"+cmd,{})
+        path="/v1/quota/"+args["model"]
+        if args["account"] is not None:
+            require(valid_account(args["model"],args["account"]),"invalid_request")
+            path+="/accounts/"+args["account"]
+        return send(home,user,path+"/"+cmd,{})
     if cmd=="thread":
         action=args.pop("action")
         if action=="open":

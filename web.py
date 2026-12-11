@@ -13,6 +13,7 @@ from core import (BRIEF_BYTES, FINAL, LIST_JOBS, NAMES, NOTE_BYTES, PRODUCTS, PR
                   FAILURE_SECONDS, REPLAY_SECONDS, THREAD_POSTS, THREADS, Problem, error_body,
                   require)
 from protocol import VERSION, VERSIONS, rpc, invoke
+from providers import valid_account
 
 LIMIT=512*1024
 
@@ -336,9 +337,9 @@ class Handler(BaseHTTPRequestHandler):
         match=re.fullmatch(r"/v1/jobs/([a-f0-9-]{36})/cancel",path)
         if match:
             return self.send(200,hub.cancel(user,match[1]))
-        match=re.fullmatch(r"/v1/quota/(duet|dots|muse|gemini)/(pause|resume)",path)
-        require(match,"not_found",404)
-        return self.send(200,hub.control(match[1],match[2]=="pause"))
+        match=re.fullmatch(r"/v1/quota/(duet|dots|muse|gemini)(?:/accounts/([^/?#]+))?/(pause|resume)",path)
+        require(match and (match[2] is None or valid_account(match[1],match[2])),"not_found",404)
+        return self.send(200,hub.control(match[1],match[3]=="pause",account=match[2]))
 
     def dispatch(self):
         try:

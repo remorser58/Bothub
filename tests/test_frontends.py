@@ -282,10 +282,10 @@ class FrontEnds(unittest.TestCase):
         order=page.render({"status":{},"unfinished":{"jobs":[]},"recent":{"jobs":[early,late]},
                            "usage":{"days":1,"routes":{},"by_day":[]},"threads":{"threads":[]},"duet":None},100)
         self.assertLess(order.index("asked-first"),order.index("asked-last"))  # ended last, listed first
-        job={"id":mark,"sender":mark,"model":mark,"role":mark,"workspace":mark,"state":"failed","error":mark,
+        job={"id":mark,"sender":mark,"model":mark,"account":mark,"role":mark,"workspace":mark,"state":"failed","error":mark,
              "created_at":1,"ended_at":2,"thread":mark}
         data={"status":{mark:{"configured":True,"paused":mark,"queued":mark,"in_flight":mark,"dispatches_5h":1,
-                              "dispatch_cap_5h":2}},
+                              "dispatch_cap_5h":2,"accounts":[{"account":mark,"paused":mark,"queued":2}]}},
               "unfinished":{"jobs":[dict(job,state="running")],"more":True},
               "recent":{"jobs":[job],"more":False},
               "usage":{"days":mark,"routes":{mark:{"asked":mark,"sent":mark,"states":{},"avg_seconds":None}},
@@ -358,6 +358,34 @@ class FrontEnds(unittest.TestCase):
         self.assertEqual(info["duet"]["message"],core.HINTS[info["duet"]["error"]])
         self.assertEqual(info["dots"]["state"],"disabled")
         self.assertFalse(self.hub.routes.sent)
+
+    def test_owner_controls_one_pool_member_and_reads_it_on_the_status_page(self):
+        config_path=self.home/"config.json"
+        settings=json.loads(config_path.read_text())
+        settings["muse"]["accounts"]=["red","blue"]
+        external_id="Team-" + "X"*59
+        settings["gemini"].update(enabled=True,accounts=[external_id])
+        settings["edges"]=["dots>muse"]
+        config_path.write_text(json.dumps(settings))
+        self.hub,_,_=bothub.load(self.home)
+        self.o.store=self.p.store=self.hub
+        self.cli("pause","muse","--account","red")
+        route=json.loads(self.cli("status"))["muse"]
+        self.assertEqual({r["account"]:r["paused"] for r in route["accounts"]},{"red":"manual","blue":None})
+        self.assertIsNone(route["paused"])
+        shown=self.cli("page")
+        self.assertIn("일부 보류",shown)
+        self.assertIn("계정 2개",shown)
+        self.assertIn("<b>red</b>",shown)
+        self.assertIn("<b>blue</b>",shown)
+        self.http("/v1/quota/muse/accounts/red/resume",{},"dots",status=404)
+        peer=json.loads(self.cli("--as-peer","dots","status"))
+        self.assertNotIn("accounts",peer["muse"])
+        self.cli("resume","muse","--account","red")
+        self.assertTrue(all(r["paused"] is None for r in self.http("/v1/quota")["muse"]["accounts"]))
+        self.cli("pause","gemini","--account",external_id)
+        self.assertEqual(self.http("/v1/quota")["gemini"]["accounts"][0]["paused"],"manual")
+        self.cli("resume","gemini","--account",external_id)
 
     def test_safe_configuration(self):
         spec=json.loads(self.cli("peer-spec","Peer.Example.com"))

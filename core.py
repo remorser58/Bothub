@@ -12,7 +12,8 @@ import time
 import uuid
 from contextlib import contextmanager
 
-from providers import Providers, _secret, _deadline, _read_json
+from providers import (ACCOUNT_ID, GatewayAuthError, Providers, account_configs, dots_ready, fixed_account,
+                       gemini_pool, _secret, _deadline, _read_json)
 
 PRODUCTS = {"duet":"duetomation", "muse":"musemation", "dots":"dotomation","gemini":"gemination"}
 NAMES = {v:k for k,v in PRODUCTS.items()} | {k:k for k in PRODUCTS}
@@ -22,12 +23,16 @@ SINGLES = ("duet", "muse")
 GRANTS = ("none","read","write","exec")
 ROLES = ("worker", "reviewer", "researcher")
 HOLDS = {"uncertain","quota_exhausted","login_required"}
+ACCOUNT_HOLDS = {"upstream_account_paused","gemini_cooldown","dots_not_active","dots_needs_attention","unknown_account"}
 FINAL = HOLDS | {"completed","expired","cancelled","failed","blocked"}
 ACTIVE = ("queued","sending","running")
 ALLOWED_BILLING = ("duet_credits_only_verified", "claude_plan_opt_in")
 # Seconds one status read of a sibling job may wait for a transition. The sibling answers
 # as soon as the job changes, so a finished reply is seen without a polling interval.
 POLL_WAIT = 10
+# Such reads the hub keeps open on one sibling at a time. The sibling serves 32 owner requests at
+# once, and admissions, cancels and controls need the rest.
+POLL_SLOTS = 8
 UUID = re.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 PROMPT_BYTES = 32768
 THREADS = 1000
@@ -68,6 +73,10 @@ ADDED_SCHEMA = (
        BEGIN DELETE FROM briefs WHERE thread=OLD.id; END""",
     """CREATE TABLE IF NOT EXISTS auto_keys(base TEXT PRIMARY KEY,sender TEXT NOT NULL,
        key TEXT NOT NULL,idem TEXT NOT NULL,used_at INTEGER NOT NULL,told_at INTEGER)""",
+    """CREATE TABLE IF NOT EXISTS account_holds(model TEXT NOT NULL,account TEXT NOT NULL,
+       reason TEXT NOT NULL,PRIMARY KEY(model,account))""",
+    "CREATE INDEX IF NOT EXISTS account_queue ON jobs(model,account,state,created_at)",
+    "CREATE INDEX IF NOT EXISTS account_assignments ON jobs(model,account)",
 )
 
 
@@ -97,6 +106,13 @@ HINTS = {
     "idempotency_conflict": "This key already holds a different request. Use a new key for a new request.",
     "unknown_model": "Use dots, duet, muse or gemini, or an alias listed by GET /v1/models.",
     "route_paused": "Check the job and account at the provider, then resume the route.",
+    "accounts_paused": "Check the pool members in owner status. Resume a member after resolving its hold.",
+    "unknown_account": "Check the configured pool and the provider's registered accounts.",
+    "invalid_account_pool": "Configure 1 to 32 different account aliases using lower-case letters, digits, _ or -. "
+                            "Give each Dots member its registered agent, dot, project and control socket.",
+    "upstream_account_paused": "Check this member's limit or pause at the provider, then resume the member.",
+    "accounts_unavailable": "The provider has stopped or capped every configured member. Nothing was queued. "
+                            "Check GET /v1/accounts on the provider's owner port.",
     "queue_full": "Wait for queued jobs on this route to finish.",
     "not_configured": "Enable and configure this route in config.json, then restart the hub.",
     "preflight_unavailable": "Start the provider's local server, then try again with the same key.",
@@ -119,10 +135,10 @@ HINTS = {
     "still_running": "The job is not finished. Send the same request again to keep waiting for it.",
     "failed": "The agent reported a failure. Nothing is sent again on its own.",
     "upstream_rejected": "The provider's local server refused the job. Check its state and limits.",
-    "uncertain": "Delivery could not be confirmed. Check the provider for that job, then resume the route.",
-    "delivery_unconfirmed": "Delivery could not be confirmed. Check the provider for that job, then resume the route.",
-    "quota_exhausted": "The provider reported its limit. Check the account, then resume the route.",
-    "login_required": "Sign in to the provider again, then resume the route.",
+    "uncertain": "Check the provider for this job, then resume the held account or route in owner status.",
+    "delivery_unconfirmed": "Check the provider for this job, then resume the held account or route in owner status.",
+    "quota_exhausted": "Wait for the provider's limit to clear, then resume the held account or route.",
+    "login_required": "Sign in to this provider account again, then resume its hold in owner status.",
     "expired": "The job passed its deadline before it was delivered. Send it again if you still need it.",
     "deadline": "The job passed its deadline. Check the provider before sending it again.",
     "cancelled": "The job was cancelled. Nothing is sent again on its own.",
@@ -139,30 +155,30 @@ HINTS = {
     "duet_consent_unbound": "Duetomation named no billing approval. Nothing was sent.",
     "muse_transport_changed": "Musemation now uses another transport than the job pinned. Nothing was sent. Send it again.",
     "late_receipt": "The reply came after the deadline and was not used. Check the provider for that job, "
-                    "then resume the route.",
+                    "then resume the held account or route.",
     "restart_without_receipt": "The hub stopped between sending and the receipt. Check the provider for that "
-                               "job, then resume the route.",
+                               "job, then resume the held account or route.",
     "dots_not_active": "The Dots worker is not registered or not waiting. Nothing was sent. Start it, then send again.",
     "dots_needs_attention": "The Dots worker asked a question or stopped. Answer it in the sub-dots hub. "
                             "Nothing is sent again on its own.",
     "dots_poll_unconfirmed": "The Dots reply could not be read reliably. Check the sub-dots hub for that task, "
-                             "then resume the route.",
+                             "then resume the held account or route.",
     "gemini_gateway_auth": "The Gemination gateway refused the local key. Check the key file, then resume the route.",
-    "gemini_browser_login": "Sign in to Gemini in the gateway's browser profile, then resume the route.",
-    "gemini_pool_requires_account": "The gateway pools several accounts. Set gemini.account in config.json. "
+    "gemini_browser_login": "Sign in to Gemini in the selected browser profile, then resume its hold in owner status.",
+    "gemini_pool_requires_account": "The gateway pools several accounts. Set gemini.accounts or gemini.account. "
                                     "Nothing was sent.",
     "gemini_unknown_delivery": "The gateway could not say whether the request went out. Check it there, "
-                               "then resume the route.",
-    "gemini_no_receipt": "The gateway answered without a delivery receipt. Check it there, then resume the route.",
-    "gemini_limit": "Gemini reported its limit. Check the account, then resume the route.",
-    "gemini_cooldown": "The gateway refused the request while it cools down. Send it again later.",
+                               "then resume the held account or route.",
+    "gemini_no_receipt": "Check the selected Gemini account for this job before resuming its hold.",
+    "gemini_limit": "Gemini reported its limit. Wait for it to clear, then resume the held account or route.",
+    "gemini_cooldown": "Wait for the gateway's cooldown and resume any member hold before sending a new job.",
     "gemini_busy": "The gateway refused the request because its browser was busy. Send it again later.",
     "gemini_rejected": "The gateway rejected the request as invalid. Change it before sending again.",
     "shared_context_workspace_denied": "Thread posts never reach a job with file access. Send share=false.",
     "workspace_unsupported": "Only Duet and Muse support workspace access.",
     "write_scope_denied": "Write and exec access require role=worker.",
     "invalid_days": "days must be a whole number from 1 to 90.",
-    "manual": "The owner paused this route. Resume it with python3 -B bothub.py resume and the route's name.",
+    "manual": "The owner paused this destination. Resume the named route or account after checking it.",
     "invalid_page_path": "Write the page to a new or existing regular file in a folder that exists.",
     "run_record_unavailable": "The provider's server did not return the record of commands. Check that it "
                               "is running and is the pinned version, then read again.",
@@ -244,8 +260,8 @@ HINTS = {
     "config_fields": "config.json must hold exactly duet, muse, dots, gemini, edges, dispatch_cap_5h and chat_wait.",
     "invalid_route": "Each of duet, muse, dots and gemini in config.json must be an object whose enabled is "
                      "true or false.",
-    "invalid_options": "A route in config.json has a field the hub does not know. Keep the fields init wrote "
-                       "for it. Only gemini may add account.",
+    "invalid_options": "Use the fields init wrote for the route. Dots accepts agents, and the other routes "
+                       "accept accounts. Gemini also accepts a single account.",
     "incomplete_config": "An enabled route in config.json lacks one of the fields init wrote for it. "
                          "Restore them, or set enabled to false.",
     "invalid_peer_route": "edges in config.json must be a list of directions such as dots>muse between two "
@@ -468,9 +484,10 @@ def visible(row):
     return {k:row[k] for k in fields if row[k] is not None}
 
 
-def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None, wait=0):
+def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None, wait=0, token=None):
     port = cfg["port"]
-    token = _secret(cfg["key_file"])
+    if token is None:
+        token = _secret(cfg["key_file"])
     require(type(port) is int and 1 <= port <= 65535, "invalid_port")
     headers = {"Authorization":"Bearer "+token,"Content-Type":"application/json",
                "Host":f"127.0.0.1:{port}"}
@@ -496,10 +513,11 @@ def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None
         conn.close()
 
 
-def single_status(model, job, handle=None):
+def single_status(model, job, handle=None, account=None):
     uid = job["id"]
     require(str(uuid.UUID(uid))==uid and (handle is None or uid==handle)
-            and job["model"]==PRODUCTS[model], "invalid_receipt",502)
+            and job["model"]==PRODUCTS[model] and (account is None or job.get("account")==account),
+            "invalid_receipt",502)
     state = job["state"]
     if state in ("queued","offered","running"):
         return dict(state="running",handle=uid)
@@ -514,12 +532,108 @@ class Routes:
         self.settings = settings
         self.backends = Providers(settings)
 
-    def binding(self, name):
-        cfg = self.settings.get(name,{})
-        evidence = [name,cfg]
-        if name in SINGLES or name=="gemini":
-            evidence.append(digest(_secret(cfg["key_file"])))
+    def accounts(self, name):
+        return tuple(account_configs(name, self.settings.get(name, {})))
+
+    def _stops(self, name, token=None):
+        """Each worker account's own stop at a sibling, by account. None: it takes jobs."""
+        code, body = remote(self.settings[name],"/v1/accounts",token=token)
+        rows = body.get("data") if code==200 and body.get("object")=="list" else None
+        require(isinstance(rows,list) and len(rows)<=32 and
+                all(isinstance(r,dict) and isinstance(r.get("account"),str) for r in rows),
+                "preflight_unavailable",503)
+        return {r["account"]:r.get("paused") for r in rows}
+
+    def _own_stop(self, name, account, token):
+        """Whether the sibling stopped this worker account itself. An unreadable answer counts as
+        its own stop, which keeps the hold on one member."""
+        try:
+            stops = self._stops(name,token)
+        except Exception:
+            return True
+        return account not in stops or stops[account] is not None
+
+    def admission(self, name, ws, members):
+        """The route's binding and the members that can take a new job now, in config order.
+        Reads only. A member its provider has stopped, capped or does not know is left out, so no
+        job is pinned to it. A stop of the whole provider still refuses the send for every member."""
+        record = {}
+        binding = self.precheck(name, ws, record=record)
+        try:
+            if name in SINGLES:
+                stops = self._stops(name)
+                known = [a for a in members if a in self.registered(record)]
+                ready = [a for a in known if a in stops and stops[a] is None]
+                require(ready or not known,"accounts_unavailable",409)
+            elif name=="gemini":
+                states = record["worker_accounts"]
+                known = [a for a in members if a in states]
+                ready = [a for a in known if states[a]!="cooldown"]
+                require(ready or not known,"gemini_cooldown",409)
+            else:
+                known = ready = dots_ready(members)
+                require(ready,"dots_not_active",409)
+        except Problem:
+            raise
+        except Exception:
+            raise Problem(503,"preflight_unavailable") from None
+        require(known,"unknown_account",409)
+        return binding, ready
+
+    @staticmethod
+    def _base(name, cfg, token):
+        field = "agents" if name=="dots" else "accounts"
+        # Reordering or changing another member cannot redirect this job. Keep the exact
+        # legacy digest when the operator has not configured an explicit pool.
+        common = {**cfg, field: True} if field in cfg else cfg
+        evidence = [name,common]
+        if token is not None:
+            evidence.append(digest(token))
         return digest(evidence)
+
+    @staticmethod
+    def pin(name, binding, account, member):
+        if name=="dots":
+            # A Dots member is its own control socket, agent, dot and project. A route default that
+            # this member overrides can change without unbinding its jobs.
+            return digest([name, account, member])
+        base, sep, policy = binding.partition(":")
+        return digest([base, account, member]) + sep + policy
+
+    def _destination(self, name, account=None):
+        cfg = self.settings[name]
+        token = _secret(cfg["key_file"]) if name in (*SINGLES,"gemini") else None
+        binding = self._base(name, cfg, token)
+        if account is not None:
+            member = account_configs(name, cfg).get(account)
+            require(member is not None, "route_changed",409)
+            binding = self.pin(name, binding, account, member)
+        return binding, token
+
+    def binding(self, name, account=None):
+        return self._destination(name, account)[0]
+
+    def _credential(self, row):
+        # Validate the very bytes HTTP will use. A key file can rotate after preflight.
+        binding, token = self._destination(row["model"], row["account"])
+        require(binding==row["route"].split(":")[0],"route_changed",409)
+        return token
+
+    def _history_token(self, row):
+        """The owner key for reading what a finished job left at its sibling. The record stays
+        readable when the pool's membership changed after the job: the endpoint settings and the key
+        must still be the ones the job was sent with."""
+        name, account = row["model"], row["account"]
+        cfg = self.settings[name]
+        token = _secret(cfg["key_file"])
+        plain = {k:v for k,v in cfg.items() if k!="accounts"}
+        if account is None:
+            sent_with = self._base(name, plain, token)
+        else:
+            sent_with = self.pin(name, self._base(name, {**plain,"accounts":True}, token), account,
+                                 {**plain,"account":account})
+        require(sent_with==row["route"].split(":")[0],"route_changed",409)
+        return token
 
     def capabilities(self, name):
         require(name in SINGLES, "wrong_provider")
@@ -531,11 +645,17 @@ class Routes:
                 "wrong_provider",503)
         return cap
 
-    def precheck(self, name, ws, *, record=None):
+    def precheck(self, name, ws, *, account=None, record=None):
         cfg = self.settings.get(name,{})
         require(cfg and cfg.get("enabled",True) is True,"not_configured",503)
         try:
-            identity = self.binding(name)
+            identity = self.binding(name, account)
+            if name=="gemini" and "accounts" in cfg:
+                pool, members = gemini_pool(cfg)
+                if record is not None:
+                    record["worker_accounts"] = members
+                require(account is None or account in members,"unknown_account",409)
+                return identity + ":" + pool
             if name not in SINGLES:
                 return identity
             cap = self.capabilities(name)
@@ -553,18 +673,36 @@ class Routes:
             if ws != "none":
                 # The server must allow at least the grant this job asks for.
                 require(cap.get("workspace") in GRANTS[GRANTS.index(ws):],"workspace_disabled",403)
+            if account is not None:
+                require(account in self.registered(cap),"unknown_account",409)
             return identity
         except Problem:
             raise
+        except GatewayAuthError:
+            raise Problem(503,"gemini_gateway_auth") from None
         except Exception:
             raise Problem(503,"preflight_unavailable") from None
 
+    @staticmethod
+    def registered(cap):
+        members = cap.get("worker_accounts")
+        require(isinstance(members,list) and 1<=len(members)<=32
+                and all(isinstance(m,str) and ACCOUNT_ID.fullmatch(m) for m in members)
+                and len(set(members))==len(members),"unknown_account",409)
+        return members
+
     def submit(self, row):
         model = row["model"]
+        account = row["account"]
+        token = self._credential(row)
         if model not in SINGLES:
-            return self.backends.submit(model,row["id"],row["prompt"],row["role"])
+            pool = row["route"].rsplit(":",1)[-1] if model=="gemini" and account is not None else None
+            return self.backends.submit(model,row["id"],row["prompt"],row["role"],
+                                        account=account, token=token, pool=pool)
         body = {k:row[k] for k in ("role","prompt","workspace")}
         body["model"] = PRODUCTS[model]
+        if account is not None:
+            body["account"] = account
         remaining = row["deadline"]-int(time.time())
         if remaining < 5:
             return dict(state="expired",error="deadline")
@@ -572,27 +710,41 @@ class Routes:
         epoch=row["route"].rsplit(":",1)[-1] if model=="duet" else None
         transport=row["route"].rsplit(":",1)[-1] if model=="muse" else None
         code, job = remote(self.settings[model],"/v1/jobs",body,"bothub-"+row["id"],epoch,
-                           muse_transport=transport)
+                           muse_transport=transport,token=token)
         if code==409 and job.get("error",{}).get("code")=="muse_transport_changed":
             return dict(state="blocked",error="muse_transport_changed")
         if code not in (200,201):
             err = job.get("error",{}).get("code")
+            if err == "duet_consent_changed":
+                return dict(state="blocked",error="route_changed")
             if err == "duet_credit_source_unverified":
                 return dict(state="blocked",error=err)
-            if err in ("quota_exhausted","login_required","uncertain"):
+            stops = ("quota_exhausted","login_required","uncertain")
+            if account is not None and err in ("manual","accounts_paused","account_dispatch_cap","unknown_account",*stops):
+                # A sibling names a stop of the route and a stop of one worker account alike. The
+                # member is held here only for its own stop. A stop of the whole route holds the
+                # route, or refuses this job, as it does without a pool.
+                if err=="unknown_account" or self._own_stop(model,account,token):
+                    return (dict(state=err,error=err) if err in stops else
+                            dict(state="blocked",error="upstream_account_paused"))
+                if err in stops:
+                    return dict(state=err,error=err,route_wide=True)
+                return dict(state="failed",error="upstream_rejected")
+            if err in stops:
                 return dict(state=err,error=err)
             if code in (400,401,403,409,413,429):
                 return dict(state="failed",error="upstream_rejected")
             raise ValueError("delivery")
         require(job.get("role")==row["role"] and job.get("workspace")==row["workspace"])
-        return single_status(model,job)
+        return single_status(model,job,account=account)
 
     def runs(self, row, after=0):
         """One page of the provider's record of the commands this job ran. Nothing is sent to a model."""
         try:
             handle = row["handle"]
             require(str(uuid.UUID(handle))==handle)
-            code, data = remote(self.settings[row["model"]],f"/v1/jobs/{handle}/runs?after={after}")
+            token = self._history_token(row)
+            code, data = remote(self.settings[row["model"]],f"/v1/jobs/{handle}/runs?after={after}",token=token)
         except Exception:
             raise Problem(503,"run_record_unavailable") from None
         require(code==200,"run_record_unavailable",503)
@@ -604,16 +756,18 @@ class Routes:
 
     def poll(self, row, cancel=False, wait=POLL_WAIT):
         model, handle = row["model"], row["handle"]
+        account = row["account"]
+        token = self._credential(row)
         if model not in SINGLES:
-            return self.backends.poll(model,row["id"],handle)
+            return self.backends.poll(model,row["id"],handle,account=account)
         require(str(uuid.UUID(handle))==handle)
         path = "/v1/jobs/"+handle
         if cancel:
-            code, job = remote(self.settings[model],path+"/cancel",{})
+            code, job = remote(self.settings[model],path+"/cancel",{},token=token)
         else:
-            code, job = remote(self.settings[model],f"{path}?wait={wait}",wait=wait)
+            code, job = remote(self.settings[model],f"{path}?wait={wait}",wait=wait,token=token)
         require(code==200)
-        return single_status(model,job,handle)
+        return single_status(model,job,handle,account)
 
 
 class Hub:
@@ -622,7 +776,13 @@ class Hub:
         self.routes, self.edges, self.cap = routes, set(edges), cap
         self.stop = threading.Event()
         self.wake={m:threading.Event() for m in PRODUCTS}
+        for m in PRODUCTS:
+            for account in account_configs(m, routes.settings.get(m,{})):
+                self.wake[m,account] = threading.Event()
         self.cond = threading.Condition()
+        # Long status reads open on each sibling, and the dispatchers that found no slot free.
+        self.reads={m:threading.BoundedSemaphore(POLL_SLOTS) for m in SINGLES}
+        self.short_reads=set()
         if create:
             self.path.touch(mode=0o600,exist_ok=False)
         st = self.path.lstat()
@@ -635,13 +795,15 @@ class Hub:
                 db.execute("""CREATE TABLE jobs(id TEXT PRIMARY KEY,sender TEXT, model TEXT, idem TEXT,
                     fingerprint TEXT,role TEXT, workspace TEXT,prompt TEXT,route TEXT,state TEXT,
                     created_at INTEGER, deadline INTEGER,sent_at INTEGER,ended_at INTEGER,
-                    handle TEXT,output TEXT,error TEXT,UNIQUE(sender,idem))""")
+                    handle TEXT,output TEXT,error TEXT,account TEXT,UNIQUE(sender,idem))""")
                 db.execute("CREATE INDEX ready ON jobs(model,state,created_at)")
                 db.execute("CREATE INDEX limits ON jobs(model,sent_at)")
                 db.execute("CREATE TABLE holds(model TEXT PRIMARY KEY,reason TEXT NOT NULL)")
             require(db.execute("PRAGMA quick_check").fetchone()[0]=="ok","database_corrupt")
             db.execute("SELECT sender,model,route,handle,state,deadline FROM jobs LIMIT 0")
             db.execute("SELECT reason FROM holds LIMIT 0")
+            if "account" not in {col[1] for col in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute("ALTER TABLE jobs ADD COLUMN account TEXT")
             for statement in ADDED_SCHEMA:
                 db.execute(statement)
 
@@ -725,8 +887,10 @@ class Hub:
             info["brief"]=note[0]
         return info
 
-    def _view(self,db,row):
+    def _view(self,db,row,sender):
         out=visible(row)
+        if sender=="owner" and row["account"] is not None:
+            out["account"] = row["account"]
         link=db.execute("SELECT thread FROM thread_jobs WHERE job=?",(row["id"],)).fetchone()
         if link:
             out["thread"]=link[0]
@@ -775,16 +939,42 @@ class Hub:
             self.cond.notify_all()
 
     @staticmethod
-    def _hold(db,model,why):
-        db.execute("INSERT OR REPLACE INTO holds VALUES(?,?)",(model,why))
+    def _hold(db,model,why,account=None):
+        if account is None:
+            db.execute("INSERT OR REPLACE INTO holds VALUES(?,?)",(model,why))
+        else:
+            db.execute("INSERT OR REPLACE INTO account_holds VALUES(?,?,?)",(model,account,why))
+
+    def _wake(self,model,account=None):
+        self.wake[model].set()
+        if account is None:
+            for key, event in self.wake.items():
+                if isinstance(key,tuple) and key[0]==model:
+                    event.set()
+        elif (model,account) in self.wake:
+            self.wake[model,account].set()
 
     def recover(self):
         # A crash between send and durable receipt cannot authorize a second POST.
+        members={m:set(account_configs(m,self.routes.settings.get(m,{}))) for m in PRODUCTS}
         with self.tx() as db:
-            for row in db.execute("SELECT DISTINCT model FROM jobs WHERE state='sending'").fetchall():
-                self._hold(db,row[0],"uncertain")
+            now=int(time.time())
+            for model,account in db.execute("SELECT DISTINCT model,account FROM jobs WHERE state='sending'"):
+                self._hold(db,model,"uncertain",account)
             db.execute("""UPDATE jobs SET state='uncertain',error='restart_without_receipt',
-                         ended_at=?,prompt=NULL WHERE state='sending'""",(int(time.time()),))
+                         ended_at=?,prompt=NULL WHERE state='sending'""",(now,))
+            # A removed member has no worker. A legacy job with a NULL member cannot
+            # become an explicit pool job either. Finish these rows without external I/O.
+            for model in PRODUCTS:
+                current = members[model] or {None}
+                rows=db.execute("SELECT id,state,account FROM jobs WHERE model=? AND state IN "
+                                "('queued','running')",(model,)).fetchall()
+                for uid,state,account in rows:
+                    if account not in current:
+                        if state=="running":
+                            self._hold(db,model,"uncertain",account)
+                        db.execute("UPDATE jobs SET state=?,error='route_changed',ended_at=?,prompt=NULL "
+                                   "WHERE id=?",("uncertain" if state=="running" else "blocked",now,uid))
 
     def access(self,sender,model,workspace):
         require(sender=="owner" or (sender+">"+model in self.edges and sender!=model
@@ -794,6 +984,20 @@ class Hub:
         info=self._thread(db,sender,thread)
         require(model in json.loads(info["members"]),"thread_member_required",403)
         return info
+
+    @staticmethod
+    def _select_account(db,model,candidates):
+        held = {row[0] for row in db.execute("SELECT account FROM account_holds WHERE model=?",(model,))}
+        eligible = [a for a in candidates if a not in held]
+        require(eligible,"accounts_paused",409)
+        counts = dict(db.execute("SELECT account,count(*) FROM jobs WHERE model=? AND state IN "
+                                 "('queued','sending','running') GROUP BY account",(model,)))
+        # Break ties by oldest assignment, using an indexed lookup per candidate.
+        def rank(account):
+            last = db.execute("SELECT max(rowid) FROM jobs WHERE model=? AND account=?",
+                              (model,account)).fetchone()[0]
+            return counts.get(account,0), last or 0
+        return min(eligible,key=rank)
 
     def submit(self,sender,key,data):
         require(isinstance(key,str) and re.fullmatch("[a-zA-Z0-9._:-]{1,96}",key),"invalid_idempotency_key")
@@ -805,22 +1009,33 @@ class Hub:
             row=db.execute("SELECT * FROM jobs WHERE sender=? AND idem=?",(sender,idem)).fetchone()
             if row:
                 require(row["fingerprint"]==request_digest,"idempotency_conflict",409)
-                return self._view(db,row)
+                return self._view(db,row,sender)
         with self.tx(write=False) as db:
             old=previous(db)
             if old:
                 return old,False
             if thread:
                 self._member(db,sender,model,thread)
-        binding=self.routes.precheck(model,ws)
+        members=account_configs(model,self.routes.settings.get(model,{}))
+        if members:
+            binding,candidates=self.routes.admission(model,ws,members)
+        else:
+            binding=self.routes.precheck(model,ws)
         with self.tx() as db:
             old=previous(db)
             if old:
                 return old,False
             require(not db.execute("SELECT 1 FROM holds WHERE model=?",(model,)).fetchone(),
                     "route_paused",409)
+            fixed=fixed_account(model,self.routes.settings.get(model,{}))
+            require(not db.execute("SELECT 1 FROM account_holds WHERE model=? AND account=?",
+                                   (model,fixed)).fetchone(),"accounts_paused",409)
             n=db.execute("SELECT count(*) FROM jobs WHERE model=? AND state='queued'",(model,)).fetchone()[0]
             require(n<100,"queue_full",429)
+            account=None
+            if members:
+                account=self._select_account(db,model,candidates)
+                binding=self.routes.pin(model,binding,account,members[account])
             uid,now=str(uuid.uuid4()),int(time.time())
             stored=prompt
             if thread:
@@ -830,10 +1045,10 @@ class Hub:
                 self._append(db,thread,sender,"request",model,uid,prompt,now,reserve=2)
                 db.execute("INSERT INTO thread_jobs(job,thread) VALUES(?,?)",(uid,thread))
             db.execute("""INSERT INTO jobs(id,sender,model,idem,fingerprint,role,workspace,prompt,
-                     route,state,created_at,deadline) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?)""",
-                     (uid,sender,model,idem,request_digest,role,ws,stored,binding,now,now+ttl))
-            out=self._view(db,self._get(db,sender,uid))
-        self.wake[model].set()
+                     route,state,created_at,deadline,account) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?)""",
+                     (uid,sender,model,idem,request_digest,role,ws,stored,binding,now,now+ttl,account))
+            out=self._view(db,self._get(db,sender,uid),sender)
+        self._wake(model,account)
         self.notify()
         return out,True
 
@@ -849,7 +1064,7 @@ class Hub:
         with self.cond:
             while True:
                 with self.tx(write=False) as db:
-                    out=self._view(db,self._get(db,sender,uid))
+                    out=self._view(db,self._get(db,sender,uid),sender)
                 left=until-time.monotonic()
                 # A stopping hub answers its waiters at once with what is stored.
                 if out["state"] in FINAL or left<=0 or self.stop.is_set():
@@ -873,12 +1088,12 @@ class Hub:
         with self.tx() as db:
             row=self._get(db,sender,uid)
             if row["state"] in FINAL:
-                return self._view(db,row)
+                return self._view(db,row,sender)
             if row["state"]!="queued":
-                self._hold(db,row["model"],"uncertain")
+                self._hold(db,row["model"],"uncertain",row["account"])
             db.execute("UPDATE jobs SET state='cancelled',ended_at=?,prompt=NULL WHERE id=?",
                        (int(time.time()),uid))
-        self.wake[row["model"]].set()
+        self._wake(row["model"],row["account"])
         self.notify()
         if row["state"]=="running":
             self._cancel_external(row)
@@ -886,7 +1101,10 @@ class Hub:
 
     def _cancel_external(self,row):
         try:
-            if row["model"] in SINGLES and row["handle"] and self.routes.binding(row["model"])==row["route"].split(":")[0]:
+            if row["model"] not in SINGLES or not row["handle"]:
+                return
+            args=(row["account"],) if row["account"] is not None else ()
+            if self.routes.binding(row["model"],*args)==row["route"].split(":")[0]:
                 self.routes.poll(row,cancel=True)
         except Exception:
             pass  # local tombstone + route hold remain authoritative
@@ -1029,14 +1247,20 @@ class Hub:
         return {"thread":info,"posts":posts,"waiting":waiting,
                 "next_after":posts[-1]["seq"] if posts else after,"more":len(posts)<len(rows)}
 
-    def control(self,model,pause):
+    def control(self,model,pause,account=None):
         require(model in PRODUCTS)
+        if account is not None:
+            settings=self.routes.settings.get(model,{})
+            require(isinstance(account,str) and (account in account_configs(model,settings)
+                    or account==fixed_account(model,settings)),"unknown_account",404)
         with self.tx() as db:
             if pause:
-                self._hold(db,model,"manual")
+                self._hold(db,model,"manual",account)
+            elif account is not None:
+                db.execute("DELETE FROM account_holds WHERE model=? AND account=?",(model,account))
             else:
                 db.execute("DELETE FROM holds WHERE model=?",(model,))
-        self.wake[model].set()
+        self._wake(model,account)
         self.notify()
         return self.status("owner")[model]
 
@@ -1051,18 +1275,39 @@ class Hub:
 
     def status(self,sender):
         scope,values=self._unfinished(sender)
+        def named(m):
+            # The members of a pool, or the one account a route without a pool names.
+            settings=self.routes.settings.get(m,{})
+            fixed=fixed_account(m,settings)
+            return tuple(account_configs(m,settings)) or ((fixed,) if fixed else ()),fixed
+        pools={m:named(m) for m in PRODUCTS} if sender=="owner" else {}
+        now=int(time.time())
         with self.tx(write=False) as db:
             held=dict(db.execute("SELECT model,reason FROM holds"))
             # The owner counts every sender's unfinished jobs on a route, an agent its own.
             unfinished={(row[0],row[1]):row[2] for row in db.execute(
                 f"SELECT model,state,count(*) FROM jobs WHERE {scope} GROUP BY model,state",values)}
-            return {m:{"configured":bool(self.routes.settings.get(m,{}).get("enabled",False)),
+            result={m:{"configured":bool(self.routes.settings.get(m,{}).get("enabled",False)),
                        "paused":held.get(m),"remote_remaining":None,
                        "dispatch_cap_5h":self.cap,
-                       "dispatches_5h":self._count(db,m,int(time.time())),
+                       "dispatches_5h":self._count(db,m,now),
                        "queued":unfinished.get((m,"queued"),0),
                        "in_flight":unfinished.get((m,"sending"),0)+unfinished.get((m,"running"),0)}
                     for m in PRODUCTS if sender=="owner" or sender+">"+m in self.edges}
+            for model,(members,fixed) in pools.items():
+                if not members:
+                    continue
+                holds=dict(db.execute("SELECT account,reason FROM account_holds WHERE model=?",(model,)))
+                # The jobs of a route with one fixed account carry no member: count them as its own.
+                active={ (a,s):n for a,s,n in db.execute("SELECT COALESCE(account,?),state,count(*) FROM jobs "
+                        "WHERE model=? AND state IN ('queued','sending','running') GROUP BY 1,2",(fixed,model)) }
+                sent=dict(db.execute("SELECT COALESCE(account,?),count(*) FROM jobs WHERE model=? AND sent_at>? "
+                                     "GROUP BY 1",(fixed,model,now-18000)))
+                result[model]["accounts"]=[{"account":a,"paused":holds.get(a),"dispatches_5h":sent.get(a,0),
+                                           "queued":active.get((a,"queued"),0),
+                                           "in_flight":active.get((a,"sending"),0)+active.get((a,"running"),0)}
+                                          for a in members]
+            return result
 
     def jobs(self,sender,active=False,after=0):
         """What was asked, newest first, without prompts or answers. The owner sees every sender's
@@ -1080,6 +1325,8 @@ class Hub:
             values.append(after)
         fields=("id","sender","model","role","workspace","state","created_at","deadline",
                 "sent_at","ended_at","error")
+        if sender=="owner":
+            fields+=("account",)
         with self.tx(write=False) as db:
             rows=db.execute(f"""SELECT j.rowid AS position,{','.join('j.'+f for f in fields)},t.thread
                                 FROM jobs j LEFT JOIN thread_jobs t ON t.job=j.id WHERE {scope}
@@ -1130,43 +1377,54 @@ class Hub:
     def _count(db,model,now):
         return db.execute("SELECT count(*) FROM jobs WHERE model=? AND sent_at>?",(model,now-18000)).fetchone()[0]
 
-    def claim(self,model):
-        now=int(time.time())
+    def claim(self,model,account=None):
         with self.tx() as db:
+            now=int(time.time())
             expired=db.execute("""UPDATE jobs SET state='expired',ended_at=?,prompt=NULL
                        WHERE model=? AND state='queued' AND deadline<=?""",(now,model,now)).rowcount
-            row=self._next(db,model,now)
+            row=self._next(db,model,account,now)
         if expired:
             self.notify()
         return row
 
-    def _next(self,db,model,now):
-        busy=db.execute("SELECT * FROM jobs WHERE model=? AND state IN ('sending','running')",
-                        (model,)).fetchone()
-        if busy:
-            return dict(busy) if busy["state"]=="running" else None
-        if db.execute("SELECT 1 FROM holds WHERE model=?",(model,)).fetchone():
-            return None
-        row=db.execute("""SELECT * FROM jobs WHERE model=? AND state='queued'
-                        ORDER BY created_at,rowid LIMIT 1""",(model,)).fetchone()
-        if row is None or self._count(db,model,now)>=self.cap:
-            return None
-        db.execute("UPDATE jobs SET state='sending',sent_at=?,prompt=NULL WHERE id=?",(now,row["id"]))
-        return dict(row)
+    def _next(self,db,model,account,now):
+        member=" AND j.account=?" if account is not None else ""
+        args=(model,account) if account is not None else (model,)
+        if not db.execute("SELECT 1 FROM holds WHERE model=?",(model,)).fetchone():
+            # A job without a member goes to the route's one fixed account, when it names one.
+            fixed=fixed_account(model,self.routes.settings.get(model,{}))
+            row=db.execute("""SELECT j.* FROM jobs j WHERE j.model=? AND j.state='queued'"""+member+"""
+                    AND NOT EXISTS (SELECT 1 FROM account_holds h WHERE h.model=j.model
+                                    AND h.account=COALESCE(j.account,?))
+                    AND NOT EXISTS (SELECT 1 FROM jobs b WHERE b.model=j.model AND b.account IS j.account
+                                    AND b.state IN ('sending','running'))
+                    ORDER BY j.created_at,j.rowid LIMIT 1""",(*args,fixed)).fetchone()
+            if row and self._count(db,model,now)<self.cap:
+                db.execute("UPDATE jobs SET state='sending',sent_at=?,prompt=NULL WHERE id=?",(now,row["id"]))
+                return dict(row)
+        # Running jobs retain their slot, and receipt reads continue across any subsequent pause.
+        row=db.execute("SELECT j.* FROM jobs j WHERE j.model=? AND j.state='running'"+member+
+                       " ORDER BY j.created_at,j.rowid LIMIT 1",args).fetchone()
+        return dict(row) if row else None
 
-    def step(self,model):
-        row=self.claim(model)
+    def step(self,model,account=None):
+        row=self.claim(model,account)
         if not row:
             return False
         send=row["state"]=="queued"
         expected="sending" if send else "running"
         try:
             self.access(row["sender"],model,row["workspace"])
-            binding=self.routes.precheck(model,row["workspace"]) if send else self.routes.binding(model)
+            pin={"account":row["account"]} if row["account"] is not None else {}
+            binding=self.routes.precheck(model,row["workspace"],**pin) if send else self.routes.binding(model,**pin)
             require(binding==(row["route"] if send else row["route"].split(":")[0]),"route_changed")
         except Exception as exc:
-            result={"state":"blocked" if send else "uncertain",
-                    "error":exc.code if isinstance(exc,Problem) else "route_unavailable"}
+            code=exc.code if isinstance(exc,Problem) else "route_unavailable"
+            if send and code=="gemini_gateway_auth":
+                # Nothing was sent. The refused key stops every member, so the route is held.
+                result={"state":"login_required","error":code}
+            else:
+                result={"state":"blocked" if send else "uncertain","error":code}
         else:
             try:
                 if self.get("owner",row["id"])["state"]!=expected:
@@ -1176,13 +1434,17 @@ class Hub:
                     if not send:
                         self._cancel_external(row)
                 else:
-                    result=(self.routes.submit(row) if send else
-                            self.routes.poll(row,wait=self._poll_wait(model)))
+                    result=self.routes.submit(row) if send else self._read(row)
                 require(result["state"] in FINAL|{"running"})
                 if result["state"]=="running":
                     valid_text(result["handle"],512)
                 if result["state"]=="completed":
                     valid_text(result["output"],65536)
+            except Problem as exc:
+                if send and exc.code=="route_changed":
+                    result={"state":"blocked","error":"route_changed"}
+                else:
+                    result={"state":"uncertain","error":"delivery_unconfirmed"}
             except Exception:
                 result={"state":"uncertain","error":"delivery_unconfirmed"}
         state=result["state"]
@@ -1199,7 +1461,11 @@ class Hub:
                         WHERE id=? AND state=?""",(state,result.get("handle"),result.get("output"),
                         result.get("error"),now if state in FINAL else None,row["id"],expected)).rowcount
             if changed and state in HOLDS:
-                self._hold(db,model,state)
+                # A refused gateway key and a stop of a whole sibling are common to every member.
+                shared=result.get("route_wide") or result.get("error")=="gemini_gateway_auth"
+                self._hold(db,model,state,None if shared else row["account"])
+            elif changed and row["account"] is not None and result.get("error") in ACCOUNT_HOLDS:
+                self._hold(db,model,result["error"],row["account"])
         if late is not None and (changed or send):
             self._cancel_external(late)
         if not changed and send and state=="running":
@@ -1208,35 +1474,57 @@ class Hub:
             self.notify()
         return state in FINAL
 
+    def _read(self,row):
+        """One status read of a running job. A sibling holds at most POLL_SLOTS reads that wait for a
+        change. A dispatcher that finds them taken reads once without waiting and asks again later."""
+        model=row["model"]
+        slot=self.reads.get(model)
+        if slot is None:
+            return self.routes.poll(row)
+        key=(model,row["account"])
+        if not slot.acquire(blocking=False):
+            self.short_reads.add(key)
+            return self.routes.poll(row,wait=0)
+        try:
+            self.short_reads.discard(key)
+            return self.routes.poll(row,wait=self._poll_wait(model))
+        finally:
+            slot.release()
+
     def _poll_wait(self,model):
-        # This dispatcher also expires queued jobs, so one read never outlasts the next deadline.
+        # A blocking sibling read must also wake up for this route's next job deadline.
         with self.tx(write=False) as db:
-            first=db.execute("SELECT min(deadline) FROM jobs WHERE model=? AND state='queued'",
+            first=db.execute("SELECT min(deadline) FROM jobs WHERE model=? AND state IN ('queued','running')",
                              (model,)).fetchone()[0]
         return POLL_WAIT if first is None else max(1,min(POLL_WAIT,first-int(time.time())))
 
-    def next_delay(self,model):
+    def next_delay(self,model,account=None):
         # Idle routes sleep until explicitly signalled. Only outstanding remote
         # work needs a short periodic read. A cap or pause still observes TTL.
         with self.tx(write=False) as db:
-            if db.execute("SELECT 1 FROM jobs WHERE model=? AND state='running'",(model,)).fetchone():
+            member=" AND account=?" if account is not None else ""
+            args=(model,account) if account is not None else (model,)
+            if db.execute("SELECT 1 FROM jobs WHERE model=? AND state='running'"+member,args).fetchone():
                 # A Duet or Muse read waits on the sibling until the job ends or POLL_WAIT
-                # passes, so the next read starts at once. Dots reads return immediately.
-                return 0 if model in SINGLES else 1.25
-            first=db.execute("SELECT min(deadline) FROM jobs WHERE model=? AND state='queued'",
-                             (model,)).fetchone()[0]
+                # passes, so the next read starts at once. Dots reads, and a sibling read that
+                # found no waiting slot, return immediately.
+                return 0 if model in SINGLES and (model,account) not in self.short_reads else 1.25
+            first=db.execute("SELECT min(deadline) FROM jobs WHERE model=? AND state='queued'"+member,
+                             args).fetchone()[0]
             if first is None:
                 return None
             now=int(time.time())
-            if db.execute("SELECT 1 FROM holds WHERE model=?",(model,)).fetchone():
+            held=account if account is not None else fixed_account(model,self.routes.settings.get(model,{}))
+            if (db.execute("SELECT 1 FROM holds WHERE model=?",(model,)).fetchone() or
+                    db.execute("SELECT 1 FROM account_holds WHERE model=? AND account=?",(model,held)).fetchone()):
                 return max(.05,first-now)
             last=db.execute("SELECT sent_at FROM jobs WHERE model=? AND sent_at>? "
                             "ORDER BY sent_at DESC LIMIT 1 OFFSET ?",(model,now-18000,self.cap-1)).fetchone()
             return max(.05,min(first,last[0]+18000)-now) if last else .05
 
-    def run(self,model):
-        signal=self.wake[model]
+    def run(self,model,account=None):
+        signal=self.wake[model,account] if account is not None else self.wake[model]
         while not self.stop.is_set():
             signal.clear()
-            if not self.step(model) and not self.stop.is_set():
-                signal.wait(self.next_delay(model))
+            if not self.step(model,account) and not self.stop.is_set():
+                signal.wait(self.next_delay(model,account))

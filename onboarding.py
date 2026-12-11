@@ -1,6 +1,7 @@
 """First start, local connection evidence and an explicit end-to-end challenge."""
 from contextlib import ExitStack
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import tempfile
 import time
 import webbrowser
 
-from core import PRODUCTS, FINAL, SINGLES, Problem, require
+from core import PRODUCTS, FINAL, SINGLES, Problem, remote, require
 
 ROOT = Path(__file__).resolve().parent
 LINKS = {"muse":"https://muse.ai/", "duet":"https://claude.ai/settings/usage"}
@@ -78,6 +79,55 @@ def inspect_route(routes,name):
     if "error" not in status:
         status["state"]=status["check"]
     return status
+
+
+def account_evidence(routes, name, accounts):
+    """Read provider-side state for only the aliases configured by the owner. No generation or send."""
+    if name == "dots":
+        return {alias: routes.backends.probe(name, account=alias) for alias in accounts}
+    gemini = name == "gemini"
+    path, kind, field, identity = (("/v1/pool", "gemination.pool", "accounts", "id") if gemini else
+                                  ("/v1/accounts", "list", "data", "account"))
+    unavailable = {alias: {"state": "unknown", "error": "preflight_unavailable"} for alias in accounts}
+    try:
+        code, body = remote(routes.settings[name], path)
+    except (Problem, OSError, ValueError, http.client.HTTPException):
+        return unavailable
+    if code != 200 or not isinstance(body, dict) or body.get("object") != kind:
+        return unavailable
+    rows = body.get(field)
+    if not isinstance(rows, list) or len(rows) > 32:
+        return unavailable
+    observed = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get(identity), str):
+            return unavailable
+        alias = row[identity]
+        if alias not in unavailable:
+            continue
+        if alias in observed:
+            return unavailable
+        if gemini:
+            state = row.get("state")
+            info = {"state": state if state in ("ready", "busy", "egress_busy", "cooldown", "waiting_interval") else "unknown"}
+            delay = row.get("retry_after_seconds")
+            if type(delay) is int and delay >= 0:
+                info["retry_after_seconds"] = delay
+        else:
+            hold = row.get("paused")
+            active = row.get("in_flight")
+            if hold is not None:
+                info = {"state": "paused"}
+                if hold in ("manual", "uncertain", "quota_exhausted", "login_required", "account_dispatch_cap"):
+                    info["reason"] = hold
+            else:
+                info = {"state": "busy" if type(active) is int and active > 0 else "registered"}
+            for key in ("dispatches_5h", "cap_5h", "queued", "in_flight"):
+                count = row.get(key)
+                if type(count) is int and count >= 0:
+                    info[key] = count
+        observed[alias] = info
+    return {alias: observed.get(alias, {"state": "unregistered"}) for alias in accounts}
 
 
 def challenge(model,key):

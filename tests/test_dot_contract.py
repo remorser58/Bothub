@@ -16,14 +16,15 @@ import providers
 
 SOURCE=Path(os.environ.get("BOTHUB_TEST_SUBDOTS") or
             Path(__file__).resolve().parents[2]/"dotomation/tools/subdots.py")
-PIN="79dd05bfd6b190d62fc890f59d538dcfc6ab6ec6"
+# tools/subdots.py as Git stores it, at the versions this hub was checked against.
+PINS={"79dd05bfd6b190d62fc890f59d538dcfc6ab6ec6":"1.7.0","36977f4bfab04a89b31425c391983cadd0ceb25a":"1.7.1"}
 
 
 @unittest.skipUnless(SOURCE.is_file(),"Optional Dotomation checkout absent")
 class OriginalDotTests(unittest.TestCase):
     def test_registered_subagent_ack_result_and_late_progress(self):
         code=SOURCE.read_bytes()
-        if hashlib.sha1(b"blob "+str(len(code)).encode()+b"\0"+code).hexdigest()!=PIN:
+        if hashlib.sha1(b"blob "+str(len(code)).encode()+b"\0"+code).hexdigest() not in PINS:
             self.skipTest("Test requires pinned Dotomation v1.7 source")
         spec=importlib.util.spec_from_file_location("subdots_for_contract",SOURCE)
         module=importlib.util.module_from_spec(spec)

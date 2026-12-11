@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Bot Hub peers",
-    "version": "1.3.0"
+    "version": "1.4.0"
   },
   "servers": [
     {
@@ -198,7 +198,7 @@
     "/peer/hub_status": {
       "post": {
         "operationId": "hub_status",
-        "description": "List local dispatch counters, paused routes and how many of your jobs are queued or in flight per route. Not provider balances.",
+        "description": "List local dispatch counters, paused routes and how many of your jobs are queued or in flight per route. The owner also sees counts and holds by configured account.",
         "requestBody": {
           "required": true,
           "content": {
