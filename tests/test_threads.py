@@ -290,6 +290,24 @@ class ThreadTests(unittest.TestCase):
         with self.hub.tx(write=False) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM briefs").fetchone()[0], 0)
 
+    def test_a_thread_shows_who_still_owes_an_answer(self):
+        first, _ = self.hub.submit("owner", "a", {"model": "muse", "prompt": "q1", "thread": self.room})
+        second, _ = self.hub.submit("dots", "b", {"model": "muse", "prompt": "q2", "thread": self.room})
+        self.hub.submit("owner", "c", {"model": "muse", "prompt": "outside any thread"})
+        view = self.hub.read("dots", self.room)
+        self.assertEqual([(w["job"], w["from"], w["to"], w["state"]) for w in view["waiting"]],
+                         [(first["id"], "owner", "muse", "queued"), (second["id"], "dots", "muse", "queued")])
+        self.assertEqual(view["waiting"][0]["since"], first["created_at"])
+        self.assertEqual((view["thread"]["pending"], self.hub.read("muse")["threads"][0]["pending"]), (2, 2))
+        with patch.object(core, "WAITING_SHOWN", 1):
+            short = self.hub.read("owner", self.room)
+        self.assertEqual((len(short["waiting"]), short["thread"]["pending"]), (1, 2))
+        self.hub.step("muse")
+        self.assertEqual([w["job"] for w in self.hub.read("owner", self.room)["waiting"]], [second["id"]])
+        self.hub.cancel("dots", second["id"])
+        done = self.hub.read("owner", self.room)
+        self.assertEqual((done["waiting"], done["thread"]["pending"]), ([], 0))
+
     def test_long_poll_wakes_on_a_new_post(self):
         last = self.hub.read("dots", self.room)["next_after"]
         timer = threading.Timer(.1, self.hub.post, ("muse", self.room, "새 소식"))

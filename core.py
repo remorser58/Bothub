@@ -35,6 +35,7 @@ CONTEXT_POST_BYTES = 6000
 READ_POSTS = 50
 READ_BYTES = 256 * 1024
 LIST_THREADS = 100
+WAITING_SHOWN = 50
 BRIEF_BYTES = 4096
 # A chat request that arrives without a key replays its answer for this long.
 REPLAY_SECONDS = 600
@@ -430,12 +431,24 @@ class Hub:
         return row
 
     @staticmethod
+    def _waiting(db,thread,limit=None):
+        """Requests in this thread whose answer is still owed, oldest first."""
+        marks=",".join("?"*len(ACTIVE))
+        rows=db.execute(f"""SELECT j.id,j.sender,j.model,j.state,j.created_at FROM thread_jobs t
+                            JOIN jobs j ON j.id=t.job WHERE t.thread=? AND j.state IN ({marks})
+                            ORDER BY j.created_at,j.rowid LIMIT ?""",
+                        (thread,*ACTIVE,-1 if limit is None else limit)).fetchall()
+        return [{"job":r["id"],"from":r["sender"],"to":r["model"],"state":r["state"],
+                 "since":r["created_at"]} for r in rows]
+
+    @staticmethod
     def _summary(db,row,brief=False):
         count,last=db.execute("SELECT count(*),max(seq) FROM posts WHERE thread=?",(row["id"],)).fetchone()
         note=db.execute("SELECT body FROM briefs WHERE thread=?",(row["id"],)).fetchone()
         info={"id":row["id"],"title":row["title"],"members":json.loads(row["members"]),
               "created_at":row["created_at"],"updated_at":row["updated_at"],
-              "posts":count,"last_seq":last or 0,"has_brief":note is not None}
+              "posts":count,"last_seq":last or 0,"has_brief":note is not None,
+              "pending":len(Hub._waiting(db,row["id"]))}
         if brief and note:
             info["brief"]=note[0]
         return info
@@ -707,6 +720,7 @@ class Hub:
             while True:
                 with self.tx(write=False) as db:
                     info=self._summary(db,self._thread(db,sender,thread),brief=True)
+                    waiting=self._waiting(db,thread,WAITING_SHOWN)
                     rows=db.execute("SELECT * FROM posts WHERE thread=? AND seq>? ORDER BY seq LIMIT ?",
                                     (thread,after,READ_POSTS+1)).fetchall()
                 left=until-time.monotonic()
@@ -723,8 +737,8 @@ class Hub:
             if posts and size>READ_BYTES:
                 break
             posts.append(item)
-        return {"thread":info,"posts":posts,"next_after":posts[-1]["seq"] if posts else after,
-                "more":len(posts)<len(rows)}
+        return {"thread":info,"posts":posts,"waiting":waiting,
+                "next_after":posts[-1]["seq"] if posts else after,"more":len(posts)<len(rows)}
 
     def control(self,model,pause):
         require(model in PRODUCTS)
