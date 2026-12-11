@@ -387,7 +387,7 @@ class ThreadSurfaces(unittest.TestCase):
         peer_tools = {t["name"] for t in self.http("/mcp", listing, "dots")["result"]["tools"]}
         owner_tools = {t["name"] for t in self.http("/mcp", listing)["result"]["tools"]}
         self.assertEqual(owner_tools - peer_tools,
-                         {"hub_thread_open", "hub_thread_delete", "hub_thread_brief"})
+                         {"hub_thread_open", "hub_thread_delete", "hub_thread_brief", "hub_runs"})
         self.http("/peer/hub_thread_post", {"thread": room["id"], "text": "dots 메모"}, "dots")
         self.http("/peer/hub_thread_read", {"thread": room["id"]}, "duet", 404)
         read = self.http(f"/v1/threads/{room['id']}?after=0&wait=0")

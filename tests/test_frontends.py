@@ -14,9 +14,15 @@ from unittest.mock import patch
 
 import bothub
 import core
+import page
 import web
 
 ROOT=Path(__file__).resolve().parents[1]
+
+
+HANDLE="1f0e8a52-3c5d-4b7e-9a10-6d2c4e8f0b31"
+RUN={"command":"make test","cwd":".","outcome":"exited","started_at":10,"ended_at":12,"timeout_seconds":60,
+     "exit_code":0,"output_bytes":412,"output_sha256":"ab"*32}
 
 
 class Stub:
@@ -32,7 +38,13 @@ class Stub:
 
     def submit(self,row):
         self.sent.append(row["model"])
+        if row["workspace"]=="exec":
+            return {"state":"running","handle":HANDLE}
         return {"state":"completed","output":"OK "+row["model"]}
+
+    def runs(self,row,after=0):
+        assert row["handle"]==HANDLE
+        return {"runs":[RUN] if after==0 else [],"next_after":1,"more":False}
 
 
 class FrontEnds(unittest.TestCase):
@@ -183,6 +195,109 @@ class FrontEnds(unittest.TestCase):
         status=json.loads(self.cli("status"))["muse"]
         self.assertEqual((status["queued"],status["in_flight"]),(1,0))
 
+    def test_the_owner_reads_what_an_exec_job_ran_and_an_agent_cannot(self):
+        plain=self.http("/v1/jobs",{"model":"muse","prompt":"a"},key="plain",status=201)
+        self.http("/v1/jobs",{"model":"muse","prompt":"a","workspace":"exec","role":"reviewer"},key="r",status=403)
+        self.http("/v1/jobs",{"model":"dots","prompt":"a","workspace":"exec"},key="d",status=400)
+        self.http("/peer/hub_delegate",{"model":"muse","key":"p","prompt":"a","workspace":"exec"},"dots",status=403)
+        job=self.http("/v1/jobs",{"model":"muse","prompt":"run the tests","workspace":"exec"},key="x",status=201)
+        self.assertEqual(job["workspace"],"exec")
+        # Nothing was sent yet, and a job without the grant ran nothing: both lists are empty.
+        self.assertEqual(self.http(f"/v1/jobs/{job['id']}/runs"),{"id":job["id"],"runs":[],"next_after":0,"more":False})
+        self.hub.step("muse")
+        self.hub.step("muse")
+        self.assertEqual(self.http(f"/v1/jobs/{plain['id']}/runs")["runs"],[])
+        self.assertEqual(self.http(f"/v1/jobs/{job['id']}/runs"),{"id":job["id"],"runs":[RUN],"next_after":1,"more":False})
+        self.assertEqual(self.http(f"/v1/jobs/{job['id']}/runs?after=1")["runs"],[])
+        self.assertEqual(json.loads(self.cli("runs",job["id"],"--after","1"))["runs"],[])
+        self.assertEqual(json.loads(self.cli("runs",job["id"]))["runs"],[RUN])
+        call={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hub_runs","arguments":{"id":job["id"]}}}
+        self.assertEqual(json.loads(self.http("/mcp",call)["result"]["content"][0]["text"])["runs"],[RUN])
+        self.assertEqual(self.http(f"/v1/jobs/{job['id']}/runs?x=1",status=400)["error"]["code"],"invalid_query")
+        self.http("/v1/jobs/"+"0"*8+"-0000-0000-0000-"+"0"*12+"/runs",status=404)
+        # Agents neither see the tool nor reach the record.
+        names=[t["name"] for t in self.http("/mcp",{"jsonrpc":"2.0","id":2,"method":"tools/list"},"dots")["result"]["tools"]]
+        self.assertNotIn("hub_runs",names)
+        self.assertEqual(self.http("/peer/hub_runs",{"id":job["id"]},"dots",status=403)["error"]["code"],"owner_only")
+        denied=self.http("/mcp",call,"dots")["result"]
+        self.assertTrue(denied["isError"])
+        self.assertNotIn("make test",json.dumps(denied))
+
+    def test_usage_counts_reach_every_surface_and_an_agent_counts_its_own(self):
+        self.http("/v1/jobs",{"model":"muse","prompt":"a"},key="a",status=201)
+        self.http("/peer/hub_delegate",{"model":"muse","key":"b","prompt":"b"},"dots")
+        self.hub.step("muse")
+        mine=self.http("/v1/usage")
+        self.assertEqual((mine["days"],len(mine["by_day"]),mine["routes"]["muse"]["asked"]),(7,7,2))
+        self.assertEqual(mine["routes"]["muse"]["states"],{"completed":1,"queued":1})
+        self.assertEqual(self.http("/v1/usage?days=1")["by_day"][0]["routes"]["muse"]["sent"],1)
+        own=self.http("/peer/hub_usage",{"days":2},"dots")
+        self.assertEqual((own["routes"],len(own["by_day"])),({"muse":{"asked":1,"sent":0,"states":{"queued":1},
+                                                                   "avg_seconds":None}},2))
+        call={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hub_usage","arguments":{"days":90}}}
+        self.assertEqual(len(json.loads(self.http("/mcp",call,"dots")["result"]["content"][0]["text"])["by_day"]),90)
+        self.assertEqual(json.loads(self.cli("usage","--days","3"))["days"],3)
+        self.assertEqual(json.loads(self.cli("--as-peer","dots","usage"))["routes"]["muse"]["asked"],1)
+        for bad in ("/v1/usage?days=0","/v1/usage?days=91"):
+            self.assertEqual(self.http(bad,status=400)["error"]["code"],"invalid_days")
+        self.assertEqual(self.http("/v1/usage?day=1",status=400)["error"]["code"],"invalid_query")
+        text=json.dumps(mine)
+        self.assertFalse(any(word in text for word in ('"id"','"prompt"','"output"')))
+
+    def test_the_page_is_a_static_snapshot_without_scripts_keys_or_text_of_jobs(self):
+        room=self.http("/v1/threads",{"title":"<script>alert(1)</script> 검토","members":["duet","muse"]},status=201)
+        done=self.http("/v1/jobs",{"model":"muse","prompt":"프롬프트-원문"},key="a",status=201)
+        self.hub.step("muse")
+        waiting=self.http("/v1/jobs",{"model":"duet","prompt":"x","thread":room["id"],"share":False},key="b",status=201)
+        self.http("/v1/quota/duet/pause",{})
+        shown=self.cli("page")
+        self.assertTrue(shown.startswith("<!doctype html>"))
+        self.assertIn("""<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">""",
+                      shown)
+        for forbidden in ("<script","javascript:","http://","https://","프롬프트-원문","OK muse"," on"+"error="):
+            self.assertNotIn(forbidden,shown)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt; 검토",shown)
+        for part in ("attention","routes","unfinished","usage","recent","threads","duet"):
+            self.assertEqual(shown.count(f'<h2 id="{part}">'),1)
+        self.assertIn(done["id"],shown.split('<h2 id="recent">')[1])
+        self.assertIn(waiting["id"],shown.split('<h2 id="unfinished">')[1].split('<h2 id="usage">')[0])
+        # The paused route and the thread that waits for an answer are named as things to look at.
+        todo=shown.split('<h2 id="attention">')[1].split('<h2 id="routes">')[0]
+        self.assertEqual((todo.count("<li"),page.text(core.HINTS["manual"]) in todo,room["id"] in todo),(2,True,True))
+        target=self.home/"status.html"
+        written=json.loads(self.cli("page","--days","3","--out",str(target)))
+        self.assertEqual((written["written"],written["bytes"]),(str(target),target.stat().st_size))
+        self.assertEqual(target.stat().st_mode&0o777,0o600)
+        self.assertIn('<h2 id="usage">최근 3일',target.read_text(encoding="utf-8"))
+        self.assertEqual([p.name for p in self.home.iterdir() if p.name.endswith(".tmp")],[])
+        self.cli("--as-peer","dots","page",expected=1)
+        failed=subprocess.run([sys.executable,"-B",str(ROOT/"bothub.py"),"page","--out",str(self.home/"none"/"p.html")],
+                              capture_output=True,env=self.env,timeout=12)
+        self.assertEqual((failed.returncode,json.loads(failed.stderr)["error"]),(1,"invalid_page_path"))
+
+    def test_every_value_on_the_page_is_escaped(self):
+        mark='<img src=x onerror=1>"\'&'
+        late,early=({"id":name,"sender":"owner","model":"muse","state":"completed","created_at":created,"ended_at":ended}
+                    for name,created,ended in (("asked-first",1,90),("asked-last",5,20)))
+        order=page.render({"status":{},"unfinished":{"jobs":[]},"recent":{"jobs":[early,late]},
+                           "usage":{"days":1,"routes":{},"by_day":[]},"threads":{"threads":[]},"duet":None},100)
+        self.assertLess(order.index("asked-first"),order.index("asked-last"))  # ended last, listed first
+        job={"id":mark,"sender":mark,"model":mark,"role":mark,"workspace":mark,"state":"failed","error":mark,
+             "created_at":1,"ended_at":2,"thread":mark}
+        data={"status":{mark:{"configured":True,"paused":mark,"queued":mark,"in_flight":mark,"dispatches_5h":1,
+                              "dispatch_cap_5h":2}},
+              "unfinished":{"jobs":[dict(job,state="running")],"more":True},
+              "recent":{"jobs":[job],"more":False},
+              "usage":{"days":mark,"routes":{mark:{"asked":mark,"sent":mark,"states":{},"avg_seconds":None}},
+                       "by_day":[{"day":mark,"routes":{}}]},
+              "threads":{"threads":[{"id":mark,"title":mark,"members":[mark],"posts":mark,"pending":3,
+                                     "updated_at":1}]},
+              "duet":{"recorded_at":1,"weekly":{"remaining":mark,"used":mark,"limit":mark},"last_24h":None}}
+        shown=page.render(data,100)
+        self.assertNotIn("<img",shown)
+        self.assertEqual(shown.count("&lt;img src=x onerror=1&gt;&quot;&#x27;&amp;"),shown.count("onerror"))
+        self.assertGreater(shown.count("onerror"),20)
+
     def test_cli_and_mcp_errors_name_the_next_step(self):
         result=subprocess.run([sys.executable,"-B",str(ROOT/"bothub.py"),"get","0"*8+"-0000-0000-0000-"+"0"*12],
                               capture_output=True,env=self.env,timeout=12)
@@ -249,7 +364,7 @@ class FrontEnds(unittest.TestCase):
         self.assertEqual(spec["servers"],[{"url":"https://peer.example.com"}])
         paths=spec["paths"]
         self.assertEqual(set(paths),{"/peer/hub_"+n for n in
-                         ("delegate","result","cancel","status","jobs","thread_post","thread_read")})
+                         ("delegate","result","cancel","status","jobs","usage","thread_post","thread_read")})
         self.assertIn("bothub",json.loads(self.cli("omp"))["mcpServers"])
         path=self.home/"config.json"
         cfg=json.loads(path.read_text())

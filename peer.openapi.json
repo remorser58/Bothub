@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Bot Hub peers",
-    "version": "1.2.0"
+    "version": "1.3.0"
   },
   "servers": [
     {
@@ -74,7 +74,8 @@
                     "enum": [
                       "none",
                       "read",
-                      "write"
+                      "write",
+                      "exec"
                     ]
                   },
                   "thread": {
@@ -244,6 +245,45 @@
                   "after": {
                     "type": "integer",
                     "minimum": 0
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Accepted. Read state before using output.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Stop. No resubmission or route change."
+          }
+        }
+      }
+    },
+    "/peer/hub_usage": {
+      "post": {
+        "operationId": "hub_usage",
+        "description": "Count what you asked per day and route over the last days (default 7, today included): jobs asked, sent, each final state and the average seconds of an answered job. The owner counts every sender. No prompt, answer or job id.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 90
                   }
                 },
                 "additionalProperties": false

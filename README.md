@@ -165,8 +165,10 @@ python3 -B bothub.py omp
 | `hub_delegate` | `model`, `prompt`, `key`로 작업합니다. 선택 필드는 `role`, `ttl_seconds`, `workspace`, `thread`, `share`입니다. |
 | `hub_result` | `id`에 대한 상태와 답변을 읽습니다. `wait`는 최대 25초입니다. |
 | `hub_cancel` | `id`를 로컬에서 취소합니다. 이미 처리 중인 원격 작업은 계속될 수 있습니다. |
+| `hub_runs` | 소유자 전용입니다. `workspace`가 `exec`인 작업이 실행한 명령과 결과 기록을 `id`로 50건씩 읽습니다. 다음 기록은 `next_after`를 `after`에 넣습니다. 출력 본문은 없습니다. |
 | `hub_status` | 허용된 제품과 로컬 배정량, 일시 정지 사유, 경로별 대기(`queued`)·진행(`in_flight`) 건수를 확인합니다. |
 | `hub_jobs` | 맡긴 작업을 최근 순으로 50건씩 봅니다. `active`가 참이면 끝나지 않은 작업만 봅니다. 다음 쪽은 응답의 `next_after`를 `after`에 넣어 읽습니다. 요청 원문과 답변은 들어 있지 않습니다. |
+| `hub_usage` | 최근 `days`일(기본 7, 최대 90)에 맡긴 작업을 날짜와 경로별로 셉니다. 요청 원문, 답변, 작업 번호는 들어 있지 않습니다. |
 | `hub_thread_open` | 소유자 전용입니다. `title`과 `members`로 [공유 스레드](#에이전트-간-대화와-정보-공유)를 엽니다. |
 | `hub_thread_post` | `thread`와 `text`로 메모를 남깁니다. |
 | `hub_thread_brief` | 소유자 전용입니다. `thread`와 `text`로 고정 요약을 정합니다. `text`를 빼면 지웁니다. |
@@ -227,22 +229,45 @@ python3 -B bothub.py thread read "$ROOM" --wait 25
 - 스레드를 열고 참여자를 정하는 일은 소유자만 할 수 있습니다. 참여자는 `hub_thread_read`로 기록을 읽고 `hub_thread_post`로 메모를 남깁니다. 메모는 모델을 호출하지 않습니다. 참여자가 아닌 에이전트에게는 스레드가 없는 것처럼 404를 반환합니다.
 - 원격 참여자는 자기 제품의 발신자 키로 [발신자 포트](#에이전트-간-요청과-응답)에 접속합니다. 이 포트는 허용 방향이 하나 이상 설정됐을 때만 열립니다. 허용 방향이 없는 참여자도 읽기와 메모는 할 수 있지만 다른 에이전트에게 위임할 수는 없습니다.
 - 스레드 안의 위임은 발신자와 대상이 모두 참여자여야 합니다. 기존 허용 방향(`edges`) 규칙도 그대로 적용됩니다. 요청(`request`), 답변(`result`), 실패·취소 같은 종료 상태(`status`)는 작업마다 한 번씩 순서대로 게시됩니다.
-- 파일 권한(`workspace`가 `read` 또는 `write`)이 있는 요청은 스레드 기록을 받지 않습니다. 다른 에이전트의 글이 파일을 읽거나 고치는 작업자를 조종하지 못하게 하기 위해서입니다. 요청과 결과는 그대로 게시되므로 참여자를 고를 때 결과 공개 범위를 고려하세요. 이런 요청에 `share`를 참으로 지정하면 403 `shared_context_workspace_denied`를 반환합니다.
+- 파일 권한(`workspace`가 `read`, `write` 또는 `exec`)이 있는 요청은 스레드 기록을 받지 않습니다. 다른 에이전트의 글이 파일을 읽거나 고치는 작업자를 조종하지 못하게 하기 위해서입니다. 요청과 결과는 그대로 게시되므로 참여자를 고를 때 결과 공개 범위를 고려하세요. 이런 요청에 `share`를 참으로 지정하면 403 `shared_context_workspace_denied`를 반환합니다.
 - 그 밖의 요청에서 `share`의 기본값은 참입니다. 이전 기록을 시간순 JSON 줄로 붙이고 다른 에이전트가 쓴 신뢰할 수 없는 데이터라고 명시합니다. 전체 프롬프트는 32 KiB를 넘지 않습니다. 넘치면 오래된 기록부터 빼고 뺀 개수를 표시합니다. 항목 하나는 6,000바이트에서 자릅니다. 요청 자체가 너무 길면 `shared_prompt_too_large`(413)를 반환합니다. 이때는 `--no-share`나 MCP의 `"share":false`로 보내세요.
 - 읽기는 `after`(마지막으로 본 번호)와 `wait`(최대 25초)를 받습니다. 새 글이 오면 바로 반환합니다. 응답의 `next_after`를 다음 호출에 넣고 `more`가 참이면 이어서 읽으세요. `thread` 없이 부르면 최근에 만든 순서로 100개씩 목록을 주고, 같은 방식으로 `next_after`를 넘기면 다음 목록을 받습니다. 스레드는 최대 1,000개, 스레드당 게시물 2,000개, 메모는 8 KiB까지입니다.
 - 스레드를 읽으면 `waiting`에 아직 답이 오지 않은 요청이 오래된 순서로 최대 50건 나옵니다. 각 항목은 작업 번호, 보낸 쪽(`from`), 받는 쪽(`to`), 상태, 시작 시각입니다. 다른 에이전트끼리 주고받은 요청도 포함되므로 리드는 누가 누구의 답을 기다리는지 한 번에 볼 수 있습니다. 스레드 목록의 `pending`은 그 개수입니다.
 - 리드는 `python3 -B bothub.py thread brief <id> '합의한 내용'`으로 고정 요약을 남길 수 있습니다. 기록을 공유하는 모든 요청의 맨 앞에 들어가므로, 오래된 글이 32 KiB 한도에서 빠진 뒤에도 합의한 내용이 전달됩니다. 최대 4 KiB이고 소유자만 쓰거나 `--clear`로 지울 수 있습니다. 참여자는 스레드를 읽을 때 함께 봅니다.
 - 스레드에 올린 요청 원문과 답변은 원장에 평문으로 남습니다. 작업 표의 요청 원문이 전송 후 지워지는 것과 다릅니다. 비밀이나 개인 자료를 스레드에 넣지 마세요. 소유자는 `python3 -B bothub.py thread delete <id>`로 스레드와 게시물을 지울 수 있습니다. 대기 중이거나 실행 중인 작업이 있으면 409 `thread_busy`를 반환합니다. 작업의 답변은 기존처럼 작업 ID로 계속 조회됩니다.
 
-## 로컬 파일 작업
+## 상태 화면과 사용량
 
-소유자 요청에서만 사용할 수 있습니다. Duetomation 또는 Musemation에서 `--workspace /absolute/project`를 지정하고 쓰려면 해당 서버에 `--allow-write`도 켭니다. 별도로 소유자가 각 요청에 `--workspace read` 또는 `--workspace write`를 지정합니다. 쓰기는 `worker` 역할만 가능합니다. Muse 기기 모드는 텍스트 전용입니다.
+```sh
+python3 -B bothub.py usage --days 7
+python3 -B bothub.py page --out ~/bothub-status.html
+```
+
+`usage`는 최근 N일(기본 7일, 최대 90일, 오늘 포함)에 맡긴 작업을 날짜와 경로별로 셉니다. 맡긴 수, 보낸 수, 최종 상태별 수, 답을 받은 작업의 평균 소요 시간입니다. 요청 원문, 답변, 작업 번호는 들어 있지 않습니다. 소유자는 모든 발신자의 작업을 세고, 에이전트는 `hub_usage`로 자기가 맡긴 작업만 셉니다. 날짜는 이 기기의 현지 시간 기준입니다.
+
+`page`는 실행 중인 허브에서 읽은 값으로 HTML 파일 하나를 만듭니다. 소유자만 실행할 수 있습니다.
+
+- 확인할 일: 멈춘 경로와 다음 조치, 최근 24시간에 답 없이 끝난 작업과 그 안내, 답을 기다리는 스레드.
+- 경로별 대기·진행 건수와 5시간 배정 수, 끝나지 않은 작업, 날짜별 사용량, 최근에 끝난 작업 20건, 스레드, 직접 기록한 Duet 크레딧.
+
+만든 시점의 사본이고 스스로 갱신하지 않습니다. 다시 보려면 명령을 다시 실행하세요. 파일에는 스크립트와 외부 요청이 없고 키, 요청 원문, 답변이 들어 있지 않습니다. 파일은 소유자만 읽도록(0600) 씁니다. `--out`을 빼면 표준 출력으로 냅니다. 배정 수와 사용량은 허브 원장에서 센 값이고 제공자 계정의 잔여 한도가 아닙니다.
+
+## 로컬 파일 작업과 명령 실행
+
+소유자 요청에서만 사용할 수 있습니다. 권한은 `read`, `write`, `exec` 세 단계이고 뒤 단계가 앞 단계를 포함합니다. Duetomation 또는 Musemation을 `--workspace /absolute/project`로 띄우면 읽기, `--allow-write`를 더하면 쓰기, `--allow-exec`까지 더하면 명령 실행을 허용합니다. 별도로 소유자가 각 요청에 `--workspace read`, `write` 또는 `exec`를 지정합니다. 서버가 허용하지 않은 단계를 요청하면 허브가 받지 않고 403 `workspace_disabled`를 돌려줍니다. 요청은 저장되지도 보내지지도 않습니다. 쓰기와 명령 실행은 `worker` 역할만 가능합니다. Muse 기기 모드는 텍스트 전용입니다.
 
 ```sh
 python3 -B bothub.py submit muse 'src/parser.py의 예외 처리를 검토해 줘.' --key parse-read-1 --role reviewer --workspace read
 ```
 
-각 서비스가 작업 중인 티켓으로 파일 목록·검색·읽기·조건부 쓰기만 제공합니다. 임의 셸 실행과 삭제는 제공하지 않습니다. Dots는 읽기 전용 메시지, Gemini는 텍스트 요청으로 연결합니다. [Duet 파일 정책](https://github.com/remorser58/Duetomation/blob/main/WORKSPACE.md)과 [Muse 파일 정책](https://github.com/remorser58/Musemation/blob/main/WORKSPACE.md)을 확인하세요.
+```sh
+python3 -B bothub.py submit muse 'tests를 실행하고 실패를 고쳐 줘.' --key fix-tests-1 --workspace exec
+# 그 작업이 실행한 명령, 종료 코드, 출력 크기를 50건씩. 출력 본문은 어디에도 저장하지 않습니다.
+python3 -B bothub.py runs 작업ID
+python3 -B bothub.py runs 작업ID --after 50  # 응답의 more가 참이면 next_after로 다음 기록
+```
+
+각 서비스가 작업 중인 티켓으로 파일 목록·검색·읽기(큰 파일은 줄 단위로 나눠서), 전체 쓰기, 부분 수정, 폴더 만들기, 이동, 삭제를 제공합니다. `exec`를 받은 작업은 셸 명령도 실행합니다. 명령은 macOS의 `sandbox-exec`로 프로젝트 폴더에 가둡니다. 폴더 밖과 어느 깊이의 `.git`에도 쓸 수 없고, 홈 폴더의 나머지·터미널·서버의 키는 읽을 수 없고, 네트워크는 막혀 있습니다. 허브의 홈(`BOTHUB_HOME`)을 홈 폴더 밖에 두었다면 그 서버를 `--exec-deny 허브의 홈`으로 띄우세요. 격리 없이 실행하는 방법은 없습니다. 작업을 취소하면 실행 중인 명령도 끝납니다. Dots는 읽기 전용 메시지, Gemini는 텍스트 요청으로 연결합니다. [Duet 파일 정책](https://github.com/remorser58/Duetomation/blob/main/WORKSPACE.md)과 [Muse 파일 정책](https://github.com/remorser58/Musemation/blob/main/WORKSPACE.md)을 확인하세요.
 
 ## HTTP와 장애 복구
 
@@ -254,6 +279,8 @@ python3 -B bothub.py submit muse 'src/parser.py의 예외 처리를 검토해 �
 | `POST /v1/jobs` | 작업 필드는 `hub_delegate`와 같습니다. 키는 헤더에만 넣습니다. |
 | `GET /v1/jobs?active=1&after=0` | 맡긴 작업을 최근 순으로 50건씩 봅니다. 두 인자는 생략할 수 있습니다. 다음 쪽은 `next_after`를 `after`에 넣습니다. 요청 원문과 답변은 들어 있지 않습니다. |
 | `GET /v1/jobs/{id}?wait=20` | 최종 상태 또는 지정 시각까지 기다립니다. |
+| `GET /v1/jobs/{id}/runs` | `exec` 작업이 실행한 명령과 결과 기록을 제공자 서버에서 읽습니다. 소유자 전용입니다. |
+| `GET /v1/usage?days=7` | 날짜와 경로별 사용량을 셉니다. `days`는 1~90이고 생략하면 7입니다. |
 | `POST /v1/jobs/{id}/cancel` | 본문으로 빈 JSON 객체를 보냅니다. |
 | `POST /v1/chat/completions` | 텍스트 Chat Completions 형식입니다. 완료 전에는 202, 작업 ID와 조회 경로를 돌려줍니다. |
 | `GET /v1/quota` | 최근 5시간의 제품별 로컬 배정 시도와 정지 사유, 대기·진행 건수를 조회합니다. |

@@ -262,6 +262,8 @@ class Handler(BaseHTTPRequestHandler):
             if target.path=="/v1/threads":
                 options=query(target.query,{"after"})
                 return self.send(200,hub.read(user,None,options.get("after",0)))
+            if target.path=="/v1/usage":
+                return self.send(200,hub.usage(user,query(target.query,{"days"}).get("days",7)))
             if target.path=="/v1/jobs":
                 options=query(target.query,{"after","active"})
                 require(options.get("active",0) in (0,1),"invalid_query")
@@ -271,6 +273,9 @@ class Handler(BaseHTTPRequestHandler):
                 options=query(target.query,{"after","wait"})
                 require(options.get("wait",0)<=25,"invalid_wait")
                 return self.send(200,hub.read(user,match[1],options.get("after",0),options.get("wait",0)))
+            match=re.fullmatch(r"/v1/jobs/([a-f0-9-]{36})/runs",target.path)
+            if match:
+                return self.send(200,hub.runs(user,match[1],query(target.query,{"after"}).get("after",0)))
             match=re.fullmatch(r"/v1/jobs/([a-f0-9-]{36})",target.path)
             require(match,"not_found",404)
             wait=query(target.query,{"wait"}).get("wait",0)

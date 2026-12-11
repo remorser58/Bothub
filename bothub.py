@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-from core import HINTS, PRODUCTS, NAMES, ROLES, FINAL, Hub, Routes, Problem, error_body, require
+from core import GRANTS, HINTS, PRODUCTS, NAMES, ROLES, FINAL, Hub, Routes, Problem, error_body, require
 from providers import _read_json, _secret
 from protocol import rpc, check, peer_spec
 from web import Endpoint, LIMIT
@@ -238,6 +238,8 @@ def call(home,user,name,args):
         return send(home,user,"/v1/quota")
     if name=="hub_jobs":
         return send(home,user,f"/v1/jobs?active={int(args.get('active',False))}&after={args.get('after',0)}")
+    if name=="hub_usage":
+        return send(home,user,f"/v1/usage?days={args.get('days',7)}")
     if name=="hub_thread_open":
         return send(home,user,"/v1/threads",{"title":args["title"],"members":args["members"]})
     if name=="hub_thread_post":
@@ -254,6 +256,8 @@ def call(home,user,name,args):
     path="/v1/jobs/"+args["id"]
     if name=="hub_cancel":
         return send(home,user,path+"/cancel",{})
+    if name=="hub_runs":
+        return send(home,user,f"{path}/runs?after={args.get('after',0)}")
     return send(home,user,path+"?wait="+str(wait),wait=wait)
 
 
@@ -302,7 +306,7 @@ def main():
         sub.add_argument("--key",required=True)
         sub.add_argument("--role",choices=ROLES,default="worker")
         sub.add_argument("--ttl-seconds",type=int,default=3600)
-        sub.add_argument("--workspace",choices=("none","read","write"),default="none")
+        sub.add_argument("--workspace",choices=GRANTS,default="none")
         sub.add_argument("--thread",help="Shared thread id. The request and its outcome are posted there.")
         sub.add_argument("--no-share",dest="share",action="store_false",
                          help="Do not give the target the earlier thread messages.")
@@ -315,6 +319,16 @@ def main():
     get.add_argument("id")
     get.add_argument("--wait",type=int,default=0)
     cmds.add_parser("cancel").add_argument("id")
+    listing_runs=cmds.add_parser("runs",help="List the commands a job with workspace exec ran, and how each "
+                                             "ended, 50 at a time.")
+    listing_runs.add_argument("id")
+    listing_runs.add_argument("--after",type=int,default=0,help="next_after of the page before.")
+    counting=cmds.add_parser("usage",help="Count what was asked per day and route. No prompts or answers.")
+    counting.add_argument("--days",type=int,default=7)
+    showing=cmds.add_parser("page",help="Write a read-only HTML page of routes, unfinished jobs, usage and "
+                                        "what needs attention. No prompts, answers or keys.")
+    showing.add_argument("--days",type=int,default=7)
+    showing.add_argument("--out",help="File to write. Without it the page goes to standard output.")
     thread=cmds.add_parser("thread",help="Shared conversation between the lead and its agents.")
     acts=thread.add_subparsers(dest="action",required=True)
     opened=acts.add_parser("open",help="Owner only. Open a thread for the named agents.")
@@ -335,7 +349,8 @@ def main():
     args=vars(ap.parse_args())
     cmd,user=args.pop("cmd"),args.pop("as_peer") or "owner"
     home=home_dir()
-    if user!="owner" and cmd in ("init","serve","pause","resume","doctor","connect","verify","web-check","discord","duet-usage"):
+    if user!="owner" and cmd in ("init","serve","pause","resume","doctor","connect","verify","web-check","discord",
+                                 "duet-usage","page"):
         raise Problem(403,"owner_only")
     if cmd=="discord":
         return discord_bridge.execute(sys.modules[__name__],home,**args)
@@ -392,9 +407,11 @@ def main():
             return call(home,user,"hub_thread_brief",{"thread":args["thread"],"text":text})
         options={k:args[k] for k in ("thread","after","wait") if args[k] is not None}
         return call(home,user,"hub_thread_read",options)
-    if cmd in ("status","jobs","get","cancel"):
+    if cmd in ("status","jobs","get","cancel","runs","usage"):
         return call(home,user,{"status":"hub_status","jobs":"hub_jobs","get":"hub_result",
-                               "cancel":"hub_cancel"}[cmd],args)
+                               "cancel":"hub_cancel","runs":"hub_runs","usage":"hub_usage"}[cmd],args)
+    if cmd=="page":
+        return page(home,args["days"],args["out"])
     wait=args.pop("wait",0)
     require(0<=wait<=3600,"invalid_wait")
     if args["prompt"]=="-":
@@ -410,6 +427,33 @@ def main():
             break
         item=call(home,user,"hub_result",{"id":item["id"],"wait":min(left,25)})
     return item
+
+
+def page(home,days,out):
+    """The read-only page, built from what the running hub answers its owner."""
+    import duet_usage
+    import page as view
+    data=view.collect(lambda name,args: call(home,"owner",name,args),days)
+    try:
+        data["duet"]=duet_usage.status(home)
+    except duet_usage.UsageError:
+        data["duet"]=None  # the page says that the record cannot be read
+    text=view.render(data,int(time.time()))
+    if out is None:
+        sys.stdout.write(text)
+        return None
+    target=Path(out).expanduser()
+    staged=target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        require(not target.is_symlink() and (not target.exists() or target.is_file()),"invalid_page_path")
+        with os.fdopen(os.open(staged,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),"w",
+                       encoding="utf-8") as file:
+            file.write(text)
+        os.replace(staged,target)
+    except OSError:
+        staged.unlink(missing_ok=True)
+        raise Problem(400,"invalid_page_path") from None
+    return {"written":str(target),"bytes":len(text.encode())}
 
 
 def report(code,status):

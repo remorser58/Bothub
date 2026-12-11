@@ -8,11 +8,16 @@ import re
 import sqlite3
 from tempfile import TemporaryDirectory
 import threading
+import time
 import unittest
 from unittest.mock import patch
 import uuid
 
 import core
+
+
+RUN = {"command": "python3 -m unittest", "cwd": ".", "outcome": "exited", "started_at": 5, "ended_at": 9,
+       "timeout_seconds": 60, "exit_code": 1, "output_bytes": 2048, "output_sha256": "0f" * 32}
 
 
 class FakeRoutes:
@@ -38,6 +43,9 @@ class FakeRoutes:
     def poll(self, row, cancel=False, wait=core.POLL_WAIT):
         self.polled.append((row["id"], row["handle"], cancel))
         return {"state": "cancelled"} if cancel else self.on_poll()
+
+    def runs(self, row, after=0):
+        return {"runs": [dict(RUN, cwd=row["handle"])] if after < 7 else [], "next_after": 7, "more": False}
 
 
 class CoreTests(unittest.TestCase):
@@ -104,9 +112,124 @@ class CoreTests(unittest.TestCase):
         for model in ("gemini","dots"):
             with self.assertRaisesRegex(core.Problem,"workspace_unsupported"):
                 self.submit(model=model,workspace="read")
+        for role in ("reviewer","researcher"):
+            with self.assertRaisesRegex(core.Problem,"write_scope_denied"):
+                self.submit(role=role,workspace="exec")
+        with self.assertRaisesRegex(core.Problem,"workspace_unsupported"):
+            self.submit(model="dots",workspace="exec")
+        with self.assertRaisesRegex(core.Problem,"peer_denied"):
+            self.submit("dots",model="muse",workspace="exec")
+        with self.assertRaisesRegex(core.Problem,"invalid_request"):
+            self.submit(workspace="shell")
         self.assertFalse(self.routes.gates)
         self.assertEqual(set(self.hub.status("dots")), {"muse"})
         self.assertEqual(self.submit(role="reviewer",workspace="read")[0]["workspace"], "read")
+
+    def test_a_job_asks_a_server_only_for_what_it_allows(self):
+        routes = core.Routes({"muse": {"enabled": True, "port": 1, "key_file": "unused"}})
+        for allowed in core.GRANTS:
+            cap = {"workspace": allowed, "transport": {"musemation": "connector"}}
+            with patch.object(core.Routes, "binding", return_value="b"), \
+                    patch.object(core.Routes, "capabilities", return_value=cap):
+                for asked in core.GRANTS:
+                    with self.subTest(server=allowed, job=asked):
+                        if core.GRANTS.index(asked) <= core.GRANTS.index(allowed):
+                            self.assertEqual(routes.precheck("muse", asked), "b:connector")
+                        else:
+                            with self.assertRaises(core.Problem) as refused:
+                                routes.precheck("muse", asked)
+                            self.assertEqual(refused.exception.code, "workspace_disabled")
+
+    def test_usage_counts_by_local_day_route_and_state(self):
+        noon = int(time.mktime((2026, 6, 15, 12, 0, 0, 0, 0, -1)))
+        with patch.object(core.time, "time", return_value=noon):
+            jobs = [self.submit(key=f"k{n}")[0]["id"] for n in range(5)] + \
+                   [self.submit("dots", key="peer")[0]["id"]]
+            ages = (0, 0, 86400, 86400 * 2, 86400 * 9, 0)       # days ago
+            ends = ("completed", "failed", "completed", "queued", "completed", "completed")
+            raw = sqlite3.connect(self.hub.path, isolation_level=None)
+            self.addCleanup(raw.close)
+            for job, age, state in zip(jobs, ages, ends):
+                sent = None if state == "queued" else noon - age + 2
+                raw.execute("UPDATE jobs SET created_at=?,sent_at=?,ended_at=?,state=? WHERE id=?",
+                            (noon - age, sent, None if state == "queued" else noon - age + 10, state, job))
+            week = self.hub.usage("owner")
+            self.assertEqual((week["days"], week["since"]), (7, int(time.mktime((2026, 6, 9, 0, 0, 0, 0, 0, -1)))))
+            self.assertEqual([d["day"] for d in week["by_day"]],
+                             [f"2026-06-{n:02d}" for n in range(15, 8, -1)])
+            self.assertEqual(week["routes"]["muse"], {"asked": 5, "sent": 4, "avg_seconds": 10.0,
+                                                      "states": {"completed": 3, "failed": 1, "queued": 1}})
+            self.assertEqual(week["routes"]["duet"], {"asked": 0, "sent": 0, "states": {}, "avg_seconds": None})
+            self.assertEqual(week["by_day"][0]["routes"]["muse"]["states"], {"completed": 2, "failed": 1})
+            self.assertEqual(week["by_day"][2]["routes"]["muse"]["states"], {"queued": 1})
+            self.assertEqual(week["by_day"][3]["routes"], {})
+            self.assertEqual(self.hub.usage("owner", 1)["routes"]["muse"]["asked"], 3)
+            self.assertEqual(self.hub.usage("owner", 10)["routes"]["muse"]["asked"], 6)
+            # An agent counts only what it asked, on the routes it may reach.
+            self.assertEqual(self.hub.usage("dots"), {
+                "days": 7, "since": week["since"],
+                "routes": {"muse": {"asked": 1, "sent": 1, "states": {"completed": 1}, "avg_seconds": 10.0}},
+                "by_day": [{"day": d["day"], "routes": {"muse": {"asked": 1, "sent": 1, "states": {"completed": 1},
+                                                                "avg_seconds": 10.0}} if n == 0 else {}}
+                           for n, d in enumerate(week["by_day"])]})
+            # A job asked just after local midnight belongs to that local day.
+            raw.execute("UPDATE jobs SET created_at=? WHERE id=?",
+                        (int(time.mktime((2026, 6, 15, 0, 30, 0, 0, 0, -1))), jobs[2]))
+            self.assertEqual(self.hub.usage("owner")["by_day"][0]["routes"]["muse"]["states"],
+                             {"completed": 3, "failed": 1})
+            for bad in (0, 91, "7", True, 1.0):
+                with self.assertRaises(core.Problem) as refused:
+                    self.hub.usage("owner", bad)
+                self.assertEqual(refused.exception.code, "invalid_days")
+
+    def test_the_run_record_is_read_from_the_provider_as_typed_fields_only(self):
+        first, _ = self.submit(workspace="exec", role="worker")
+        plain, _ = self.submit(key="plain")
+        self.assertEqual(self.hub.runs("owner", first["id"]),
+                         {"id": first["id"], "runs": [], "next_after": 0, "more": False})  # not sent yet
+        self.hub.step("muse")
+        self.hub.step("muse")
+        self.assertEqual(self.hub.runs("owner", first["id"]), {"id": first["id"], "next_after": 7, "more": False,
+                                                               "runs": [dict(RUN, cwd=self.routes.handle)]})
+        self.assertEqual(self.hub.runs("owner", first["id"], 7)["runs"], [])
+        for bad in (-1, "7", True):
+            with self.assertRaises(core.Problem) as refused:
+                self.hub.runs("owner", first["id"], bad)
+            self.assertEqual(refused.exception.code, "invalid_after")
+        self.assertEqual(self.hub.runs("owner", plain["id"])["runs"], [])
+        for sender, job in (("dots", first["id"]), ("muse", plain["id"])):
+            with self.assertRaises(core.Problem) as refused:
+                self.hub.runs(sender, job)
+            self.assertEqual(refused.exception.code, "owner_only")
+        routes = core.Routes({"muse": {"enabled": True, "port": 1, "key_file": "unused"}})
+        row = {"model": "muse", "handle": self.routes.handle}
+        leaked = dict(RUN, output="never shown", server_note="free text")
+        def page(*items):  # a page that is valid apart from its records
+            return {"object": "list", "data": list(items), "next_after": 9, "more": False}
+        with patch.object(core, "remote", return_value=(200, {**page(leaked), "more": True})) as sent:
+            self.assertEqual(routes.runs(row, 3), {"runs": [RUN], "next_after": 9, "more": True})
+            sent.assert_called_once_with(routes.settings["muse"], f"/v1/jobs/{self.routes.handle}/runs?after=3")
+        for answer, code in (((404, {"error": {"code": "not_found"}}), "run_record_unavailable"),
+                             ((200, {"data": "text"}), "invalid_run_record"),
+                             ((200, {"data": [RUN] * 51, "next_after": 9, "more": True}), "invalid_run_record"),
+                             ((200, {"data": [], "next_after": -1, "more": False}), "invalid_run_record"),
+                             ((200, {"data": [], "next_after": 9, "more": 1}), "invalid_run_record"),
+                             ((200, page(dict(RUN, command=""))), "invalid_run_record"),
+                             ((200, page(dict(RUN, exit_code="0"))), "invalid_run_record"),
+                             ((200, page(dict(RUN, outcome="ok"))), "invalid_run_record"),
+                             ((200, page(dict(RUN, output_sha256="xyz"))), "invalid_run_record"),
+                             ((200, page("text")), "invalid_run_record")):
+            with self.subTest(answer=answer), patch.object(core, "remote", return_value=answer), \
+                    self.assertRaises(core.Problem) as refused:
+                routes.runs(row)
+            self.assertEqual(refused.exception.code, code)
+        for failure in (OSError("down"), ValueError("bad"), core.Problem(502, "upstream_protocol")):
+            with patch.object(core, "remote", side_effect=failure), self.assertRaises(core.Problem) as refused:
+                routes.runs(row)
+            self.assertEqual(refused.exception.code, "run_record_unavailable")
+        unfinished = dict(RUN, outcome=None, ended_at=None, exit_code=None, output_bytes=None, output_sha256=None)
+        with patch.object(core, "remote", return_value=(200, {"data": [unfinished], "next_after": 1, "more": False})):
+            self.assertEqual(routes.runs(row)["runs"], [unfinished])
 
     def test_revoked_peer_permission_and_changed_binding_block_dispatch(self):
         peer = self.submit("dots")[0]["id"]
@@ -283,7 +406,7 @@ class CoreTests(unittest.TestCase):
     def test_every_error_code_names_a_next_step(self):
         # Read from the syntax tree: the code argument of each require, Problem and valid_text call.
         root, codes = Path(core.__file__).parent, {"invalid_or_unavailable_local_config", "upstream_error"}
-        position = {"require": 1, "Problem": 1, "valid_text": 2, "error_body": 1, "exclusive": 1}
+        position = {"require": 1, "Problem": 1, "valid_text": 2, "error_body": 1, "exclusive": 1, "_hold": 2}
         default = {"require": "invalid_request", "valid_text": "invalid_text", "exclusive": "already_running"}
         computed = []
         for path in sorted(root.glob("*.py")):
@@ -315,19 +438,20 @@ class CoreTests(unittest.TestCase):
         self.assertGreater(len(codes), 130)
         # Codes built at run time. Each family is listed here with the names it can take.
         self.assertEqual(sorted(set(computed)), sorted({
-            "code", "exc.code", "str(exc)", "job.get('error', job['state'])",
+            "code", "exc.code", "str(exc)", "job.get('error', job['state'])", "state",
             "name + '_disabled'", "name + '_local_check_failed'",
             "name + '_server_stopped'",
             "code if isinstance(code, str) and re.fullmatch('[a-z0-9_]{1,80}', code) else 'upstream_error'"}))
         codes |= {name + tail for name in core.SINGLES
                   for tail in ("_disabled", "_local_check_failed", "_server_stopped")}
+        codes |= set(core.HOLDS)  # the state that pauses a route is shown as the reason of the pause
         # Events of the Discord run log that are not raised codes.
         log = ast.parse((root / "discord_bridge.py").read_text())
         codes |= {node.args[1].value for node in ast.walk(log) if isinstance(node, ast.Call)
                   and getattr(node.func, "id", None) == "show" and isinstance(node.args[1], ast.Constant)} - {"listening"}
         codes.add("unconfirmed_submitting")  # "unconfirmed_" + the state a restart found the message in
         self.assertLessEqual({"hub_offline", "internal_error", "service_error", "still_running",
-                              "stale_request", "unknown_transport", "discord_already_running"}, codes)
+                              "stale_request", "unknown_transport", "discord_already_running", "manual"}, codes)
         silent = sorted(code for code in codes if core.error_body(400, code)["error"]["message"] == code)
         self.assertEqual(silent, [])
 

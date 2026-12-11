@@ -18,6 +18,8 @@ PRODUCTS = {"duet":"duetomation", "muse":"musemation", "dots":"dotomation","gemi
 NAMES = {v:k for k,v in PRODUCTS.items()} | {k:k for k in PRODUCTS}
 NAMES.update({alias: name for name in PRODUCTS for alias in (name+"2api", name.title()+"2api")})
 SINGLES = ("duet", "muse")
+# What a job may do in a provider's project folder. Each grant includes those before it.
+GRANTS = ("none","read","write","exec")
 ROLES = ("worker", "reviewer", "researcher")
 HOLDS = {"uncertain","quota_exhausted","login_required"}
 FINAL = HOLDS | {"completed","expired","cancelled","failed","blocked"}
@@ -35,6 +37,10 @@ CONTEXT_POST_BYTES = 6000
 READ_POSTS = 50
 READ_BYTES = 256 * 1024
 LIST_THREADS = 100
+# Records of commands in one page of a provider's answer.
+RUN_PAGE = 50
+# The longest span, in days, that one usage summary covers.
+USAGE_DAYS = 90
 LIST_JOBS = 50
 WAITING_SHOWN = 50
 BRIEF_BYTES = 4096
@@ -128,7 +134,8 @@ HINTS = {
     "route_changed": "The route's key or settings changed after the job was queued. A blocked job was never "
                      "sent. An uncertain job had started: check the provider for it before sending again.",
     "wrong_provider": "The local server on that port is not the expected provider. Check the port and key file.",
-    "workspace_disabled": "The provider's server was not started with the file access this job asks for.",
+    "workspace_disabled": "The provider's server was not started with the access this job asks for: "
+                          "--workspace for read, --allow-write for write, --allow-exec for exec.",
     "duet_consent_unbound": "Duetomation named no billing approval. Nothing was sent.",
     "muse_transport_changed": "Musemation now uses another transport than the job pinned. Nothing was sent. Send it again.",
     "late_receipt": "The reply came after the deadline and was not used. Check the provider for that job, "
@@ -153,7 +160,14 @@ HINTS = {
     "gemini_rejected": "The gateway rejected the request as invalid. Change it before sending again.",
     "shared_context_workspace_denied": "Thread posts never reach a job with file access. Send share=false.",
     "workspace_unsupported": "Only Duet and Muse support workspace access.",
-    "write_scope_denied": "Write access requires role=worker.",
+    "write_scope_denied": "Write and exec access require role=worker.",
+    "invalid_days": "days must be a whole number from 1 to 90.",
+    "manual": "The owner paused this route. Resume it with python3 -B bothub.py resume and the route's name.",
+    "invalid_page_path": "Write the page to a new or existing regular file in a folder that exists.",
+    "run_record_unavailable": "The provider's server did not return the record of commands. Check that it "
+                              "is running and is the pinned version, then read again.",
+    "invalid_run_record": "The provider's server returned a record of commands this hub does not "
+                          "recognize. Check that its checkout matches pins.json.",
     "connection_or_reply_unconfirmed": "The hub did not answer on its local port, or its reply could not be "
                                        "read. Start it with python3 -B bothub.py serve if it is not running. "
                                        "The agents' port answers only while edges in config.json is not empty. "
@@ -403,9 +417,9 @@ def normalize(request):
     ttl = request.get("ttl_seconds",3600)
     ws = request.get("workspace","none")
     require(type(ttl) is int and 10 <= ttl <= 86400, "invalid_ttl")
-    require(role in ROLES and ws in ("none","read","write"))
+    require(role in ROLES and ws in GRANTS)
     require(ws == "none" or model in SINGLES, "workspace_unsupported")
-    require(ws != "write" or role == "worker", "write_scope_denied",403)
+    require(ws in ("none","read") or role == "worker", "write_scope_denied",403)
     return model, prompt, role, ttl, ws
 
 
@@ -434,6 +448,18 @@ def clip(text, limit):
     if len(raw) <= limit:
         return text
     return raw[:limit].decode(errors="ignore") + f" [+{len(raw)-limit} bytes]"
+
+
+def run_record(item):
+    """One command a provider ran for a job. Typed fields only: no other text of its server passes."""
+    require(isinstance(item,dict),"invalid_run_record",502)
+    command,cwd,outcome,digest_=(item.get(k) for k in ("command","cwd","outcome","output_sha256"))
+    numbers={k:item.get(k) for k in ("started_at","ended_at","timeout_seconds","exit_code","output_bytes")}
+    require(isinstance(command,str) and 0<len(command)<=4096 and isinstance(cwd,str) and 0<len(cwd)<=384
+            and outcome in (None,"exited","timed_out","stopped","not_started")
+            and (digest_ is None or isinstance(digest_,str) and re.fullmatch("[0-9a-f]{64}",digest_))
+            and all(v is None or type(v) is int for v in numbers.values()),"invalid_run_record",502)
+    return {"command":command,"cwd":cwd,"outcome":outcome,**numbers,"output_sha256":digest_}
 
 
 def visible(row):
@@ -525,8 +551,8 @@ class Routes:
             else:
                 identity += ":" + cap["transport"]["musemation"]
             if ws != "none":
-                require(cap.get("workspace") in (("write",) if ws=="write" else ("read","write")),
-                        "workspace_disabled",403)
+                # The server must allow at least the grant this job asks for.
+                require(cap.get("workspace") in GRANTS[GRANTS.index(ws):],"workspace_disabled",403)
             return identity
         except Problem:
             raise
@@ -560,6 +586,21 @@ class Routes:
             raise ValueError("delivery")
         require(job.get("role")==row["role"] and job.get("workspace")==row["workspace"])
         return single_status(model,job)
+
+    def runs(self, row, after=0):
+        """One page of the provider's record of the commands this job ran. Nothing is sent to a model."""
+        try:
+            handle = row["handle"]
+            require(str(uuid.UUID(handle))==handle)
+            code, data = remote(self.settings[row["model"]],f"/v1/jobs/{handle}/runs?after={after}")
+        except Exception:
+            raise Problem(503,"run_record_unavailable") from None
+        require(code==200,"run_record_unavailable",503)
+        require(isinstance(data,dict) and isinstance(data.get("data"),list) and len(data["data"])<=RUN_PAGE
+                and type(data.get("next_after")) is int and data["next_after"]>=after
+                and type(data.get("more")) is bool,"invalid_run_record",502)
+        return {"runs":[run_record(item) for item in data["data"]],"next_after":data["next_after"],
+                "more":data["more"]}
 
     def poll(self, row, cancel=False, wait=POLL_WAIT):
         model, handle = row["model"], row["handle"]
@@ -815,6 +856,19 @@ class Hub:
                     return out
                 self.cond.wait(left)
 
+    def runs(self,sender,uid,after=0):
+        """The commands a delegated job ran in its project folder and how each ended, oldest first,
+        a page at a time: after is next_after of the page before. Owner only, as only the owner grants
+        workspace access. The provider keeps the record and never the output, so this reads the
+        provider outside any transaction."""
+        require(sender=="owner","owner_only",403)
+        require(type(after) is int and 0<=after<2**62,"invalid_after")
+        with self.tx(write=False) as db:
+            row=self._get(db,sender,uid)
+        if row["workspace"]!="exec" or not row["handle"]:
+            return {"id":uid,"runs":[],"next_after":after,"more":False}  # never granted commands, or never sent
+        return {"id":uid,**self.routes.runs(row,after)}
+
     def cancel(self,sender,uid):
         with self.tx() as db:
             row=self._get(db,sender,uid)
@@ -1035,6 +1089,43 @@ class Hub:
         return {"jobs":items,"next_after":shown[-1]["position"] if shown else after,
                 "more":len(rows)>LIST_JOBS}
 
+    def usage(self,sender,days=7):
+        """What was asked per day and route over the last days, today included: counts by final
+        state and the average seconds of an answered job. No prompt, answer or job id. The owner
+        counts every sender's jobs, an agent its own."""
+        require(type(days) is int and 1<=days<=USAGE_DAYS,"invalid_days")
+        today=time.localtime(int(time.time()))
+        start=int(time.mktime((today.tm_year,today.tm_mon,today.tm_mday-days+1,0,0,0,0,0,-1)))
+        # Naming every route and state lets the index by route, state and time reach these days
+        # directly, so older history is not read. The plus keeps an agent's query on that index.
+        states=(*ACTIVE,*sorted(FINAL))
+        scope=(f"model IN ({','.join('?'*len(PRODUCTS))}) AND state IN ({','.join('?'*len(states))}) "
+               "AND created_at>=?"+("" if sender=="owner" else " AND +sender=?"))
+        with self.tx(write=False) as db:
+            rows=db.execute(f"""SELECT date(created_at,'unixepoch','localtime') AS day,model,state,
+                                count(*) AS asked,count(sent_at) AS sent,
+                                sum(CASE WHEN state='completed' THEN ended_at-created_at END) AS seconds
+                                FROM jobs WHERE {scope} GROUP BY day,model,state""",
+                            (*PRODUCTS,*states,start,*(() if sender=="owner" else (sender,)))).fetchall()
+        totals={m:{} for m in PRODUCTS if sender=="owner" or sender+">"+m in self.edges}
+        # Noon of each day: an hour moved by daylight saving stays inside the same date.
+        by_day={time.strftime("%Y-%m-%d",time.localtime(start+n*86400+43200)):{} for n in range(days)}
+        for row in rows:
+            for bucket in (totals.setdefault(row["model"],{}),
+                           by_day.setdefault(row["day"],{}).setdefault(row["model"],{})):
+                bucket["asked"]=bucket.get("asked",0)+row["asked"]
+                bucket["sent"]=bucket.get("sent",0)+row["sent"]
+                states=bucket.setdefault("states",{})
+                states[row["state"]]=states.get(row["state"],0)+row["asked"]
+                bucket["seconds"]=bucket.get("seconds",0)+(row["seconds"] or 0)
+        def shown(bucket):
+            answered=bucket.get("states",{}).get("completed",0)
+            return {"asked":bucket.get("asked",0),"sent":bucket.get("sent",0),"states":bucket.get("states",{}),
+                    "avg_seconds":round(bucket["seconds"]/answered,1) if answered else None}
+        return {"days":days,"since":start,"routes":{m:shown(b) for m,b in totals.items()},
+                "by_day":[{"day":day,"routes":{m:shown(b) for m,b in found.items()}}
+                          for day,found in sorted(by_day.items(),reverse=True)]}
+
     @staticmethod
     def _count(db,model,now):
         return db.execute("SELECT count(*) FROM jobs WHERE model=? AND sent_at>?",(model,now-18000)).fetchone()[0]
@@ -1103,7 +1194,8 @@ class Hub:
                     late={**row,"handle":result["handle"]}
                 result={"state":"uncertain","error":"late_receipt"}
                 state="uncertain"
-            changed=db.execute("""UPDATE jobs SET state=?,handle=?,output=?,error=?,ended_at=?
+            # The provider's receipt stays with the job after it ends: its record of commands is read by it.
+            changed=db.execute("""UPDATE jobs SET state=?,handle=COALESCE(?,handle),output=?,error=?,ended_at=?
                         WHERE id=? AND state=?""",(state,result.get("handle"),result.get("output"),
                         result.get("error"),now if state in FINAL else None,row["id"],expected)).rowcount
             if changed and state in HOLDS:

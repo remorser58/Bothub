@@ -21,6 +21,16 @@ DUET = ROOT / "Duetomation"
 MUSE = ROOT / "Musemation"
 
 
+def confined():
+    """Whether this machine can run a sibling's confined commands: macOS with a working sandbox-exec."""
+    try:
+        return sys.platform == "darwin" and subprocess.run(
+            ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+            capture_output=True, timeout=20).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def local_ports():
     with socket.socket() as owner, socket.socket() as worker:
         owner.bind(("127.0.0.1", 0))
@@ -35,6 +45,7 @@ class SiblingTests(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.project = self.root / "project"
         self.project.mkdir()
+        self.commands = False  # whether Musemation is started with --allow-exec
         self.python = [sys.executable, "-B", "-E", "-s"]
 
     @contextmanager
@@ -49,7 +60,7 @@ class SiblingTests(unittest.TestCase):
         owner, worker = local_ports()
         args = ["serve", "--port", str(owner), "--worker-port", str(worker)]
         if repo == MUSE:
-            args += ["--workspace", str(self.project), "--allow-write"]
+            args += ["--workspace", str(self.project), "--allow-write"] + ["--allow-exec"] * self.commands
         proc = subprocess.Popen(cmd + args, cwd=self.root, env=self.env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE)
@@ -179,6 +190,52 @@ class SiblingTests(unittest.TestCase):
             self.assertEqual(hub.get("dots",peer["id"])["output"],"synthetic reply")
             with self.assertRaisesRegex(core.Problem, "not_found"):
                 hub.get("dots",job["id"])
+
+
+    @unittest.skipUnless((MUSE / "server.py").is_file(), "requires sibling Musemation")
+    def test_an_exec_job_is_not_sent_to_a_server_that_runs_no_commands(self):
+        with self.service(MUSE) as (owner, agent):
+            hub = core.Hub(self.root / "hub.sqlite3", core.Routes({"muse": owner}), create=True)
+            # The real server reports that it allows write, not exec: nothing is stored or sent.
+            with self.assertRaisesRegex(core.Problem, "workspace_disabled"):
+                hub.submit("owner", "run", {"model":"muse", "workspace":"exec", "prompt":"테스트를 실행해 줘."})
+            self.assertEqual(hub.jobs("owner")["jobs"], [])
+            self.assertFalse(self.command(agent, "reserve")["available"])
+            job, _ = hub.submit("owner", "write", {"model":"muse", "workspace":"write", "prompt":"수정해 줘."})
+            self.assertEqual(hub.runs("owner", job["id"]), {"id": job["id"], "runs": [], "next_after": 0, "more": False})
+
+    @unittest.skipUnless((MUSE / "server.py").is_file() and confined(),
+                         "requires sibling Musemation and macOS sandbox-exec")
+    def test_muse_runs_a_granted_command_and_the_hub_reads_its_record(self):
+        self.commands = True
+        with self.service(MUSE) as (owner, agent):
+            hub = core.Hub(self.root / "hub.sqlite3", core.Routes({"muse": owner}), edges=("dots>muse",),
+                           create=True)
+            (self.project / "note.txt").write_text("원본\n", encoding="utf-8")
+            request = {"model":"muse", "role":"worker", "workspace":"exec", "prompt":"note.txt를 확인해 줘."}
+            with self.assertRaisesRegex(core.Problem, "peer_denied"):
+                hub.submit("dots", "run", request)
+            job, _ = hub.submit("owner", "run", request)
+            hub.step("muse")
+            ticket = self.command(agent, "reserve")
+            proof = {k:ticket[k] for k in ("id", "ticket")}
+            self.assertEqual(self.command(agent, "receive", proof)["workspace"], "exec")
+            command = "cat note.txt; echo made > made.txt; exit 3"
+            done = self.command(agent, "workspace_exec", {**proof, "command":command})
+            self.assertEqual((done["outcome"], done["exit_code"], done["output"]), ("exited", 3, "원본\n"))
+            self.assertEqual((self.project / "made.txt").read_text(), "made\n")
+            # The owner reads the record while the job runs, and still after it ended.
+            during = hub.runs("owner", job["id"])["runs"]
+            self.assertEqual([(r["command"], r["cwd"], r["outcome"], r["exit_code"], r["output_bytes"])
+                              for r in during], [(command, ".", "exited", 3, 7)])
+            self.assertNotIn("output", during[0])
+            self.command(agent, "report", {**proof, "outcome":"completed", "output":"확인"})
+            hub.step("muse")
+            self.assertEqual(hub.get("owner", job["id"])["state"], "completed")
+            self.assertEqual(hub.runs("owner", job["id"])["runs"], during)
+            self.command(agent, "workspace_exec", {**proof, "command":"true"}, expected=409)
+            with self.assertRaisesRegex(core.Problem, "owner_only"):
+                hub.runs("dots", job["id"])
 
 
 class SharedParser(unittest.TestCase):
