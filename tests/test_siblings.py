@@ -179,3 +179,15 @@ class SiblingTests(unittest.TestCase):
             self.assertEqual(hub.get("dots",peer["id"])["output"],"synthetic reply")
             with self.assertRaisesRegex(core.Problem, "not_found"):
                 hub.get("dots",job["id"])
+
+
+class SharedParser(unittest.TestCase):
+    @unittest.skipUnless((DUET / "chat.py").is_file() and (MUSE / "chat.py").is_file(),
+                         "requires sibling Duetomation and Musemation")
+    def test_the_chat_parser_is_one_file_in_three_repositories(self):
+        ours = "from core import PROMPT_BYTES, require, valid_text\n"
+        hub = (Path(__file__).resolve().parents[1] / "chat.py").read_text()
+        self.assertEqual(hub.count(ours), 1)
+        shared = hub.replace(ours, "from ledger import PROMPT_BYTES, require, valid_text\n")
+        for repo in (DUET, MUSE):
+            self.assertEqual((repo / "chat.py").read_text(), shared, repo.name)

@@ -175,9 +175,10 @@ class Handler(BaseHTTPRequestHandler):
             if job["state"] == "completed":
                 self.wfile.write(chat.completion(job, True))
             else:
-                if job["state"] in FINAL:
-                    hub.told(key)
                 self.wfile.write(chat.stream_error(failure(job)[1]))
+                if job["state"] in FINAL:
+                    # After the write: a stream found dropped here starts no window.
+                    hub.told(key)
         finally:
             self.server.holds.release()
         return True

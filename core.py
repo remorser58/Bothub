@@ -121,8 +121,11 @@ HINTS = {
     "cancelled": "The job was cancelled. Nothing is sent again on its own.",
     "blocked": "The job was refused before delivery. Nothing was sent.",
     "provider_preflight": "The provider's local service was not ready. Nothing was sent. Check it, then send again.",
-    "route_unavailable": "The route could not be checked before delivery. Nothing was sent. Check the provider's server.",
-    "route_changed": "The route's key or settings changed after the job was queued. Nothing was sent. Send it again.",
+    # Both codes also end a job that was already running at the provider, as uncertain.
+    "route_unavailable": "The route could not be checked. A blocked job was never sent. An uncertain job had "
+                         "started: check the provider for it before sending again.",
+    "route_changed": "The route's key or settings changed after the job was queued. A blocked job was never "
+                     "sent. An uncertain job had started: check the provider for it before sending again.",
     "wrong_provider": "The local server on that port is not the expected provider. Check the port and key file.",
     "workspace_disabled": "The provider's server was not started with the file access this job asks for.",
     "duet_consent_unbound": "Duetomation named no billing approval. Nothing was sent.",
@@ -434,8 +437,11 @@ class Hub:
     def _waiting(db,thread,limit=None):
         """Requests in this thread whose answer is still owed, oldest first."""
         marks=",".join("?"*len(ACTIVE))
+        # An unfinished job is never published. Naming that lets the index of unpublished
+        # rows find them without reading every finished job of every thread.
         rows=db.execute(f"""SELECT j.id,j.sender,j.model,j.state,j.created_at FROM thread_jobs t
-                            JOIN jobs j ON j.id=t.job WHERE t.thread=? AND j.state IN ({marks})
+                            JOIN jobs j ON j.id=t.job
+                            WHERE t.thread=? AND t.published=0 AND j.state IN ({marks})
                             ORDER BY j.created_at,j.rowid LIMIT ?""",
                         (thread,*ACTIVE,-1 if limit is None else limit)).fetchall()
         return [{"job":r["id"],"from":r["sender"],"to":r["model"],"state":r["state"],
@@ -654,7 +660,8 @@ class Hub:
         The same request joins its job while that job is unfinished and replays the answer
         for REPLAY_SECONDS. A failure is repeated for FAILURE_SECONDS from the first time it
         is returned. Only then may the same request start another job, so a client that
-        retries on its own cannot cause a second send."""
+        retries on its own cannot cause a second send. Looking a key up starts no window:
+        the server calls told() when it returns the failure."""
         base=digest([sender,fingerprint(request)])
         marks=",".join("?"*len(ACTIVE))
         with self.tx() as db:
@@ -671,8 +678,7 @@ class Hub:
                 else:
                     keep=now-job["ended_at"]<REPLAY_SECONDS
                 if keep:
-                    db.execute("UPDATE auto_keys SET used_at=?,told_at=COALESCE(told_at,?) WHERE base=?",
-                               (now,now if failed else None,base))
+                    db.execute("UPDATE auto_keys SET used_at=? WHERE base=?",(now,base))
                     return row["key"]
             key="auto."+uuid.uuid4().hex
             # Forget keys by their last use, and never the key of an unfinished job.
@@ -685,10 +691,12 @@ class Hub:
             return key
 
     def told(self,key):
-        """A waiting client was just sent the failure of this automatic key."""
+        """A client is being sent the failure of this automatic key. The first call starts
+        the window in which that failure is repeated. Each call counts as a use of the key."""
         with self.tx() as db:
-            db.execute("UPDATE auto_keys SET told_at=COALESCE(told_at,?) WHERE key=?",
-                       (int(time.time()),key))
+            now=int(time.time())
+            db.execute("UPDATE auto_keys SET used_at=?,told_at=COALESCE(told_at,?) WHERE key=?",
+                       (now,now,key))
 
     def delete_thread(self,sender,thread):
         """Owner only. Removes the conversation record. Job results stay in the job table."""

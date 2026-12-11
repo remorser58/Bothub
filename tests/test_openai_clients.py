@@ -196,6 +196,28 @@ class KeylessChat(unittest.TestCase):
         other("d")
         self.assertNotEqual(self.hub.auto_key("owner", request), key)
 
+    def test_only_a_returned_failure_starts_its_window_and_counts_as_use(self):
+        self.hub.routes.reply = lambda row: {"state": "failed", "error": "upstream_rejected"}
+        request = {"model": "muse", "prompt": "p"}
+        key = self.hub.auto_key("owner", request)
+        self.hub.submit("owner", key, request)
+        self.hub.step("muse")
+        # Looking the key up is not a return, so it starts no window.
+        self.assertEqual(self.hub.auto_key("owner", request), key)
+        with patch.object(core, "FAILURE_SECONDS", 0):
+            self.assertEqual(self.hub.auto_key("owner", request), key)
+        # The return counts as a use, so the clean-up run by an unrelated request keeps the key.
+        raw = sqlite3.connect(self.hub.path, isolation_level=None)
+        try:
+            raw.execute("UPDATE auto_keys SET used_at=1")
+        finally:
+            raw.close()
+        self.hub.told(key)
+        self.hub.auto_key("owner", {"model": "muse", "prompt": "another request"})
+        self.assertEqual(self.hub.auto_key("owner", request), key)
+        with patch.object(core, "FAILURE_SECONDS", 0):
+            self.assertNotEqual(self.hub.auto_key("owner", request), key)
+
     def test_concurrent_identical_requests_share_one_job(self):
         with ThreadPoolExecutor(8) as pool:
             jobs = set(pool.map(lambda _: self.post(self.chat, 504)[0].getheader("X-Job-Id"), range(16)))
