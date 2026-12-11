@@ -287,7 +287,7 @@ python3 -B bothub.py serve --keyless-chat
 - `stream=true`이면 답이 나올 때까지 연결을 유지하고 15초마다 주석 줄을 보냅니다. 실패는 스트림 안의 `error` 이벤트로 전달합니다. 동시에 유지하는 스트림은 8개까지이고, 넘으면 아래의 스트림 아닌 요청처럼 응답합니다.
 - 스트림이 아니면 `chat_wait`초를 기다린 뒤 504 `still_running`을 반환합니다. 이 응답만 재시도를 허용합니다(`X-Should-Retry: true`). 다시 보낸 요청은 같은 작업에 합류합니다.
 - `temperature`, `max_tokens`, `stop` 같은 조절값은 받되 적용하지 않습니다. 목록은 `GET /v1/capabilities`의 `chat_controls_ignored`에 있습니다. 메시지는 문자열이나 텍스트 조각 배열만 받습니다. 도구 호출과 JSON 응답 형식은 400으로 거절하므로, 도구 호출이 필요한 코딩 에이전트 호스트에는 맞지 않습니다. 전체 이력이 32 KiB를 넘으면 400 `context_length_exceeded`입니다.
-- Duet 차단, 경로 정지와 로컬 배정 상한은 그대로 적용됩니다. Duetomation과 Musemation을 단독으로 쓸 때의 채팅 주소는 여전히 `Idempotency-Key`가 필요합니다.
+- Duet 차단, 경로 정지와 로컬 배정 상한은 그대로 적용됩니다. Duetomation과 Musemation을 단독으로 쓸 때도 각 서버를 `server.py serve --keyless-chat`으로 띄우면 같은 방식으로 연결됩니다.
 
 ## 검증
 

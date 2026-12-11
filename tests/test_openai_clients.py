@@ -215,9 +215,10 @@ class KeylessChat(unittest.TestCase):
         response = self.open({**self.chat, "stream": True, "stream_options": {"include_usage": True}})
         self.assertEqual((response.status, response.getheader("Content-Length")), (200, None))
         self.assertTrue(response.getheader("Content-Type").startswith("text/event-stream"))
-        self.assertEqual(response.fp.readline(), b": waiting\n")
+        head = response.fp.readline()
+        self.assertEqual(head, b": waiting\n")
         self.hub.step("muse")
-        raw = response.read()
+        raw = head + response.read()
         frames = self.frames(raw)
         self.assertEqual([f["choices"][0]["delta"].get("content") for f in frames],
                          [None, "answer from muse", None])

@@ -1,29 +1,29 @@
 {
   "muse": {
     "repo": "Musemation",
-    "commit": "00a330f85f7e78fc638ed03de1b1a15700e886fe",
+    "commit": "e57ccb7d5ffe42ede41eb0b9c272881f98472972",
     "files": {
-      "chat.py": "1cc25735ef1d82f1ce20b860f91b7e88d196fb2f95c94e31349443daa75bfe34",
+      "chat.py": "41cbf52b35f8b863cea1c8c1cfc3d82fef04c4a531e135f2c3d91410a6e70baa",
       "client.py": "2ddfef275e6242b03e2d3f683ba9e24f595449e962999c1fd7a3f46367c10fe5",
       "config.py": "dd2896c3342b1a8ed1aa70420867b9365ec7cbd1542c2417a4b851b8f9de6bba",
       "connect.py": "d2248e64dfb4633c396f25387b251b22e09594f502861d5907c0d1da0143c079",
       "gadget.py": "a7a304cf72526f5b13debedce3f89bc94be526d1826416f5455c7da9c4eab15f",
-      "ledger.py": "aea7f366343864dc1e507d6cd92594b0af6a6da3aaa4f8f00016e4a7be4ba022",
-      "server.py": "c95178e60e0949c1cfd3af6c9a16b51c08f9e04475aa69ed511fce25e7061409",
+      "ledger.py": "2525024f513087faacee0c44a1c623c20aebd7d837e883638fab2f5afccbfdc6",
+      "server.py": "6ca1621b204a85e3b8f547480667af09a66a5a5c21cdcf827430675e706addb9",
       "worker.py": "45e00e31fe8c7dec6159e58defd891931de174f9db8721b31313076ffc6148d0",
       "workspace.py": "6c14746092b47b3802c098666e0e17c6fe475013e2a5b1c80c22ea25d30bd4ac"
     }
   },
   "duet": {
     "repo": "Duetomation",
-    "commit": "b491c28d15cd428b72facc485736165cbeaeacd9",
+    "commit": "405555c83e62180e025fcb81d2f3907b2209886f",
     "files": {
-      "chat.py": "1cc25735ef1d82f1ce20b860f91b7e88d196fb2f95c94e31349443daa75bfe34",
+      "chat.py": "41cbf52b35f8b863cea1c8c1cfc3d82fef04c4a531e135f2c3d91410a6e70baa",
       "client.py": "28eae168532707f2bc99eacab9917587b8f5825f3e43ec3a36d78355d8a9a2c6",
       "config.py": "68041b3bb1e7fcdb715b9ce36d5694b2eb16566a6b9e733b87106af979231a56",
       "connect.py": "83b947e0962b8f05fe9cb60c80cc1324e8e7248cefa4978e3a85edb91f4c6a02",
-      "ledger.py": "671e43474507e87f191adcf47d917b1caf51404ec0b1ea37272712a8e4f6d98b",
-      "server.py": "6eddcef54e5b79bea5a3917659b07047343f9548f9ac7901ba00cc34efd8e91b",
+      "ledger.py": "3eb8e3a449c39d2708b4217dd1922f0167d64e2a5d95992b943733638d76315e",
+      "server.py": "53924f5e8bca8075ae9453ede2299b7b8083989a6d6d7f5fac27505a4122df02",
       "worker.py": "45e00e31fe8c7dec6159e58defd891931de174f9db8721b31313076ffc6148d0",
       "workspace.py": "6c14746092b47b3802c098666e0e17c6fe475013e2a5b1c80c22ea25d30bd4ac"
     }
