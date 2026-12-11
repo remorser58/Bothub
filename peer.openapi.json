@@ -230,7 +230,7 @@
     "/peer/hub_jobs": {
       "post": {
         "operationId": "hub_jobs",
-        "description": "List what you asked for, newest first, without prompts or answers: id, target, state, error and thread. The owner sees every sender's jobs. active keeps only unfinished jobs. after skips that many. Use it to find jobs again after losing their ids.",
+        "description": "List what you asked for, newest first, without prompts or answers: id, target, state, error and thread. The owner sees every sender's jobs. active keeps only unfinished jobs. For the next page pass next_after of this one as after. Use it to find jobs again after losing their ids.",
         "requestBody": {
           "required": true,
           "content": {

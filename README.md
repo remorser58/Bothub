@@ -166,7 +166,7 @@ python3 -B bothub.py omp
 | `hub_result` | `id`에 대한 상태와 답변을 읽습니다. `wait`는 최대 25초입니다. |
 | `hub_cancel` | `id`를 로컬에서 취소합니다. 이미 처리 중인 원격 작업은 계속될 수 있습니다. |
 | `hub_status` | 허용된 제품과 로컬 배정량, 일시 정지 사유, 경로별 대기(`queued`)·진행(`in_flight`) 건수를 확인합니다. |
-| `hub_jobs` | 맡긴 작업을 최근 순으로 50건씩 봅니다. `active`가 참이면 끝나지 않은 작업만, `after`는 건너뛸 개수입니다. 요청 원문과 답변은 들어 있지 않습니다. |
+| `hub_jobs` | 맡긴 작업을 최근 순으로 50건씩 봅니다. `active`가 참이면 끝나지 않은 작업만 봅니다. 다음 쪽은 응답의 `next_after`를 `after`에 넣어 읽습니다. 요청 원문과 답변은 들어 있지 않습니다. |
 | `hub_thread_open` | 소유자 전용입니다. `title`과 `members`로 [공유 스레드](#에이전트-간-대화와-정보-공유)를 엽니다. |
 | `hub_thread_post` | `thread`와 `text`로 메모를 남깁니다. |
 | `hub_thread_brief` | 소유자 전용입니다. `thread`와 `text`로 고정 요약을 정합니다. `text`를 빼면 지웁니다. |
@@ -252,7 +252,7 @@ python3 -B bothub.py submit muse 'src/parser.py의 예외 처리를 검토해 �
 |---|---|
 | `GET /v1/models`, `GET /v1/capabilities` | 고정 제품 목록과 지원 형식을 조회합니다. |
 | `POST /v1/jobs` | 작업 필드는 `hub_delegate`와 같습니다. 키는 헤더에만 넣습니다. |
-| `GET /v1/jobs?active=1&after=0` | 맡긴 작업을 최근 순으로 50건씩 봅니다. 두 인자는 생략할 수 있습니다. 요청 원문과 답변은 들어 있지 않습니다. |
+| `GET /v1/jobs?active=1&after=0` | 맡긴 작업을 최근 순으로 50건씩 봅니다. 두 인자는 생략할 수 있습니다. 다음 쪽은 `next_after`를 `after`에 넣습니다. 요청 원문과 답변은 들어 있지 않습니다. |
 | `GET /v1/jobs/{id}?wait=20` | 최종 상태 또는 지정 시각까지 기다립니다. |
 | `POST /v1/jobs/{id}/cancel` | 본문으로 빈 JSON 객체를 보냅니다. |
 | `POST /v1/chat/completions` | 텍스트 Chat Completions 형식입니다. 완료 전에는 202, 작업 ID와 조회 경로를 돌려줍니다. |

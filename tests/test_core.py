@@ -283,8 +283,8 @@ class CoreTests(unittest.TestCase):
     def test_every_error_code_names_a_next_step(self):
         # Read from the syntax tree: the code argument of each require, Problem and valid_text call.
         root, codes = Path(core.__file__).parent, {"invalid_or_unavailable_local_config", "upstream_error"}
-        position = {"require": 1, "Problem": 1, "valid_text": 2}
-        default = {"require": "invalid_request", "valid_text": "invalid_text"}
+        position = {"require": 1, "Problem": 1, "valid_text": 2, "error_body": 1, "exclusive": 1}
+        default = {"require": "invalid_request", "valid_text": "invalid_text", "exclusive": "already_running"}
         computed = []
         for path in sorted(root.glob("*.py")):
             tree = ast.parse(path.read_text())
@@ -292,6 +292,13 @@ class CoreTests(unittest.TestCase):
                 if path.name == "discord_http.py" and isinstance(node, ast.Constant) and \
                         isinstance(node.value, str) and re.fullmatch("discord_[a-z_]+", node.value):
                     codes.add(node.value)
+                # Reasons stored with a record: error="..." arguments and {"error": "..."} entries.
+                if isinstance(node, ast.keyword) and node.arg == "error" and isinstance(node.value, ast.Constant):
+                    codes.add(node.value.value)
+                if isinstance(node, ast.Dict):
+                    codes |= {value.value for key, value in zip(node.keys, node.values)
+                              if isinstance(key, ast.Constant) and key.value == "error"
+                              and isinstance(value, ast.Constant) and isinstance(value.value, str)}
                 name = isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", None))
                 if name not in position:
                     continue
@@ -308,11 +315,19 @@ class CoreTests(unittest.TestCase):
         self.assertGreater(len(codes), 130)
         # Codes built at run time. Each family is listed here with the names it can take.
         self.assertEqual(sorted(set(computed)), sorted({
-            "code", "exc.code", "str(exc)", "name + '_disabled'", "name + '_local_check_failed'",
+            "code", "exc.code", "str(exc)", "job.get('error', job['state'])",
+            "name + '_disabled'", "name + '_local_check_failed'",
             "name + '_server_stopped'",
             "code if isinstance(code, str) and re.fullmatch('[a-z0-9_]{1,80}', code) else 'upstream_error'"}))
         codes |= {name + tail for name in core.SINGLES
                   for tail in ("_disabled", "_local_check_failed", "_server_stopped")}
+        # Events of the Discord run log that are not raised codes.
+        log = ast.parse((root / "discord_bridge.py").read_text())
+        codes |= {node.args[1].value for node in ast.walk(log) if isinstance(node, ast.Call)
+                  and getattr(node.func, "id", None) == "show" and isinstance(node.args[1], ast.Constant)} - {"listening"}
+        codes.add("unconfirmed_submitting")  # "unconfirmed_" + the state a restart found the message in
+        self.assertLessEqual({"hub_offline", "internal_error", "service_error", "still_running",
+                              "stale_request", "unknown_transport", "discord_already_running"}, codes)
         silent = sorted(code for code in codes if core.error_body(400, code)["error"]["message"] == code)
         self.assertEqual(silent, [])
 
@@ -322,7 +337,7 @@ class CoreTests(unittest.TestCase):
         other, _ = self.submit("duet", "three")
         board = self.hub.jobs("owner")
         self.assertEqual([j["id"] for j in board["jobs"]], [other["id"], mine["id"], first["id"]])
-        self.assertEqual((board["more"], board["next_after"]), (False, 3))
+        self.assertEqual(board["more"], False)
         # An agent sees its own requests only, and counts only those.
         self.assertEqual([(j["id"], j["sender"]) for j in self.hub.jobs("dots")["jobs"]], [(mine["id"], "dots")])
         self.assertEqual((self.hub.status("owner")["muse"]["queued"], self.hub.status("dots")["muse"]["queued"]), (3, 1))
@@ -347,17 +362,37 @@ class CoreTests(unittest.TestCase):
             "id": threaded["id"], "sender": "dots", "model": "muse", "role": "worker", "workspace": "none",
             "state": "queued", "created_at": threaded["created_at"], "deadline": threaded["deadline"],
             "thread": room})
-        for bad in ({"active": 1}, {"after": -1}, {"after": "0"}):
-            with self.assertRaisesRegex(core.Problem, "invalid_read"):
+        for bad, code in (({"active": 1}, "invalid_request"), ({"after": -1}, "invalid_after"),
+                          ({"after": "0"}, "invalid_after"), ({"after": 2**62}, "invalid_after")):
+            with self.assertRaisesRegex(core.Problem, code):
                 self.hub.jobs("owner", **bad)
 
     def test_the_job_board_pages_newest_first(self):
         ids = [self.submit("owner", f"k{n}", prompt=f"p{n}")[0]["id"] for n in range(core.LIST_JOBS + 3)]
         page = self.hub.jobs("owner")
-        self.assertEqual(([j["id"] for j in page["jobs"]], page["more"], page["next_after"]),
-                         (ids[::-1][:core.LIST_JOBS], True, core.LIST_JOBS))
+        self.assertEqual(([j["id"] for j in page["jobs"]], page["more"]), (ids[::-1][:core.LIST_JOBS], True))
         rest = self.hub.jobs("owner", after=page["next_after"])
         self.assertEqual(([j["id"] for j in rest["jobs"]], rest["more"]), (ids[::-1][core.LIST_JOBS:], False))
+        self.assertEqual(self.hub.jobs("owner", after=rest["next_after"]),
+                         {"jobs": [], "next_after": rest["next_after"], "more": False})
+
+    def test_a_job_that_ends_or_arrives_between_two_pages_hides_no_other(self):
+        ids = [self.submit("owner", f"k{n}", prompt=f"p{n}")[0]["id"] for n in range(core.LIST_JOBS + 10)]
+        first = self.hub.jobs("owner", active=True)
+        # One job of the first page ends and a new one arrives before the second page is read.
+        self.hub.cancel("owner", first["jobs"][3]["id"])
+        late = self.submit("owner", "late", prompt="late")[0]["id"]
+        second = self.hub.jobs("owner", active=True, after=first["next_after"])
+        seen = [j["id"] for j in first["jobs"] + second["jobs"]]
+        self.assertEqual((seen, second["more"]), (ids[::-1], False))
+        self.assertNotIn(late, seen)  # newer than the first page: a read from the start shows it
+        self.assertEqual(self.hub.jobs("owner", active=True)["jobs"][0]["id"], late)
+        # An agent pages through its own jobs the same way. Another route: a queue holds 100.
+        mine = [self.submit("muse", f"d{n}", model="duet", prompt=f"d{n}")[0]["id"]
+                for n in range(core.LIST_JOBS + 2)]
+        page = self.hub.jobs("muse", active=True)
+        rest = self.hub.jobs("muse", active=True, after=page["next_after"])
+        self.assertEqual([j["id"] for j in page["jobs"] + rest["jobs"]], mine[::-1])
 
     def test_identity_mismatch_and_invalid_completed_payload(self):
         job={"id":str(uuid.uuid4()),"model":"musemation","state":"completed","output":"ok"}

@@ -165,7 +165,8 @@ class FrontEnds(unittest.TestCase):
         self.assertEqual([(j["id"],j["sender"],j["state"]) for j in board["jobs"]],
                          [(peer["id"],"dots","queued"),(mine["id"],"owner","completed")])
         self.assertEqual([j["id"] for j in self.http("/v1/jobs?active=1")["jobs"]],[peer["id"]])
-        self.assertEqual(self.http("/v1/jobs?after=1")["jobs"][0]["id"],mine["id"])
+        self.assertEqual([j["id"] for j in self.http(f"/v1/jobs?after={board['next_after']}")["jobs"]],[])
+        self.assertEqual(json.loads(self.cli("jobs","--after",str(board["next_after"])))["jobs"],[])
         for bad in ("/v1/jobs?active=2","/v1/jobs?active=true","/v1/jobs?wait=1","/v1/jobs?after=1&after=2"):
             self.assertEqual(self.http(bad,status=400)["error"]["code"],"invalid_query")
         # An agent lists its own requests on the agents' listener, by tool call or plain POST.
@@ -212,14 +213,41 @@ class FrontEnds(unittest.TestCase):
         self.assertTrue(failed["isError"])
         self.assertEqual(json.loads(failed["content"][0]["text"]),core.error_body(400,"invalid_share"))
 
+    def test_a_cause_with_its_own_name_is_not_reported_as_a_broken_home(self):
+        def failed(*args,data=b"",**env):
+            result=subprocess.run([sys.executable,"-B",str(ROOT/"bothub.py"),*args],input=data,
+                                  capture_output=True,env={**self.env,**env},timeout=12)
+            shown=json.loads(result.stderr)
+            self.assertEqual(shown["message"],core.HINTS[shown["error"]])
+            return result.returncode,shown["error"]
+        self.assertEqual(failed("status",BOTHUB_PORT="abc"),(1,"invalid_ports"))
+        self.assertEqual(failed("submit","muse","-","--key","k1",data=b"\xff\xfe"),(1,"invalid_text"))
+        self.assertEqual(failed("ask","muse","hi","--key","k2","--wait","4000"),(1,"invalid_wait"))
+        # This test's own listener holds the owner port.
+        self.assertEqual(failed("serve"),(1,"port_unavailable"))
+        self.assertFalse(self.hub.routes.sent)
+
+    def test_a_wait_out_of_range_is_named_on_the_job_path(self):
+        job=self.http("/v1/jobs",{"model":"muse","prompt":"a"},key="a",status=201)
+        for wait in ("26","100","999999999999999"):
+            answer=self.http(f"/v1/jobs/{job['id']}?wait={wait}",status=400)["error"]
+            self.assertEqual((answer["code"],answer["message"]),("invalid_wait",core.HINTS["invalid_wait"]))
+        for bad in ("?wait=x","?wait=1&wait=2","?after=1","?wait="):
+            self.assertEqual(self.http(f"/v1/jobs/{job['id']}{bad}",status=400)["error"]["code"],"invalid_query")
+        self.assertEqual(self.http(f"/v1/jobs/{job['id']}?wait=0")["id"],job["id"])
+        self.assertEqual(self.http(f"/v1/jobs/{job['id']}")["id"],job["id"])
+
     def test_doctor_on_fresh_local_settings(self):
         info=json.loads(self.cli("doctor"))
         self.assertEqual(info["duet"]["state"],"blocked")
+        self.assertEqual(info["duet"]["message"],core.HINTS[info["duet"]["error"]])
         self.assertEqual(info["dots"]["state"],"disabled")
         self.assertFalse(self.hub.routes.sent)
 
     def test_safe_configuration(self):
-        paths=json.loads(self.cli("peer-spec","peer.example.com"))["paths"]
+        spec=json.loads(self.cli("peer-spec","Peer.Example.com"))
+        self.assertEqual(spec["servers"],[{"url":"https://peer.example.com"}])
+        paths=spec["paths"]
         self.assertEqual(set(paths),{"/peer/hub_"+n for n in
                          ("delegate","result","cancel","status","jobs","thread_post","thread_read")})
         self.assertIn("bothub",json.loads(self.cli("omp"))["mcpServers"])

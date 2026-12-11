@@ -171,6 +171,9 @@ class Journal:
                                    (self.scope,)))
             held=[dict(r) for r in db.execute("""SELECT mid,model,job,error,part,sent FROM events
                        WHERE scope=? AND state='held' ORDER BY touched DESC LIMIT 25""",(self.scope,))]
+            for row in held:
+                if row["error"] in HINTS:
+                    row["message"]=HINTS[row["error"]]  # what to do about this held message
             old=db.execute("SELECT count(*) FROM events WHERE scope<>? AND state<>'done'",
                            (self.scope,)).fetchone()[0]
             return {"states":counts,"held":held,"previous_config_unfinished":old}
@@ -445,12 +448,13 @@ def execute(api,home,action,**args):
                                "configured_routes":[m for m in bot.models if status[m]["configured"]],
                                "write_tested":False,"inference_tested":False})
             except (Problem,DiscordError) as exc:
-                result.append({"bot":bot.bot_id,"error":exc.code})
+                result.append({"bot":bot.bot_id,"error":exc.code,
+                               **({"message":HINTS[exc.code]} if exc.code in HINTS else {})})
         return {"bots":result,"discord_checks_ok":all("error" not in row for row in result)}
     if action=="status":
         return {"bots":{bot.bot_id:Journal(folder,bot,False).summary()
                 if (folder/(bot.bot_id+".sqlite3")).exists() else {"started":False} for bot in bots}}
-    with api.exclusive(folder):
+    with api.exclusive(folder,"discord_already_running"):
         if action in ("recover","reconcile"):
             bot=next((b for b in bots if b.bot_id==args["bot_id"]),None)
             require(bot is not None,"discord_unknown_bot")

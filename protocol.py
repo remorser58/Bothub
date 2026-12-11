@@ -36,7 +36,8 @@ TOOLS=[
          "or in flight per route. Not provider balances.",{}),
     tool("hub_jobs","List what you asked for, newest first, without prompts or answers: id, target, state, "
          "error and thread. The owner sees every sender's jobs. active keeps only unfinished jobs. "
-         "after skips that many. Use it to find jobs again after losing their ids.",
+         "For the next page pass next_after of this one as after. Use it to find jobs again after "
+         "losing their ids.",
          {"active":{"type":"boolean"},"after":{"type":"integer","minimum":0}}),
     tool("hub_thread_open","Owner only. Open a shared thread for the named agents. Returns its id.",
          {"title":{"type":"string","minLength":1,"maxLength":240},

@@ -271,10 +271,10 @@ class Handler(BaseHTTPRequestHandler):
                 options=query(target.query,{"after","wait"})
                 require(options.get("wait",0)<=25,"invalid_wait")
                 return self.send(200,hub.read(user,match[1],options.get("after",0),options.get("wait",0)))
-            match=re.fullmatch(r"/v1/jobs/([a-f0-9-]{36})(?:\?wait=([0-9]{1,2}))?",path)
+            match=re.fullmatch(r"/v1/jobs/([a-f0-9-]{36})",target.path)
             require(match,"not_found",404)
-            wait=int(match[2] or 0)
-            require(wait<=25)
+            wait=query(target.query,{"wait"}).get("wait",0)
+            require(wait<=25,"invalid_wait")
             return self.send(200,hub.get(user,match[1],wait))
         if path=="/v1/jobs":
             item,fresh=hub.submit(user,self.header("Idempotency-Key"),body)
@@ -344,7 +344,6 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionError,TimeoutError):
             pass
         except Exception:
-            self.fail(503,{"error":{"code":"service_error","type":"api_error",
-                                    "message":"Check stored job state."}})
+            self.fail(503,error_body(503,"service_error"))
 
     do_POST=do_GET=dispatch

@@ -156,22 +156,24 @@ HINTS = {
     "write_scope_denied": "Write access requires role=worker.",
     "connection_or_reply_unconfirmed": "The hub did not answer on its local port, or its reply could not be "
                                        "read. Start it with python3 -B bothub.py serve if it is not running. "
+                                       "The agents' port answers only while edges in config.json is not empty. "
                                        "If a request was being sent, read its state with the same key before "
                                        "sending again.",
     # Requests: a field, a header or the transport.
-    "invalid_request": "A field is missing, unknown or of the wrong type. Compare the request with the README "
-                       "example for this path or tool.",
+    "invalid_request": "A field is missing, unknown, of the wrong type or out of range. Compare the request "
+                       "with the README example for this path or tool.",
     "invalid_text": f"Send non-empty text without NUL characters. A prompt holds at most {PROMPT_BYTES} UTF-8 bytes.",
     "invalid_title": "Send a non-empty title of at most 720 UTF-8 bytes.",
     "invalid_note": f"Send a non-empty note of at most {NOTE_BYTES} UTF-8 bytes.",
     "invalid_ttl": "ttl_seconds must be a whole number from 10 to 86400.",
     "invalid_thread": "thread must be the id that opening the thread returned.",
-    "invalid_share": "share only applies to a request in a thread. Remove it, or name a thread.",
+    "invalid_share": "share must be true or false and applies only to a request in a thread.",
     "invalid_members": "members must name each agent once, by a name that GET /v1/models lists.",
     "invalid_id": "Send the 36-character job id that the hub returned.",
     "invalid_read": "after must be a whole number of at least 0 and wait from 0 to 25.",
     "invalid_after": "after must be a whole number of at least 0.",
-    "invalid_wait": "wait must be a whole number of seconds: at most 25 for a read, at most 600 for verify.",
+    "invalid_wait": "wait must be a whole number of seconds: at most 25 for a read, 600 for verify and "
+                    "3600 for ask.",
     "invalid_tool_arguments": "Unknown tool, a missing required argument or one the tool does not have. "
                               "Read the tool's schema from tools/list.",
     "invalid_messages": "Send messages as a list of 1 to 128 items.",
@@ -179,7 +181,8 @@ HINTS = {
     "invalid_message_content": "Each message needs non-empty text content without NUL characters.",
     "invalid_thread_fields": "Send exactly title and members.",
     "invalid_post_fields": "Send exactly text.",
-    "invalid_query": "Query parameters must be whole numbers, each named once, and only those this path accepts.",
+    "invalid_query": "Query parameters must be whole numbers in range, each named once, and only those this "
+                     "path accepts.",
     "invalid_path": "The request path could not be parsed. Check the URL.",
     "not_found": "No such job or path for this caller. Check the id. An agent reads only its own jobs, "
                  "on the agents' listener.",
@@ -194,9 +197,11 @@ HINTS = {
     "browser_origin_forbidden": "Requests from a browser page are refused. Call the hub from a local program, "
                                 "without an Origin header.",
     "invalid_host": "Address the hub as 127.0.0.1 with its port, or by the exact DNS name given with "
-                    "--public-host. For peer-spec pass that name without a scheme or port.",
+                    "--public-host. A DNS name is given in lower case, without a scheme or port.",
     "unsupported_protocol": "Use an MCP protocol version that the hub's initialize reply accepts.",
     "upstream_error": "The hub refused the request without a readable reason. Run python3 -B bothub.py doctor.",
+    "service_error": "The hub failed while answering. If a request was being sent, read its state with the "
+                     "same key before sending again.",
     "bad_response": "The hub's reply was too large or echoed a key, so it was discarded. Read the job's state "
                     "with the same key before sending again.",
     # A provider's local server answered in a way the hub does not accept.
@@ -212,9 +217,11 @@ HINTS = {
     "invalid_state": "The provider's server reported a job state the hub does not know. Check that its "
                      "checkout matches pins.json.",
     # The hub's own files and start-up.
-    "invalid_or_unavailable_local_config": "A file in the hub's home is missing, unreadable or malformed. "
-                                           "Run python3 -B bothub.py init for a new home, or check "
-                                           "BOTHUB_HOME and restore the file.",
+    "invalid_or_unavailable_local_config": "A local file or setting could not be read or used. For a new "
+                                           "home run python3 -B bothub.py init. Otherwise check BOTHUB_HOME "
+                                           "and the files in it.",
+    "port_unavailable": "The hub's port could not be opened. Another program may be listening on it. Stop that "
+                        "program, or set BOTHUB_PORT or BOTHUB_PEER_PORT to a free port.",
     "invalid_ports": "BOTHUB_PORT and BOTHUB_PEER_PORT must be two different ports from 1 to 65535.",
     "unsafe_file_permissions": "A file or folder in the hub's home is not private to you. It must be yours "
                                "with no access for others: chmod 700 the folder, chmod 600 its files. "
@@ -276,7 +283,8 @@ HINTS = {
     "discord_invalid_id": "Discord ids are numbers of 15 to 20 digits. Copy them with Developer Mode on.",
     "discord_invalid_bot_token": "That does not have the shape of a Discord bot token. Copy it again from "
                                  "the Developer Portal.",
-    "discord_invalid_bot_count": "Configure one to four bots.",
+    "discord_invalid_bot_count": "Answer 1 or 4 in setup. A hand-written discord/config.json may hold one "
+                                 "to four bots.",
     "discord_invalid_config": "A bot entry in discord/config.json has missing or unknown fields. Restore the "
                               "file that setup wrote.",
     "discord_invalid_owner": "The owner id must be your own Discord user, not the bot's id.",
@@ -284,7 +292,7 @@ HINTS = {
                               "muse and gemini.",
     "discord_duplicate_bot": "Each bot may be configured once.",
     "discord_duplicate_token": "Two bots share one token. Each bot needs its own.",
-    "discord_unsafe_directory": "The discord folder must be yours, with mode 700.",
+    "discord_unsafe_directory": "The hub's home and its discord folder must be yours, with mode 700.",
     "discord_unsafe_file": "A file in the discord folder must be a non-empty regular file of yours with "
                            "mode 600 and one link.",
     "discord_file_changed": "A file in the discord folder changed while it was read. Run the command again.",
@@ -319,15 +327,38 @@ HINTS = {
     "discord_missing_receipt": "No Discord message id is recorded for that answer. Pass the id of the posted "
                                "answer to reconcile.",
     "discord_receipt_mismatch": "That Discord message is not this bot's answer to the original message in "
-                                "the configured channel.",
+                                "the configured channel, or it is another part of a multi-part answer. Pass "
+                                "the id of the part that is waiting.",
     "discord_not_an_uncertain_submission": "recover applies only to a message held because its hand-over to "
                                            "the hub could not be confirmed.",
-    "discord_no_matching_job": "The hub holds no job for that message, so nothing was sent. Ask again in Discord.",
+    "discord_no_matching_job": "The hub holds no job for that message. Compare the held record with the "
+                               "provider's job history before asking again in Discord.",
     "discord_not_an_uncertain_post": "reconcile applies only to a message held because posting its answer "
                                      "could not be confirmed.",
     "discord_unknown_bot": "No configured bot has that id.",
     "discord_listeners_stopped": "Every Discord listener stopped. Read the output above, then start "
                                  "python3 -B bothub.py discord run again.",
+    "discord_already_running": "Another discord command holds this setup. Stop discord run first.",
+    # Why discord status shows a message as held, and what doctor reports about a route.
+    "unconfirmed_submitting": "Handing this message to the hub could not be confirmed. Run python3 -B "
+                              "bothub.py discord recover with the bot id and the message id.",
+    "hub_submission_unconfirmed": "Handing this message to the hub could not be confirmed. Run python3 -B "
+                                  "bothub.py discord recover with the bot id and the message id.",
+    "unconfirmed_posting": "Posting the answer could not be confirmed, and it is never posted again. Find it "
+                           "in the channel and run discord reconcile with the bot id, the message id and "
+                           "the id of that reply.",
+    "discord_validation_failed": "The message or its answer failed a local check and was set aside. If a job "
+                                 "id is shown, read its answer with python3 -B bothub.py get.",
+    "stale_request": "The message was more than ten minutes old when the bridge read it, so it was not sent. "
+                     "Ask again in Discord.",
+    "reply_no_longer_visible": "The posted answer can no longer be read in the channel, so it stays "
+                               "unconfirmed. Nothing is posted again.",
+    "unknown_transport": "The provider's server reports a transport this hub does not know. Check that its "
+                         "checkout matches pins.json.",
+    # Events of the Discord run log that are not raised codes.
+    "hub_offline": "The hub did not answer on its local port. The bridge tries again after the delay. "
+                   "Start python3 -B bothub.py serve if it is not running.",
+    "internal_error": "This bot's listener stopped on an unexpected error. Stop discord run and start it again.",
     # Discord's own answers. An answer that may have been posted is held, never posted again.
     "discord_invalid_request": "The bridge built a Discord request it refuses to send. Check the ids in "
                                "discord/config.json.",
@@ -339,9 +370,11 @@ HINTS = {
                          "that DISCORD.md lists.",
     "discord_not_found": "Discord does not know that channel or message. Check the ids.",
     "discord_rejected": "Discord rejected the request. Check the ids and the bot's permissions.",
-    "discord_rate_limited": "Discord asked the bot to slow down. The bridge waits before it tries again.",
-    "discord_unavailable": "Discord had a server error. Reading continues later. An answer that may have "
-                           "been posted is held for reconcile.",
+    "discord_rate_limited": "Discord asked the bot to slow down. discord run waits and tries again by itself. "
+                            "Run a one-off discord command again later.",
+    "discord_unavailable": "Discord had a server error. discord run reads again later by itself; run a one-off "
+                           "discord command again later. An answer that may have been posted is held for "
+                           "reconcile.",
     "discord_network": "Discord could not be reached. Check the network. An answer that may have been "
                        "posted is held for reconcile.",
     "discord_protocol": "Discord's reply could not be read safely. An answer that may have been posted is "
@@ -979,21 +1012,28 @@ class Hub:
 
     def jobs(self,sender,active=False,after=0):
         """What was asked, newest first, without prompts or answers. The owner sees every sender's
-        jobs, an agent its own. after skips that many."""
-        require(type(active) is bool and type(after) is int and 0<=after<2**62,"invalid_read")
+        jobs, an agent its own. after is next_after of the page before: a position in the ledger,
+        so a job that ends or arrives between two reads neither hides nor repeats another."""
+        require(type(active) is bool,"invalid_request")
+        require(type(after) is int and 0<=after<2**62,"invalid_after")
         if active:
             scope,values=self._unfinished(sender,"j.")
         else:
             scope,values=("1=1",[]) if sender=="owner" else ("j.sender=?",[sender])
+        if after:
+            # The plus leaves the choice of index to the filters above.
+            scope+=" AND +j.rowid<?" if active else " AND j.rowid<?"
+            values.append(after)
         fields=("id","sender","model","role","workspace","state","created_at","deadline",
                 "sent_at","ended_at","error")
         with self.tx(write=False) as db:
-            rows=db.execute(f"""SELECT {','.join('j.'+f for f in fields)},t.thread FROM jobs j
-                                LEFT JOIN thread_jobs t ON t.job=j.id WHERE {scope}
-                                ORDER BY j.rowid DESC LIMIT ? OFFSET ?""",
-                            (*values,LIST_JOBS+1,after)).fetchall()
-        items=[{k:row[k] for k in (*fields,"thread") if row[k] is not None} for row in rows[:LIST_JOBS]]
-        return {"jobs":items,"next_after":after+len(items),"more":len(rows)>LIST_JOBS}
+            rows=db.execute(f"""SELECT j.rowid AS position,{','.join('j.'+f for f in fields)},t.thread
+                                FROM jobs j LEFT JOIN thread_jobs t ON t.job=j.id WHERE {scope}
+                                ORDER BY j.rowid DESC LIMIT ?""",(*values,LIST_JOBS+1)).fetchall()
+        shown=rows[:LIST_JOBS]
+        items=[{k:row[k] for k in (*fields,"thread") if row[k] is not None} for row in shown]
+        return {"jobs":items,"next_after":shown[-1]["position"] if shown else after,
+                "more":len(rows)>LIST_JOBS}
 
     @staticmethod
     def _count(db,model,now):

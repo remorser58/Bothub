@@ -182,7 +182,8 @@ class DiscordIntegration(unittest.TestCase):
         self.assertFalse(br.store.pull())
         br.store.ingest(snow(-660),[(snow(-660),"muse","sample")])
         br.process()
-        self.assertEqual(br.store.summary()["held"][0]["error"],"stale_request")
+        held=br.store.summary()["held"][0]
+        self.assertEqual((held["error"],held["message"]),("stale_request",core.HINTS["stale_request"]))
 
     def test_configuration_change_does_not_deliver_existing_events(self):
         self.enqueue("help")
@@ -334,7 +335,22 @@ class DiscordIntegration(unittest.TestCase):
             self.assertFalse(result["bots"][0]["inference_tested"])
             self.assertNotIn(BOT.token,json.dumps(result))
             with patch.object(self.rest,"me",return_value={"id":"1","bot":True}):
-                self.assertFalse(execute(bothub,self.home,"doctor")["discord_checks_ok"])
+                wrong=execute(bothub,self.home,"doctor")
+                self.assertFalse(wrong["discord_checks_ok"])
+                self.assertEqual(wrong["bots"][0]["message"],core.HINTS[wrong["bots"][0]["error"]])
+        self.assertFalse(self.rest.posts)
+
+    def test_a_second_discord_command_is_told_to_stop_the_first(self):
+        # discord run holds the setup's lock, not the hub's.
+        with patch("discord_setup.load",return_value=[BOT]),bothub.exclusive(self.folder):
+            for action,args in (("recover",{"message_id":"1"}),("reconcile",{"message_id":"1","reply_id":"2"})):
+                with self.assertRaises(core.Problem) as refused:
+                    execute(bothub,self.home,action,bot_id=BOT.bot_id,**args)
+                self.assertEqual(refused.exception.code,"discord_already_running")
+        with bothub.exclusive(self.home),self.assertRaises(core.Problem) as second:
+            with bothub.exclusive(self.home):
+                pass
+        self.assertEqual(second.exception.code,"already_running")
         self.assertFalse(self.rest.posts)
 
     def test_cli_owner_and_usage(self):

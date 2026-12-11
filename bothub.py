@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-from core import PRODUCTS, NAMES, ROLES, FINAL, Hub, Routes, Problem, error_body, require
+from core import HINTS, PRODUCTS, NAMES, ROLES, FINAL, Hub, Routes, Problem, error_body, require
 from providers import _read_json, _secret
 from protocol import rpc, check, peer_spec
 from web import Endpoint, LIMIT
@@ -37,7 +37,10 @@ def home_dir():
 
 
 def ports():
-    values=[int(os.getenv(k,n)) for k,n in (("BOTHUB_PORT","8091"),("BOTHUB_PEER_PORT","8092"))]
+    try:
+        values=[int(os.getenv(k,n)) for k,n in (("BOTHUB_PORT","8091"),("BOTHUB_PEER_PORT","8092"))]
+    except ValueError:
+        raise Problem(400,"invalid_ports") from None
     require(all(1<=p<=65535 for p in values) and len(set(values))==2,"invalid_ports")
     return values
 
@@ -49,14 +52,29 @@ def validate(path, directory=False):
 
 
 @contextmanager
-def exclusive(home):
+def exclusive(home,code="already_running"):
     validate(home,True)
     with os.fdopen(os.open(home/"hub.lock",os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600),"w") as lock:
         try:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
-            raise Problem(409,"already_running") from None
+            raise Problem(409,code) from None
         yield
+
+
+def listener(port,*args,**options):
+    try:
+        return Endpoint(port,*args,**options)
+    except OSError:
+        raise Problem(409,"port_unavailable") from None
+
+
+def piped(limit):
+    """Text from standard input, one byte past the limit so that too much is refused, not cut."""
+    try:
+        return sys.stdin.buffer.read(limit+1).decode()
+    except UnicodeError:
+        raise Problem(400,"invalid_text") from None
 
 
 def load(home):
@@ -108,6 +126,12 @@ def init(home):
         return {"ready":True,"home":str(home)}
 
 
+def explained(check):
+    """A check that names an error also names its next step."""
+    hint=HINTS.get(check.get("error"))
+    return {**check,"message":hint} if hint else check
+
+
 def doctor(home,targets=None):
     hub,_,_=load(home)
     checks={}
@@ -121,7 +145,7 @@ def doctor(home,targets=None):
         else:
             from onboarding import inspect_route
             checks[name]=inspect_route(hub.routes,name)
-    return checks
+    return {name:explained(check) for name,check in checks.items()}
 
 
 def start(home,host,*,providers=None,keyless=False):
@@ -130,7 +154,7 @@ def start(home,host,*,providers=None,keyless=False):
         peer_spec(host)
     with exclusive(home),ExitStack() as stack:
         hub,auth,chat_wait=load(home)
-        owner=stack.enter_context(Endpoint(owner_port,hub,{"owner":auth["owner"]},True,
+        owner=stack.enter_context(listener(owner_port,hub,{"owner":auth["owner"]},True,
                                            chat_wait=chat_wait,keyless=keyless))
         if providers is not None:
             # First-run mode is deliberately scoped. Never resume an older job,
@@ -147,7 +171,7 @@ def start(home,host,*,providers=None,keyless=False):
         if hub.edges:
             # Every agent key reaches its own results and threads. Delegation still needs an edge.
             peers={name:auth[name] for name in PRODUCTS}
-            services.append(stack.enter_context(Endpoint(peer_port,hub,peers,False,host)))
+            services.append(stack.enter_context(listener(peer_port,hub,peers,False,host)))
         hub.recover()
         workers=[threading.Thread(target=hub.run,args=(m,),name=m,daemon=True) for m in PRODUCTS]
         for srv in services:
@@ -263,9 +287,9 @@ def main():
     discord_bridge.register(cmds)
     usage=cmds.add_parser("duet-usage",help="Duet의 두 사용량 한도를 로컬에서 확인합니다.")
     usage.add_argument("--record",action="store_true",help="Claude 사용량 화면에서 복사한 두 항목을 표준 입력으로 받습니다.")
-    cmds.add_parser("peer-spec").add_argument("host")
+    cmds.add_parser("peer-spec").add_argument("host",type=str.lower)
     serve=cmds.add_parser("serve")
-    serve.add_argument("--public-host")
+    serve.add_argument("--public-host",type=str.lower)
     serve.add_argument("--keyless-chat",action="store_true",
                        help="Accept chat completions without Idempotency-Key from stock OpenAI clients. "
                             "Identical requests then join one job or replay its recent answer.")
@@ -286,7 +310,7 @@ def main():
             sub.add_argument("--wait",type=int,default=90)
     listing=cmds.add_parser("jobs",help="List what was asked, newest first, without prompts or answers.")
     listing.add_argument("--active",action="store_true",help="Only queued and running jobs.")
-    listing.add_argument("--after",type=int,default=0,help="Skip that many. Use next_after of the last page.")
+    listing.add_argument("--after",type=int,default=0,help="next_after of the page before.")
     get=cmds.add_parser("get")
     get.add_argument("id")
     get.add_argument("--wait",type=int,default=0)
@@ -356,7 +380,7 @@ def main():
             members=[m.strip() for m in args["members"].split(",") if m.strip()]
             return call(home,user,"hub_thread_open",{"title":args["title"],"members":members})
         if action=="post":
-            text=sys.stdin.buffer.read(8193).decode() if args["text"]=="-" else args["text"]
+            text=piped(8192) if args["text"]=="-" else args["text"]
             return call(home,user,"hub_thread_post",{"thread":args["thread"],"text":text})
         if action=="delete":
             return call(home,user,"hub_thread_delete",{"thread":args["thread"]})
@@ -364,7 +388,7 @@ def main():
             require((args["text"] is None)==args["clear"],"invalid_brief")
             if args["clear"]:
                 return call(home,user,"hub_thread_brief",{"thread":args["thread"]})
-            text=sys.stdin.buffer.read(4097).decode() if args["text"]=="-" else args["text"]
+            text=piped(4096) if args["text"]=="-" else args["text"]
             return call(home,user,"hub_thread_brief",{"thread":args["thread"],"text":text})
         options={k:args[k] for k in ("thread","after","wait") if args[k] is not None}
         return call(home,user,"hub_thread_read",options)
@@ -372,9 +396,9 @@ def main():
         return call(home,user,{"status":"hub_status","jobs":"hub_jobs","get":"hub_result",
                                "cancel":"hub_cancel"}[cmd],args)
     wait=args.pop("wait",0)
-    require(0<=wait<=3600)
+    require(0<=wait<=3600,"invalid_wait")
     if args["prompt"]=="-":
-        args["prompt"]=sys.stdin.buffer.read(32769).decode()
+        args["prompt"]=piped(32768)
     if args["thread"] is None:
         del args["thread"]
         require(args.pop("share"),"invalid_share")
