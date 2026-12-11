@@ -3,6 +3,7 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import fcntl
 import http.client
+import sqlite3
 import json
 import os
 from pathlib import Path
@@ -107,34 +108,40 @@ def init(home):
         return {"ready":True,"home":str(home)}
 
 
-def doctor(home):
+def doctor(home,targets=None):
     hub,_,_=load(home)
     checks={}
     for name,cfg in hub.routes.settings.items():
-        if name not in PRODUCTS:
+        if name not in PRODUCTS or (targets is not None and name not in targets):
             continue
         if not cfg["enabled"]:
             checks[name]={"state":"disabled"}
         elif name not in ("duet","muse"):
             checks[name]=hub.routes.backends.probe(name)
         else:
-            try:
-                binding=hub.routes.precheck(name,"none")
-                checks[name]={"state":"ready","check":"owner_api_only"}
-                if name=="duet":
-                    checks[name]["billing"]=binding.split(":")[1]
-            except Problem as exc:
-                checks[name]={"state":"blocked","error":exc.code}
+            from onboarding import inspect_route
+            checks[name]=inspect_route(hub.routes,name)
     return checks
 
 
-def start(home,host):
+def start(home,host,*,providers=None):
     owner_port,peer_port=ports()
     if host:
         peer_spec(host)
     with exclusive(home),ExitStack() as stack:
         hub,auth,chat_wait=load(home)
         owner=stack.enter_context(Endpoint(owner_port,hub,{"owner":auth["owner"]},True,chat_wait=chat_wait))
+        if providers is not None:
+            # First-run mode is deliberately scoped. Never resume an older job,
+            # start another provider or expose a previously configured peer port.
+            with hub.tx(write=False) as db:
+                require(not db.execute("SELECT 1 FROM jobs WHERE state IN "
+                                       "('queued','running','sending') LIMIT 1").fetchone(),
+                        "unfinished_jobs_use_serve",409)
+            for name in PRODUCTS:
+                if name not in providers:
+                    hub.routes.settings[name]={"enabled":False}
+            hub.edges.clear()
         services=[owner]
         if hub.edges:
             peers={name:auth[name] for name in PRODUCTS if any(e.startswith(name+">") for e in hub.edges)}
@@ -150,6 +157,9 @@ def start(home,host):
         print(json.dumps({"listening":[s.server_address for s in services]}),flush=True)
         try:
             while all(t.is_alive() for t in workers):
+                if providers is not None:
+                    for name,proc in providers.items():
+                        require(proc.poll() is None,name+"_server_stopped",503)
                 time.sleep(.5)
             raise Problem(503,"dispatcher_stopped")
         finally:
@@ -229,6 +239,8 @@ def main():
     cmds=ap.add_subparsers(dest="cmd",required=True)
     for c in ("init","status","omp","mcp","doctor"):
         cmds.add_parser(c)
+    from onboarding import arguments
+    arguments(cmds)
     cmds.add_parser("peer-spec").add_argument("host")
     cmds.add_parser("serve").add_argument("--public-host")
     for c in ("pause","resume"):
@@ -250,8 +262,15 @@ def main():
     args=vars(ap.parse_args())
     cmd,user=args.pop("cmd"),args.pop("as_peer") or "owner"
     home=home_dir()
-    if user!="owner" and cmd in ("init","serve","pause","resume","doctor"):
+    if user!="owner" and cmd in ("init","serve","pause","resume","doctor","connect","verify","web-check"):
         raise Problem(403,"owner_only")
+    if cmd in ("connect","verify","web-check"):
+        import onboarding
+        if cmd=="web-check":
+            return onboarding.manual_check(**args)
+        if cmd=="connect":
+            return onboarding.launch(sys.modules[__name__],home,**args)
+        return onboarding.verify(sys.modules[__name__],home,**args)
     if cmd=="init":
         return init(home)
     if cmd=="doctor":
@@ -294,12 +313,16 @@ if __name__=="__main__":
         result=main()
         if result is not None:
             print(json.dumps(result,ensure_ascii=False,indent=2))
+            if result.get("verification")=="pending":
+                sys.exit(3)
+            if result.get("verification")=="mismatch":
+                sys.exit(2)
             if result.get("state") in FINAL-{"completed"}:
                 sys.exit(2)
     except Problem as exc:
         print(json.dumps({"error":exc.code}),file=sys.stderr)
         sys.exit(1)
-    except (OSError,ValueError,KeyError,TypeError,RecursionError):
+    except (OSError,ValueError,KeyError,TypeError,RecursionError,sqlite3.Error):
         print('{"error":"invalid_or_unavailable_local_config"}',file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:

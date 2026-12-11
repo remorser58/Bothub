@@ -1,0 +1,140 @@
+"""Resolve user-owned sibling checkouts. Never import the files being checked.
+
+Callers run Python in isolated mode with a fresh, empty -X pycache_prefix.
+As with the launcher, the local account and its Git credential helper are trusted.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+from tempfile import TemporaryDirectory
+
+
+PINS = Path(__file__).with_name("pins.json")
+REPOS = {"duet": "Duetomation", "muse": "Musemation"}
+
+
+class SourceError(RuntimeError):
+    """Safe to display without Git's potentially sensitive diagnostic text."""
+
+
+def _trusted(st, directory=False):
+    kind = stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+    if not kind or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise SourceError("본인 소유의 원본 경로와 파일을 사용하고 그룹·기타 쓰기 권한을 제거하세요.")
+
+
+def _read(path):
+    _trusted(path.lstat())
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        _trusted(os.fstat(f.fileno()))
+        data = f.read(2**21 + 1)
+        if len(data) > 2**21:
+            raise SourceError("소스 크기 제한을 넘었습니다. 고정 버전을 확인하세요.")
+        return data
+
+
+def _unique(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError
+    return dict(pairs)
+
+
+def _pins(providers):
+    try:
+        pins = json.loads(_read(PINS), object_pairs_hook=_unique)
+        for name in providers:
+            pin = pins[name]
+            files = pin["files"]
+            if (pin["repo"] != REPOS[name] or not re.fullmatch("[0-9a-f]{40}", pin["commit"])
+                    or not isinstance(files, dict) or "server.py" not in files
+                    or not all(re.fullmatch(r"[A-Za-z_]\w*\.py", f, re.ASCII)
+                               and re.fullmatch("[0-9a-f]{64}", h) for f, h in files.items())):
+                raise ValueError
+        return pins
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        raise SourceError("Bot Hub의 신뢰할 수 있는 버전에서 pins.json을 복구하세요.") from None
+
+
+def _verify(root, pin):
+    _trusted(root.lstat(), directory=True)
+    files = pin["files"]
+    for path in root.iterdir():
+        if (path.is_symlink() or path.is_dir() and path.name not in
+                {".git", ".github", ".venv", "tests", "__pycache__"}
+                or path.name not in files and path.name.lower().endswith(
+                    (".py", ".pyw", ".pyc", ".pyo", ".pyd", ".so"))):
+            raise SourceError(f"{root.name}에 예상하지 않은 모듈 또는 링크가 있습니다. 깨끗한 사본을 사용하세요.")
+    for filename, digest in files.items():
+        path = root / filename
+        if not path.exists() or hashlib.sha256(_read(path)).hexdigest() != digest:
+            raise SourceError(f"{root.name}/{filename} 불일치. {pin['commit']} 버전을 별도 폴더에 준비하세요.")
+
+
+def _clone(stage, pin):
+    repo, commit = pin["repo"], pin["commit"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/usr/bin/false", GIT_ALLOW_PROTOCOL="https",
+               GIT_CEILING_DIRECTORIES=str(stage.parent))
+    git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.interactive=false",
+           "-c", "http.followRedirects=false", "-c", "http.sslVerify=true"]
+
+    def run(*args):
+        return subprocess.run(git + list(args), cwd=stage, env=env.copy(), check=True, timeout=90, umask=0o077,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL).stdout.strip()
+
+    try:
+        run("clone", "--no-checkout", "--no-recurse-submodules", "--no-tags", "--template=",
+            "--", f"https://github.com/remorser58/{repo}.git", repo)
+        # No global filters or template hooks while materializing the pinned commit.
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_ALLOW_PROTOCOL="")
+        run("-C", repo, "checkout", "--detach", "--no-recurse-submodules", commit)
+        if run("-C", repo, "rev-parse", "--verify", "HEAD") != commit.encode():
+            raise SourceError(f"{repo}의 커밋이 고정 버전과 다릅니다. 저장소를 확인하세요.")
+    except FileNotFoundError:
+        raise SourceError("Git 실행 파일을 확인하거나 고정 버전의 로컬 사본을 준비하세요.") from None
+    except (OSError, subprocess.SubprocessError):
+        raise SourceError(f"{repo}를 받지 못했습니다. GitHub 로그인과 비공개 저장소 읽기 권한, "
+                          "Git HTTPS 인증 및 네트워크를 확인하세요.") from None
+
+
+def resolve_sources(parent: Path, providers: list[str], fetch: bool = False) -> dict[str, Path]:
+    """Check every existing sibling before any optional fetch. Never update in place."""
+    if (type(fetch) is not bool or not isinstance(providers, (list, tuple)) or not providers or
+            any(not isinstance(n, str) or n not in REPOS for n in providers)):
+        raise SourceError("duet 또는 muse를 선택하고 다운로드는 --fetch로 지정하세요.")
+    pins = _pins(providers)
+    try:
+        parent = Path(parent).expanduser().absolute()
+        if fetch:
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _trusted(parent.lstat(), directory=True)
+        parent = parent.resolve(strict=True)
+        targets = {n: parent / REPOS[n] for n in providers}
+        missing = []
+        for name, root in targets.items():
+            if os.path.lexists(root):
+                _verify(root, pins[name])
+            elif fetch:
+                missing.append(name)
+            else:
+                raise SourceError(f"{root.name} {pins[name]['commit']} 사본을 준비하거나 --fetch를 지정하세요.")
+        if missing:
+            with TemporaryDirectory(prefix=".bothub-", dir=parent) as tmp:
+                stage = Path(tmp)
+                for name in missing:
+                    _clone(stage, pins[name])
+                    _verify(stage / REPOS[name], pins[name])
+                for name in missing:
+                    if os.path.lexists(targets[name]):
+                        raise SourceError("받는 중 대상 경로가 생성되었습니다. 소스 폴더를 다시 확인하세요.")
+                    (stage / REPOS[name]).rename(targets[name])
+        return targets
+    except SourceError:
+        raise
+    except (OSError, ValueError, TypeError, RuntimeError):
+        raise SourceError("소스 폴더와 접근 권한을 확인하세요. 사본이 없으면 --fetch를 지정하세요.") from None

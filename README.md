@@ -13,17 +13,83 @@ CLI 오케스트레이터가 Dots, Claude Duet, Meta Muse, Gemini Web에 직접 
 | `muse` | [Musemation](https://github.com/remorser58/Musemation) | 개인 Muse 커넥터 또는 이미 페어링된 Linux 기기를 사용합니다. |
 | `gemini` | [Gemination](https://github.com/remorser58/gemination) | 브라우저 게이트웨이의 Chat Completions 계약을 확인하고 계정 풀에서는 지정한 계정만 씁니다. |
 
-긴 이름 `dotomation`, `duetomation`, `musemation`, `gemination`도 사용할 수 있습니다. Bot Hub에 중앙 추론 모델은 없습니다. 모델 호출, 앱에서 발생하는 사용량, 별도 오케스트레이터의 추론 비용은 해당 서비스에 귀속됩니다.
+Bot Hub의 작업과 채팅 모델에 `dots2api`, `Duet2api`, `Muse2api`, `gemini2api`를 쓸 수 있습니다. 각 이름의 첫 문자는 대문자와 소문자 모두 허용합니다. 긴 이름 `dotomation`, `duetomation`, `musemation`, `gemination`도 사용할 수 있습니다. Bot Hub에 중앙 추론 모델은 없습니다. 모델 호출, 앱에서 발생하는 사용량, 별도 오케스트레이터의 추론 비용은 해당 서비스에 귀속됩니다.
+
+## 처음이라면
+
+Mac이나 Linux에서 Python 3.10 이상과 GitHub 비공개 저장소를 읽을 수 있는 Git HTTPS 인증이 필요합니다. Bot Hub를 이미 받았다면 저장소 폴더에서 마지막 줄만 실행하세요.
+
+```sh
+git clone https://github.com/remorser58/bothub.git
+cd bothub
+python3 -B bothub.py connect --wizard --fetch --open
+```
+
+1. **앱을 고릅니다.** 두 앱을 모두 쓰려면 첫 질문에서 Enter를 누르세요. 다음 질문에서 운영 중인 HTTPS 프록시가 있으면 도메인을 입력하고, 준비된 게 없으면 로컬 준비를 고르세요. 이미 페어링한 Linux 기기에 `musegadget`이 있으면 직접 호출도 선택할 수 있습니다.
+2. **브라우저에서 로그인합니다.** Muse는 [공식 웹앱](https://muse.ai/), Claude는 [사용량 화면](https://claude.ai/settings/usage)을 엽니다. 로그인, 커넥터 등록, 기기 페어링은 서로 별개입니다. 비밀번호, 인증번호, 쿠키를 터미널에 입력하지 마세요.
+3. **터미널을 열어 둡니다.** 선택한 앱의 로컬 서버와 Bot Hub가 같이 실행됩니다. 다른 터미널에서 `python3 -B bothub.py doctor`로 확인합니다. 앱에 작업을 보내지 않고 확인할 수 있습니다. 종료는 Ctrl+C입니다.
+
+### 웹에서 한 번 확인하기
+
+도메인이나 Linux 기기가 아직 없다면 아래 명령 하나로 Muse를 확인할 수 있습니다. 터미널에 출력된 문장을 새 사이드 채팅에 보내고 답변 한 줄을 터미널에 붙여넣으세요. **직접 보내는 시점에 Muse 사용량이 발생합니다.**
+
+```sh
+python3 -B bothub.py web-check muse --fetch --open
+```
+
+별도의 임시 작업 한 건으로 Bot Hub → Musemation → 웹에서 직접 전달 → Musemation → Bot Hub를 확인합니다. 결과에 `method=manual_web_relay`와 `automatic_connection=false`가 표시됩니다. 잘못된 형식, 다른 확인 코드, 계산 오류는 통과하지 않습니다. 10분 후 종료되고 임시 키와 기록은 정상 종료 때 삭제됩니다. 웹의 사이드 채팅은 남습니다. Duet은 이 경로를 지원하지 않습니다.
+
+### 실제로 연결하려면
+
+| 준비된 환경 | 필요한 작업 |
+|---|---|
+| Muse 사용자 지정 커넥터 | 본인이 관리하는 HTTPS에서 작업자 포트 8090만 연결합니다. [Musemation 안내](https://github.com/remorser58/Musemation#처음-연결할-때)에 따라 명세와 전용 작업자 키를 등록합니다. 앱에서 직접 한 건을 가져오도록 요청해야 합니다. |
+| 페어링된 Muse 기기 | [공식 Linux SDK](https://github.com/facebookincubator/muse-gadget-sdk/blob/main/linux/README.md)의 기기 접근 권한을 먼저 확인하세요. 별도 기기 권한을 최소화하세요. 이 경로는 텍스트 요청을 자동으로 전달할 수 있습니다. |
+| Duet 커넥터 | 작업자 포트 8088만 연결합니다. [Duetomation 안내](https://github.com/remorser58/Duetomation#처음-연결할-때)에 따라 Claude의 원격 MCP에 등록합니다. 도구가 등록돼도 전송 차단이 풀리지 않습니다. |
+| OMP | `~/.bothub/bothub.omp.json`에서 `mcpServers.bothub`만 현재 프로필에 병합하세요. 기존 설정은 그대로 유지됩니다. |
+
+`--fetch`는 없는 형제 저장소만 가져옵니다. 고정 커밋과 실행 파일별 SHA-256은 [pins.json](pins.json)에 있습니다. 기존 경로는 실행 파일 해시와 권한을 검사하고 버전이 다르면 중단합니다. 이전 사본을 덮지 않으려면 `--parent "$HOME/.bothub-sources"`를 함께 지정하세요. 계정 로그인 정보, 기기 등록, HTTPS 프록시와 터널을 자동 생성하지 않습니다. **소유자 키와 포트 8087, 8089, 8091은 외부에 공개하지 마세요.**
+
+실행 옵션을 미리 지정할 수도 있습니다. 아래는 각각 독립된 예시입니다. 도메인은 반드시 본인의 주소로 바꾸세요.
+
+```sh
+python3 -B bothub.py connect --prepare --fetch
+python3 -B bothub.py connect --only muse --muse-host muse.example.com
+python3 -B bothub.py connect --only muse --muse-gadget "$(command -v musegadget)"
+python3 -B bothub.py connect --only duet --duet-host duet.example.com
+```
+
+`connect`는 선택한 Muse와 Duet만 실행합니다. 저장된 Dots, Gemini 설정과 에이전트 간 포트는 이번 실행에서 사용하지 않습니다. `doctor`는 설정 파일을 기준으로 각 서비스에 직접 물어봅니다. 현재 허브의 활성 경로는 `python3 -B bothub.py status`를 확인하세요. 진행 중인 작업이 남아 있으면 자동 시작을 중단합니다. 복구와 4개 서비스 전체 실행에는 원래 옵션의 제품 서버와 아래의 `serve`를 사용하세요.
+
+### 실제 답변 판정
+
+| doctor 표시 | 뜻 |
+|---|---|
+| `owner_api_only` | 로컬 서비스만 응답했습니다. |
+| `worker_seen` | 이번 실행 중 인증된 작업자 연결이나 동작이 관찰됐습니다. |
+| `reply_seen` | 이번 실행 중 작업자의 새 완료 보고가 있었습니다. |
+| `blocked` | 설정, 연결 또는 차감 보호 조건에 걸렸습니다. 원인은 `error`에 있습니다. |
+
+연결한 뒤 실제 사용량을 써서 확인하려면 시작 안내에 출력된 일회성 `verify` 명령을 쓰세요. 아래는 예시입니다. **커넥터 방식에서는 실행 후 앱에서 작업 한 건을 가져오도록 요청합니다.** 기기 방식은 바로 전송됩니다.
+
+```sh
+python3 -B bothub.py verify muse --key my-first-check --wait 90
+```
+
+- 작업 아이디, 계산 결과와 해당 요청의 확인 코드가 맞아야 `verification=matched`가 됩니다. 계정 명의 및 과금 출처는 증명하지 않습니다. 타인의 작업자 키를 받은 사람도 응답할 수 있습니다.
+- 대기 중이면 종료 코드 3입니다. 같은 키를 다시 쓰면 기존 기록을 확인합니다. 예전 성공을 새로 받은 답변으로 해석하지 마세요. 작업 시각은 `job_created_at`과 `job_ended_at`에서 확인합니다. 새로운 시험에는 새 키를 쓰세요. 작업 기한은 15분입니다.
+- `verify duet`에도 같은 사용량 보호가 적용됩니다. 기존 공유 플랜 승인이 있다면 해당 한도가 사용될 수 있습니다. 로컬 설정만 점검하려면 `doctor`로 충분합니다.
+- Muse는 커넥터와 기기 중 요청에 고정한 전송 방식만 사용합니다. 제출 후 바뀌면 전송을 중단합니다. 이전 버전에서 만든 전송 대기 작업은 새 버전의 방식 고정을 통과하지 못할 수 있습니다.
 
 ## 먼저 확인할 Duet 정책
 
-**초기 설정에서 Claude 구독 한도 사용은 차단됩니다.** Duet 전용 크레딧만 사용한다는 보장을 제공사에서 확인할 수 없다면 작업을 보내지 않습니다. 현재 연동한 Duetomation 버전은 전용 크레딧을 선택하는 수단이 없어 첫 실행 시 `duet_credit_source_unverified`를 반환합니다. 앱에 표시된 수량만으로 차감 순서를 추정하지 않습니다.
+**초기 설정에서 Claude 구독 한도 사용은 차단됩니다.** Duet 전용 크레딧만 사용한다는 보장을 제공사에서 확인할 수 없다면 작업을 보내지 않습니다. 현재 연동한 Duetomation 버전은 전용 크레딧을 선택하는 수단이 없어 첫 실행 시 `duet_credit_source_unverified`를 반환합니다. [일부 계정의 프로모션](https://support.claude.com/en/articles/18518702-claude-duet-promotional-credit)은 대상 작업에 우선 사용됩니다. 제외 작업과 주간 또는 24시간 한도 도달 시 구독 한도가 쓰일 수 있으므로 잔액만으로 승인하지 않습니다.
 
 - 공유 한도 사용은 Duetomation 로컬 소유자의 대화형 승인으로만 허용됩니다. Bot Hub 설정, API, MCP, 다른 에이전트 또는 `resume`으로 승인할 수 없습니다. [승인과 철회 절차](https://github.com/remorser58/Duetomation#readme)를 확인하세요.
 - 등록 시점과 배정 직전에 같은 승인인지 확인합니다. 전달 중 정책이 바뀌는 경우 Duetomation도 같은 승인 번호를 확인합니다. 승인을 철회했다가 다시 허용해도 이전 작업이 새 승인으로 실행되지 않습니다.
 - 승인을 해도 계정 자체의 추가 크레딧 사용 설정이나 Duet 앱에서 사용자가 직접 시작한 작업은 여기서 제어할 수 없습니다. 이 허브는 한도 초기화, 자동 충전, 종량제 API 전환을 수행하지 않습니다.
 
-## 빠른 시작
+## 개별 서버 및 네 서비스 전체 실행
 
 저장소 루트에서 실행합니다. `init`은 기본적으로 `~/.bothub`에 설정, SQLite 기록, 소유자 키와 제품별 발신자 키를 만듭니다. 자동 설치, 서비스 등록, 앱 로그인, 외부 터널 생성은 수행하지 않습니다.
 
@@ -33,7 +99,7 @@ python3 -B bothub.py doctor
 python3 -B bothub.py serve
 ```
 
-`doctor`는 모델에 메시지를 보내지 않고 설정된 서버의 계약 또는 Dots 작업자 등록 상태를 확인합니다. Duet과 Muse의 `ready`는 로컬 소유자 API 확인까지를 뜻합니다. 실제 커넥터가 작업을 받을 수 있는지는 따로 확인해야 합니다.
+`doctor`는 모델에 메시지를 보내지 않고 설정된 서버의 계약 또는 Dots 작업자 등록 상태를 확인합니다. 마지막 접속 또는 답변 기록은 현재 로그인이나 다음 작업의 성공을 보장하지 않습니다.
 
 기본 Duet·Muse 설정은 같은 기기의 `~/.duetomation/owner.key`, `~/.musemation/owner.key`와 포트 8087, 8089를 사용합니다. 각각의 서버가 실행 중이어야 합니다. Dots와 Gemini는 최초 비활성 상태입니다. [연결 안내](PROVIDERS.md)를 따라 실제 소켓과 계정, 로컬 키 파일을 지정한 뒤 켜세요. 설정 파일은 `~/.bothub/config.json`이며 변경 후 허브를 다시 시작합니다. 모든 서비스를 한 번에 켤 필요는 없습니다.
 

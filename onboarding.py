@@ -1,0 +1,383 @@
+"""First start, local connection evidence and an explicit end-to-end challenge."""
+from contextlib import ExitStack
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import webbrowser
+
+from core import PRODUCTS, FINAL, SINGLES, Problem, require
+
+ROOT = Path(__file__).resolve().parent
+LINKS = {"muse":"https://muse.ai/", "duet":"https://claude.ai/settings/usage"}
+
+
+def arguments(commands):
+    ap=commands.add_parser("connect",help="Muse와 Duet 첫 연결 · 설정과 로컬 서버 시작")
+    ap.add_argument("--wizard",action="store_true",help="한국어로 연결 방식을 안내받고 선택")
+    ap.add_argument("--only",choices=SINGLES,help="한 서비스만 준비하고 시작")
+    ap.add_argument("--parent",type=Path,default=ROOT.parent,help="두 저장소가 있는 상위 폴더")
+    ap.add_argument("--fetch",action="store_true",help="없는 저장소만 GitHub에서 고정판으로 받기")
+    ap.add_argument("--prepare",action="store_true",help="설정만 준비하고 종료")
+    ap.add_argument("--open",action="store_true",help="기본 브라우저에서 로그인과 사용량 화면 열기")
+    ap.add_argument("--muse-gadget",metavar="PATH",help="페어링한 Linux 기기에서만 직접 호출")
+    for i,name in enumerate(SINGLES):
+        ap.add_argument("--"+name+"-host",metavar="HOST",help="본인 소유 작업자 HTTPS 도메인")
+        ap.add_argument("--"+name+"-worker-port",type=int,default=8088+2*i)
+    manual=commands.add_parser("web-check",help="임시 상태에서 직접 전달하는 Muse 사이드 채팅 확인")
+    manual.add_argument("model",choices=["muse"])
+    manual.add_argument("--parent",type=Path,default=ROOT.parent)
+    manual.add_argument("--fetch",action="store_true",help="필요한 경우 Musemation 고정판 받기")
+    manual.add_argument("--open",action="store_true",help="Muse 계정 페이지 열기")
+    test=commands.add_parser("verify",help="해당 계정의 한도를 쓸 수 있는 1회 응답 확인")
+    test.add_argument("model",choices=SINGLES)
+    test.add_argument("--key",required=True,help="확인용 고유 키. 이전 결과 조회는 같은 키로")
+    test.add_argument("--wait",type=int,default=90)
+
+
+def inspect_route(routes,name):
+    """Only export a small set of typed fields. Never echo server text or secrets."""
+    record={}
+    status={"state":"blocked","owner_api":False,"check":"not_reached"}
+    try:
+        routes.precheck(name,"none",record=record)
+    except Problem as exc:
+        status["error"]=exc.code
+    if not record:
+        return status
+    model=PRODUCTS[name]
+    transport=record["transport"][model]
+    if transport not in ("connector","gadget"):
+        return {**status,"error":"unknown_transport"}
+    status.update(owner_api=True,transport=transport,check="owner_api_only")
+    info=record.get("connection")
+    seen=reply=None
+    if type(info) is dict and info.get("transport")==transport:
+        seen,reply=(info.get(k) for k in ("worker_seen_at","reply_seen_at"))
+        now=int(time.time())
+        if type(seen) is not int or not 0<seen<=now:
+            seen=None
+        if type(reply) is not int or not seen or not 0<reply<=seen:
+            reply=None
+    if seen:
+        status.update(worker_seen_at=seen,check="worker_seen")
+    if reply:
+        status.update(reply_seen_at=reply,check="reply_seen")
+    if name=="duet":
+        policy=record.get("duet_billing")
+        status["billing"]=policy if policy in ("blocked","claude_plan_opt_in","duet_credits_only_verified") else "unknown"
+    if "error" not in status:
+        status["state"]=status["check"]
+    return status
+
+
+def challenge(model,key):
+    require(model in SINGLES and isinstance(key,str) and re.fullmatch(r"[a-zA-Z0-9._:-]{1,72}",key),
+            "invalid_verification_key")
+    digest=hashlib.sha256((model+"|"+key).encode()).hexdigest()
+    tag=digest[:10].upper()
+    a,b=[10+int(digest[i:i+2],16)%80 for i in (10,12)]
+    prompt=(f"Connection check {tag}. No tools or external actions. Add {a} and {b}. "
+            f"Reply only with BH-{tag}- followed by the sum in decimal digits, without spaces.")
+    return prompt,f"BH-{tag}-{a+b}"
+
+
+def verify(api,home,model,key,wait):
+    """An explicit job only. Echoed, stale, partial and arbitrary replies cannot pass."""
+    require(0<=wait<=600,"invalid_wait")
+    prompt,expected=challenge(model,key)
+    item=api.call(home,"owner","hub_delegate",{"key":"verify."+model+"."+key,
+                   "prompt":prompt,"model":model,"workspace":"none","ttl_seconds":900})
+    deadline=time.monotonic()+wait
+    while item["state"] not in FINAL:
+        left=int(deadline-time.monotonic()+.999)
+        if left<=0:
+            break
+        item=api.call(home,"owner","hub_result",{"id":item["id"],"wait":min(25,left)})
+    require(item["model"]==model and item["sender"]=="owner","verification_route_mismatch")
+    if item["state"]=="completed":
+        verdict="matched" if item.get("output","").strip()==expected else "mismatch"
+    else:
+        verdict="failed" if item["state"] in FINAL else "pending"
+    return {"id":item["id"],"model":model,"state":item["state"],"verification":verdict,
+            "job_created_at":item.get("created_at"),"job_ended_at":item.get("ended_at"),
+            "same_key_returns_saved_job":True,
+            "account_identity_verified":False,"billing_verified":False}
+
+
+def _command(path,script,cache):
+    # Run only verified sources. Isolate import paths from user site, inherited
+    # Python settings and stale bytecode in the checkout.
+    bootstrap=("import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
+               "sys.argv.pop(0); runpy.run_path(sys.argv[0],run_name='__main__')")
+    return [sys.executable,"-I","-S","-B","-X","pycache_prefix="+cache,
+            "-c",bootstrap,str(path),str(path/script)]
+
+
+def _stop(proc):
+    if proc.poll() is None:
+        proc.terminate()
+    try:
+        proc.wait(timeout=6)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+    finally:
+        proc.stdout.close()
+
+
+def _run(stack,path,env,flags,cache,port,worker):
+    cmd=_command(path,"server.py",cache)+["serve","--require-idle",*flags]
+    proc=subprocess.Popen(cmd,env=env,cwd=path,stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE,start_new_session=True)
+    stack.callback(_stop,proc)
+    ready,_,_=select.select([proc.stdout],[],[],12)
+    line=proc.stdout.readline() if ready else b""
+    if proc.poll() is not None or any(f"127.0.0.1:{n}".encode() not in line for n in (port,worker)):
+        raise SystemExit(f"{path.name} 시작 실패. 포트 충돌과 미완료 작업을 확인하세요.")
+    return proc
+
+
+def _plan(api,home,names,options):
+    hub,_,_=api.load(home)
+    settings=hub.routes.settings
+    with hub.tx(write=False) as db:
+        if db.execute("SELECT 1 FROM jobs WHERE state IN ('queued','sending','running') LIMIT 1").fetchone():
+            raise SystemExit("미완료 작업이 있습니다. 기존 설정에서 상태를 먼저 확인하세요.")
+    ports=set(api.ports())
+    dirs={home.resolve()}
+    result={}
+    for name in names:
+        cfg=settings[name]
+        require(cfg["enabled"],name+"_disabled")
+        path=Path(cfg["key_file"]).expanduser()
+        require(path.is_absolute() and path.name=="owner.key" and ".." not in path.parts,
+                "connect_requires_owner_key_path")
+        folder=path.parent
+        require(folder.resolve() not in dirs,"overlapping_private_storage")
+        dirs.add(folder.resolve())
+        env={k:v for k,v in os.environ.items() if k in ("HOME","PATH","LANG","LC_ALL","TMPDIR")}
+        env[PRODUCTS[name].upper()+"_HOME"]=str(folder)
+        port,worker=cfg["port"],options[name+"_worker_port"]
+        for n in (port,worker):
+            require(type(n) is int and 0<n<=65535 and n not in ports,"connect_port_collision")
+            ports.add(n)
+        env[PRODUCTS[name].upper()+"_PORT"]=str(port)
+        common=["--port",str(port),"--worker-port",str(worker)]
+        host=options[name+"_host"]
+        gadget=options["muse_gadget"] if name=="muse" else None
+        extra=["--muse-gadget",gadget] if gadget else []
+        result[name]=(env,port,worker,common+extra+(["--host",host] if host else []),
+                      common+extra+(["--public-host",host] if host else []))
+    return result
+
+
+def fragment(api,home):
+    a,b=api.ports()
+    return {"mcpServers":{"bothub":{"command":sys.executable,
+            "args":["-B",str(ROOT/"bothub.py"),"mcp"],
+            "env":{"BOTHUB_HOME":str(home),"BOTHUB_PORT":str(a),"BOTHUB_PEER_PORT":str(b)}}}}
+
+
+def _write_fragment(api,home):
+    content=(json.dumps(fragment(api,home),ensure_ascii=False,indent=2)+"\n").encode()
+    path=home/"bothub.omp.json"
+    if path.exists():
+        api.validate(path)
+        if path.read_bytes()!=content:
+            raise SystemExit(f"기존 {path}의 내용이 다릅니다. 백업하고 옮긴 뒤 다시 실행하세요.")
+    else:
+        with path.open("xb") as f:
+            f.write(content)
+    print(f"OMP 설정 조각  {path}  ·  기존 mcp.json은 변경하지 않았습니다.",flush=True)
+
+
+def _choice(question,choices):
+    try:
+        while True:
+            answer=input(question+"  ").strip()
+            if answer in choices:
+                return answer
+            print("표시된 번호를 입력하세요.")
+    except EOFError:
+        raise SystemExit("입력이 종료되어 시작하지 않았습니다.") from None
+
+
+def _hostname(label):
+    while True:
+        try:
+            value=input(label+" 작업자 HTTPS 도메인  ").strip().lower().removeprefix("https://").rstrip("/")
+        except EOFError:
+            raise SystemExit("입력이 종료되어 시작하지 않았습니다.") from None
+        labels=value.split(".")
+        if (len(value)<=253 and len(labels)>=2 and not labels[-1].isdigit()
+                and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",s) for s in labels)):
+            return value
+        print("본인이 운영하는 프록시의 도메인만 입력하세요. 경로와 인증 정보는 제외하세요.")
+
+
+def guide(only,options):
+    """Collect choices before creating files or starting any service."""
+    if not sys.stdin.isatty():
+        raise SystemExit("--wizard는 직접 입력 가능한 터미널에서 실행하세요. 자동 실행은 옵션으로 지정하세요.")
+    if any(options[k] is not None for k in ("duet_host","muse_host","muse_gadget")):
+        raise SystemExit("연결 방법을 옵션으로 지정했다면 --wizard를 빼세요.")
+    print("Bot Hub 첫 연결  ·  비밀번호, 토큰, 인증번호는 입력하지 마세요.")
+    if not only:
+        choice=_choice("시작할 앱  [1] Muse와 Duet  [2] Muse  [3] Duet  (기본 1)",("","1","2","3"))
+        only={"2":"muse","3":"duet"}.get(choice)
+    if only!="duet":
+        binary=shutil.which("musegadget") if sys.platform.startswith("linux") else None
+        available=binary and os.path.isabs(binary) and os.path.isfile(binary)
+        if available:
+            print("이미 페어링한 기기에 한해 직접 호출 가능  "+repr(binary))
+        message="Muse  [1] 로컬 준비  [2] 기존 HTTPS 커넥터"
+        mode=_choice(message+("  [3] 위 기기 사용" if available else "")+"  (기본 1)",
+                     ("","1","2","3") if available else ("","1","2"))
+        if mode=="2":
+            options["muse_host"]=_hostname("Muse")
+        elif mode=="3":
+            options["muse_gadget"]=binary
+        else:
+            print("앱에 로그인한 뒤 HTTPS 커넥터 또는 페어링된 Linux 기기를 연결해야 답변을 받습니다.")
+    if only!="muse":
+        print("Duet의 구독 사용 승인 상태는 바꾸지 않습니다. 신규 설정은 전송이 차단됩니다.")
+        if _choice("Duet  [1] 로컬 준비  [2] 기존 HTTPS 커넥터  (기본 1)",("","1","2"))=="2":
+            options["duet_host"]=_hostname("Duet")
+    return only
+
+
+def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
+    from sources import resolve_sources,SourceError
+    if wizard:
+        only=guide(only,options)
+    names=[only] if only else list(SINGLES)
+    duet,muse=options["duet_host"],options["muse_host"]
+    if ((options["muse_gadget"] and (muse or "muse" not in names)) or
+            (duet and muse and duet.lower()==muse.lower()) or
+            (only and options[("muse" if only=="duet" else "duet")+"_host"])):
+        raise SystemExit("서비스마다 다른 도메인을 사용하고 Muse 기기와 커넥터 중 하나만 선택하세요.")
+    try:
+        paths=resolve_sources(parent.expanduser().absolute(),names,fetch)
+    except SourceError as exc:
+        raise SystemExit(str(exc)) from None
+    print("1/3  실행할 소스 확인 완료  ·  "+", ".join(names),flush=True)
+    api.init(home)
+    plan=_plan(api,home,names,options)
+    with ExitStack() as stack:
+        cache=stack.enter_context(tempfile.TemporaryDirectory(dir=home))
+        for name,path in paths.items():
+            env,port,worker,setup,_=plan[name]
+            cmd=_command(path,"connect.py",cache)+["--prepare",*setup]
+            try:
+                result=subprocess.run(cmd,cwd=path,env=env,stdin=subprocess.DEVNULL,timeout=25)
+            except subprocess.TimeoutExpired:
+                raise SystemExit(f"{name} 준비 시간이 초과됐습니다.") from None
+            if result.returncode:
+                raise SystemExit(f"{name} 설정을 확인하세요. 아직 서버를 시작하지 않았습니다.")
+        _write_fragment(api,home)
+        print("2/3  로컬 설정 완료  ·  계정으로 보낸 작업 없음",flush=True)
+        if open:
+            for name in names:
+                try:
+                    webbrowser.open_new_tab(LINKS[name])
+                except (OSError,webbrowser.Error):
+                    pass
+                print(f"{name}  {LINKS[name]}")
+        if prepare:
+            return {"prepared":names,"started":False,"account_verified":False}
+        children={}
+        for name,path in paths.items():
+            env,port,worker,_,serve=plan[name]
+            children[name]=_run(stack,path,env,serve,cache,port,worker)
+        for name,status in api.doctor(home,targets=names).items():
+            require(status["owner_api"],name+"_local_check_failed")
+            print(f"{name}  로컬 API 확인  ·  "+("구독 보호로 전송 차단" if status.get("billing")=="blocked"
+                  else "계정 응답 미확인"),flush=True)
+        print("3/3  Bot Hub 시작  ·  종료 Ctrl+C  ·  연결 확인은 다른 터미널에서 python3 bothub.py doctor",
+              flush=True)
+        if options["muse_host"]:
+            print("Muse에 등록할 서비스  https://"+options["muse_host"].lower())
+            print("커넥터 등록 후 Muse에 요청할 문구")
+            print("Musemation에서 reserve를 한 번 호출해. 작업이 없으면 멈춰. 있다면 받은 id와 ticket으로 "
+                  "receive 후 한 건만 처리하고 같은 id와 ticket으로 report해. 다른 도구를 쓰거나 키를 표시하지 마.")
+        if "muse" in names:
+            print("Muse 연결 후에만 한도 사용 테스트  python3 bothub.py verify muse --key check-"
+                  +secrets.token_hex(6),flush=True)
+        return api.start(home,None,providers=children)
+
+
+def manual_check(model,parent,fetch,open):
+    """A fresh, disposable loopback bridge. Cannot access the user's live queues."""
+    from core import Hub,Routes,remote
+    from sources import resolve_sources,SourceError
+    require(model=="muse","manual_muse_only")
+    if not sys.stdin.isatty():
+        raise SystemExit("개인 단말의 터미널에서 직접 실행하세요.")
+    try:
+        path=resolve_sources(parent,["muse"],fetch)["muse"]
+    except SourceError as exc:
+        raise SystemExit(str(exc)) from None
+    with ExitStack() as stack:
+        temp=Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        cache=stack.enter_context(tempfile.TemporaryDirectory(dir=temp))
+        state=temp/"state"
+        env={"HOME":str(temp),"MUSEMATION_HOME":str(state),"LC_ALL":"C.UTF-8"}
+        with socket.socket() as a,socket.socket() as b:
+            for s in (a,b):
+                s.bind(("127.0.0.1",0))
+            port,worker=a.getsockname()[1],b.getsockname()[1]
+        init=_command(path,"server.py",cache)+["init"]
+        try:
+            subprocess.run(init,cwd=path,env=env,check=True,timeout=15,
+                           stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL)
+        except subprocess.SubprocessError:
+            raise SystemExit("임시 저장소를 준비하지 못했습니다.") from None
+        _run(stack,path,env,["--port",str(port),"--worker-port",str(worker)],cache,port,worker)
+        owner={"enabled":True,"port":port,"key_file":str(state/"owner.key")}
+        target={"port":worker,"key_file":str(state/"musemation.key")}
+        hub=Hub(temp/"manual.db",Routes({"muse":owner}),create=True)
+        def exchange(operation,data):
+            status,value=remote(target,"/work/"+operation,data)
+            require(status==200,"web_check_interrupted")
+            return value
+        key=secrets.token_hex(16)
+        prompt,expected=challenge(model,key)
+        job,_=hub.submit("owner",key,{"model":model,"prompt":prompt,"workspace":"none","ttl_seconds":600})
+        hub.step(model)
+        offer=exchange("reserve",{})
+        require(offer.get("available") is True,"no_check_job")
+        proof={k:offer[k] for k in ("id","ticket")}
+        task=exchange("receive",proof)
+        require(task["id"]==offer["id"] and task["workspace"]=="none" and task["input"]==prompt,
+                "wrong_check_job")
+        print("Muse 웹 수동 확인  ·  자동 연결이나 과금 검증으로 기록하지 않습니다.")
+        print("1. https://muse.ai/ 에서 새 사이드 채팅을 여세요. 전송하면 Muse 한도가 사용됩니다.")
+        if open:
+            try:
+                webbrowser.open_new_tab(LINKS["muse"])
+            except (OSError,webbrowser.Error):
+                pass
+        print("2. 아래 한 줄만 대화에 보내세요. 비밀번호와 인증번호를 여기에 입력하지 마세요.")
+        print("\n"+task["input"]+"\n")
+        print("3. 응답 중 BH-로 시작하는 한 줄을 10분 안에 붙여넣으세요. 취소는 Ctrl+C입니다.",flush=True)
+        if not select.select([sys.stdin],[],[],max(0,task["deadline"]-time.time()))[0]:
+            raise SystemExit("시간이 지났습니다. 임시 작업을 끝냅니다.")
+        response=sys.stdin.readline(64).strip()
+        require(re.fullmatch(r"BH-[A-F0-9]{10}-[0-9]{2,3}",response),"unexpected_response_format")
+        exchange("report",{**proof,"outcome":"completed","output":response})
+        hub.step(model)
+        item=hub.get("owner",job["id"])
+        require(item["state"]=="completed" and item.get("output")==response,"web_check_incomplete")
+        return {"id":job["id"],"model":model,"state":"completed","method":"manual_web_relay",
+                "verification":"matched" if item["output"]==expected else "mismatch",
+                "automatic_connection":False,"account_identity_verified":False,"billing_verified":False}

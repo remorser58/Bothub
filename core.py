@@ -16,6 +16,7 @@ from providers import Providers, _secret, _deadline, _read_json
 
 PRODUCTS = {"duet":"duetomation", "muse":"musemation", "dots":"dotomation","gemini":"gemination"}
 NAMES = {v:k for k,v in PRODUCTS.items()} | {k:k for k in PRODUCTS}
+NAMES.update({alias: name for name in PRODUCTS for alias in (name+"2api", name.title()+"2api")})
 SINGLES = ("duet", "muse")
 ROLES = ("worker", "reviewer", "researcher")
 HOLDS = {"uncertain","quota_exhausted","login_required"}
@@ -71,7 +72,7 @@ def visible(row):
     return {k:row[k] for k in fields if row[k] is not None}
 
 
-def remote(cfg, path, payload=None, key=None, epoch=None):
+def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None):
     port = cfg["port"]
     token = _secret(cfg["key_file"])
     require(type(port) is int and 1 <= port <= 65535, "invalid_port")
@@ -79,6 +80,9 @@ def remote(cfg, path, payload=None, key=None, epoch=None):
                "Host":f"127.0.0.1:{port}"}
     if epoch is not None:
         headers["X-Duet-Consent"] = epoch
+    if muse_transport is not None:
+        require(muse_transport in ("connector","gadget"),"invalid_muse_transport")
+        headers["X-Muse-Transport"] = muse_transport
     if key:
         headers["Idempotency-Key"] = key
     conn = http.client.HTTPConnection("127.0.0.1",port,timeout=6)
@@ -121,16 +125,26 @@ class Routes:
             evidence.append(digest(_secret(cfg["key_file"])))
         return digest(evidence)
 
-    def precheck(self, name, ws):
+    def capabilities(self, name):
+        require(name in SINGLES, "wrong_provider")
+        cfg = self.settings[name]
+        status, cap = remote(cfg,"/v1/capabilities")
+        valid = ("connector","gadget") if name=="muse" else ("connector",)
+        require(status==200 and cap.get("fallback") is False and
+                any(cap.get("transport")=={PRODUCTS[name]:kind} for kind in valid),
+                "wrong_provider",503)
+        return cap
+
+    def precheck(self, name, ws, *, record=None):
         cfg = self.settings.get(name,{})
         require(cfg and cfg.get("enabled",True) is True,"not_configured",503)
         try:
             identity = self.binding(name)
             if name not in SINGLES:
                 return identity
-            status, cap = remote(cfg,"/v1/capabilities")
-            require(status==200 and cap.get("fallback") is False and
-                    list(cap.get("transport",{}))==[PRODUCTS[name]], "wrong_provider",503)
+            cap = self.capabilities(name)
+            if record is not None:
+                record.update(cap)
             if name == "duet":
                 require(cap.get("duet_billing") in ALLOWED_BILLING,
                         "duet_credit_source_unverified",403)
@@ -138,6 +152,8 @@ class Routes:
                 require(isinstance(epoch,str) and re.fullmatch("[0-9a-f]{32}",epoch),
                         "duet_consent_unbound",403)
                 identity += ":" + cap["duet_billing"] + ":" + epoch
+            else:
+                identity += ":" + cap["transport"]["musemation"]
             if ws != "none":
                 require(cap.get("workspace") in (("write",) if ws=="write" else ("read","write")),
                         "workspace_disabled",403)
@@ -158,7 +174,11 @@ class Routes:
             return dict(state="expired",error="deadline")
         body["ttl_seconds"] = remaining
         epoch=row["route"].rsplit(":",1)[-1] if model=="duet" else None
-        code, job = remote(self.settings[model],"/v1/jobs",body,"bothub-"+row["id"],epoch)
+        transport=row["route"].rsplit(":",1)[-1] if model=="muse" else None
+        code, job = remote(self.settings[model],"/v1/jobs",body,"bothub-"+row["id"],epoch,
+                           muse_transport=transport)
+        if code==409 and job.get("error",{}).get("code")=="muse_transport_changed":
+            return dict(state="blocked",error="muse_transport_changed")
         if code not in (200,201):
             err = job.get("error",{}).get("code")
             if err == "duet_credit_source_unverified":

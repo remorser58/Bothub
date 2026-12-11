@@ -36,7 +36,15 @@
                       "duet",
                       "muse",
                       "dots",
-                      "gemini"
+                      "gemini",
+                      "duet2api",
+                      "Duet2api",
+                      "muse2api",
+                      "Muse2api",
+                      "dots2api",
+                      "Dots2api",
+                      "gemini2api",
+                      "Gemini2api"
                     ]
                   },
                   "prompt": {

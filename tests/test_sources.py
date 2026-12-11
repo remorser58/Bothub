@@ -1,0 +1,181 @@
+"""Only local fixtures and a mocked Git CLI. No provider code is imported."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import sources
+from sources import SourceError, resolve_sources
+
+
+class Sources(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.manifest = self.root / "pins.json"
+        self.files = {"server.py": b"raise RuntimeError\n", "connect.py": b"pass\n"}
+        self.pins = {
+            name: {"repo": repo, "commit": str(i) * 40,
+                   "files": {f: hashlib.sha256(b).hexdigest() for f, b in self.files.items()}}
+            for i, (name, repo) in enumerate(sources.REPOS.items(), 1)
+        }
+        self.manifest.write_text(json.dumps(self.pins))
+        manifest = patch.object(sources, "PINS", self.manifest)
+        manifest.start()
+        self.addCleanup(manifest.stop)
+        runner = patch.object(subprocess, "run")
+        self.git = runner.start()
+        self.addCleanup(runner.stop)
+        self.git.side_effect = self.mock_git
+
+    def make(self, repo, parent=None):
+        dest = (parent or self.root) / repo
+        dest.mkdir()
+        for file, data in self.files.items():
+            (dest / file).write_bytes(data)
+        return dest
+
+    def mock_git(self, args, *, cwd, env, **options):
+        self.assertIn("core.hooksPath=/dev/null", args)
+        self.assertIs(options["stderr"], subprocess.DEVNULL)
+        self.assertNotIn("GIT_DIR", env)
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertNotEqual(cwd, self.root)
+        if "clone" in args:
+            self.assertIn("--no-checkout", args)
+            self.assertEqual(args[-2], f"https://github.com/remorser58/{args[-1]}.git")
+            self.make(args[-1], cwd)
+        else:
+            repo = args[args.index("-C") + 1]
+            commit = next(p["commit"] for p in self.pins.values() if p["repo"] == repo)
+            if "checkout" in args:
+                self.assertEqual(args[-1], commit)
+                self.assertIn("--detach", args)
+            else:
+                self.assertIn("rev-parse", args)
+                return subprocess.CompletedProcess(args, 0, commit.encode() + b"\n")
+        return subprocess.CompletedProcess(args, 0, b"")
+
+    def test_local_subset_and_no_import(self):
+        dest = self.make("Musemation")
+        (dest / "README.md").touch()
+        (dest / "tests").mkdir()
+        self.assertEqual(resolve_sources(self.root, ["muse"], True), {"muse": dest})
+        self.git.assert_not_called()
+
+    def test_no_implicit_download(self):
+        for names, fetch in [([], True), (["fusion"], True), (["duet"], "false"), (["duet"], False)]:
+            with self.assertRaises(SourceError):
+                resolve_sources(self.root, names, fetch)
+        self.git.assert_not_called()
+
+    def test_bad_manifest(self):
+        self.manifest.write_text('{"duet": {}, "duet": ' + json.dumps(self.pins["duet"]) + '}')
+        with self.assertRaisesRegex(SourceError, "pins.json"):
+            resolve_sources(self.root, ["duet"], True)
+        for key, value in [("repo", "../outside"), ("commit", "--help"), ("files", {}),
+                           ("files", {"server.py": "a" * 64, "../x.py": "b" * 64})]:
+            self.manifest.write_text(json.dumps({"duet": {**self.pins["duet"], key: value}}))
+            with self.assertRaisesRegex(SourceError, "pins.json"):
+                resolve_sources(self.root, ["duet"], True)
+        self.git.assert_not_called()
+
+    def test_tamper_missing_or_symlink_blocks_all_fetches(self):
+        dest = self.make("Duetomation")
+        file = dest / "connect.py"
+        original = self.root / "saved.py"
+        file.rename(original)
+        for change in (lambda: None, lambda: file.write_bytes(b"bad"), lambda: file.symlink_to(original),
+                       lambda: os.link(original, file), lambda: os.mkfifo(file)):
+            change()
+            with self.assertRaises(SourceError):
+                resolve_sources(self.root, ["muse", "duet"], True)
+            file.unlink(missing_ok=True)
+        self.git.assert_not_called()
+
+    def test_broken_and_directory_symlinks(self):
+        for name in ["other", "missing"]:
+            if name == "other":
+                self.make(name)
+            link = self.root / "Musemation"
+            link.symlink_to(self.root / name)
+            with self.assertRaises(SourceError):
+                resolve_sources(self.root, ["muse"], True)
+            link.unlink()
+        self.git.assert_not_called()
+
+    def test_extra_modules_and_write_permissions(self):
+        dest = self.make("Musemation")
+        for name in ["extra.py", "server.pyc", "os.so", "ssl"]:
+            path = dest / name
+            path.mkdir() if name == "ssl" else path.touch()
+            with self.assertRaises(SourceError):
+                resolve_sources(self.root, ["muse"])
+            path.rmdir() if path.is_dir() else path.unlink()
+        for path in (self.root, dest, dest / "server.py"):
+            mode = path.stat().st_mode
+            path.chmod(mode | 0o020)
+            with self.assertRaises(SourceError):
+                resolve_sources(self.root, ["muse"])
+            path.chmod(mode)
+
+    def test_only_fetch_missing_verify_and_reuse(self):
+        duet = self.make("Duetomation")
+        with patch.dict(os.environ, GIT_DIR="/should/not/pass"):
+            got = resolve_sources(self.root, ["duet", "muse"], True)
+        self.assertEqual(got, {"duet": duet, "muse": self.root / "Musemation"})
+        self.assertEqual(resolve_sources(self.root, ["muse", "duet"]), got)
+        self.assertEqual(self.git.call_count, 3)
+
+    def test_missing_parent_created_only_on_request(self):
+        parent = self.root / "new"
+        with self.assertRaises(SourceError):
+            resolve_sources(parent, ["duet"])
+        self.assertFalse(parent.exists())
+        self.assertEqual(resolve_sources(parent, ["duet"], True), {"duet": parent / "Duetomation"})
+
+    def test_existing_destination_is_never_updated(self):
+        def appeared(args, **kw):
+            result = self.mock_git(args, **kw)
+            if "rev-parse" in args:
+                (self.root / "Duetomation").mkdir()
+            return result
+        self.git.side_effect = appeared
+        with self.assertRaises(SourceError):
+            resolve_sources(self.root, ["duet"], True)
+        self.assertEqual(list((self.root / "Duetomation").iterdir()), [])
+
+    def test_fetch_errors_hide_details_and_remove_temporary_directories(self):
+        secret = "https://secret@github.com/"
+        for err in [FileNotFoundError(secret), subprocess.TimeoutExpired(secret, 5),
+                    subprocess.CalledProcessError(128, secret)]:
+            self.git.side_effect = err
+            with self.assertRaises(SourceError) as raised:
+                resolve_sources(self.root, ["duet"], True)
+            self.assertNotIn(secret, str(raised.exception))
+            self.assertEqual(list(self.root.iterdir()), [self.manifest])
+
+    def test_bad_second_clone_never_publishes_unverified_tree(self):
+        def corrupt(args, **kw):
+            result = self.mock_git(args, **kw)
+            if args[-1] == "Musemation":
+                (kw["cwd"] / "Musemation" / "server.py").write_bytes(b"wrong")
+            return result
+        self.git.side_effect = corrupt
+        with self.assertRaisesRegex(SourceError, "server.py"):
+            resolve_sources(self.root, ["duet", "muse"], True)
+        self.assertEqual(list(self.root.iterdir()), [self.manifest])
+
+    def test_bad_commit_rejected(self):
+        def wrong_head(args, **kw):
+            result = self.mock_git(args, **kw)
+            return subprocess.CompletedProcess(args, 0, b"0" * 40) if "rev-parse" in args else result
+        self.git.side_effect = wrong_head
+        with self.assertRaisesRegex(SourceError, "커밋"):
+            resolve_sources(self.root, ["duet"], True)
+        self.assertEqual(list(self.root.iterdir()), [self.manifest])
