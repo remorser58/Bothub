@@ -287,6 +287,37 @@ class KeylessChat(unittest.TestCase):
         self.assertEqual((response.getheader("Content-Type"), body["error"]["code"]),
                          ("application/json", "still_running"))
 
+    def test_without_a_free_hold_an_answer_inside_the_wait_is_still_a_stream(self):
+        class Taken(threading.BoundedSemaphore):
+            """Every hold is taken. Tells when a request has asked for one."""
+
+            def __init__(self):
+                super().__init__(1)
+                super().acquire()
+                self.asked = threading.Event()
+
+            def acquire(self, blocking=True, timeout=None):
+                got = super().acquire(blocking, timeout)
+                self.asked.set()
+                return got
+
+        self.srv.holds, self.srv.chat_wait = Taken(), 10
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=15)
+        self.addCleanup(conn.close)
+        conn.request("POST", PATH, json.dumps({**self.chat, "stream": True}).encode(),
+                     {"Authorization": "Bearer " + self.auth["owner"], "Content-Type": "application/json"})
+        # The request was refused a hold while its job was unfinished. Only then does the job end.
+        self.assertTrue(self.srv.holds.asked.wait(10))
+        self.hub.step("muse")
+        response = conn.getresponse()
+        raw = response.read()
+        self.assertEqual(response.status, 200, raw[:200])
+        self.assertTrue(response.getheader("Content-Type").startswith("text/event-stream"))
+        self.assertIsNotNone(response.getheader("Content-Length"))  # sent whole, not held open
+        self.assertEqual([f["choices"][0]["delta"].get("content") for f in self.frames(raw)],
+                         [None, "answer from muse", None])
+        self.assertTrue(raw.endswith(b"data: [DONE]\n\n"))
+
     def test_a_dropped_stream_frees_its_hold_and_keeps_the_answer(self):
         self.srv.holds = threading.BoundedSemaphore(1)
         response = self.open({**self.chat, "stream": True})

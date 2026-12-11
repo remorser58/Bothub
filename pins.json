@@ -1,7 +1,7 @@
 {
   "muse": {
     "repo": "Musemation",
-    "commit": "5be5e87c4d3eaad6f73e91e7e5bb6a29158a883d",
+    "commit": "f43cb72d02d6db2f5d61be66789a26ecfe4b8f1c",
     "files": {
       "chat.py": "41cbf52b35f8b863cea1c8c1cfc3d82fef04c4a531e135f2c3d91410a6e70baa",
       "client.py": "2ddfef275e6242b03e2d3f683ba9e24f595449e962999c1fd7a3f46367c10fe5",
@@ -16,7 +16,7 @@
   },
   "duet": {
     "repo": "Duetomation",
-    "commit": "ce81c970994f09ebdda0594db2e57c947ff22181",
+    "commit": "9f48923510cc569097c83f080b720cdaa7f108b5",
     "files": {
       "chat.py": "41cbf52b35f8b863cea1c8c1cfc3d82fef04c4a531e135f2c3d91410a6e70baa",
       "client.py": "28eae168532707f2bc99eacab9917587b8f5825f3e43ec3a36d78355d8a9a2c6",
