@@ -267,7 +267,22 @@ python3 -B bothub.py runs 작업ID
 python3 -B bothub.py runs 작업ID --after 50  # 응답의 more가 참이면 next_after로 다음 기록
 ```
 
-각 서비스가 작업 중인 티켓으로 파일 목록·검색·읽기(큰 파일은 줄 단위로 나눠서), 전체 쓰기, 부분 수정, 폴더 만들기, 이동, 삭제를 제공합니다. `exec`를 받은 작업은 셸 명령도 실행합니다. 명령은 macOS의 `sandbox-exec`로 프로젝트 폴더에 가둡니다. 폴더 밖과 어느 깊이의 `.git`에도 쓸 수 없고, 홈 폴더의 나머지·터미널·서버의 키는 읽을 수 없고, 네트워크는 막혀 있습니다. 허브의 홈(`BOTHUB_HOME`)을 홈 폴더 밖에 두었다면 그 서버를 `--exec-deny 허브의 홈`으로 띄우세요. 격리 없이 실행하는 방법은 없습니다. 작업을 취소하면 실행 중인 명령도 끝납니다. Dots는 읽기 전용 메시지, Gemini는 텍스트 요청으로 연결합니다. [Duet 파일 정책](https://github.com/remorser58/Duetomation/blob/main/WORKSPACE.md)과 [Muse 파일 정책](https://github.com/remorser58/Musemation/blob/main/WORKSPACE.md)을 확인하세요.
+각 서비스가 작업 중인 티켓으로 파일 목록·검색·읽기(큰 파일은 줄 단위로 나눠서), 전체 쓰기, 부분 수정, 폴더 만들기, 이동, 삭제를 제공합니다. `exec`를 받은 작업은 셸 명령도 실행합니다. 명령은 macOS의 `sandbox-exec`로 프로젝트 폴더에 가둡니다. 폴더 밖과 어느 깊이의 `.git`에도 쓸 수 없고, 홈 폴더의 나머지·터미널·서버의 키는 읽을 수 없고, 네트워크는 그 서버를 `--exec-network`로 띄웠을 때만 열립니다. 허브의 홈(`BOTHUB_HOME`)을 홈 폴더 밖에 두었다면 그 서버를 `--exec-deny 허브의 홈`으로 띄우세요. 격리 없이 실행하는 방법은 없습니다. 작업을 취소하면 실행 중인 명령도 끝납니다. Dots는 읽기 전용 메시지, Gemini는 텍스트 요청으로 연결합니다. [Duet 파일 정책](https://github.com/remorser58/Duetomation/blob/main/WORKSPACE.md)과 [Muse 파일 정책](https://github.com/remorser58/Musemation/blob/main/WORKSPACE.md)을 확인하세요.
+
+### Muse와 Duet을 OMP처럼
+
+Musemation이나 Duetomation을 `--omp-profile`로 시작하면 허브가 맡긴 작업에도 소유자가 고른 모델 프리셋, 결정 절차, 스킬 목록이 전달됩니다. 작업자는 `skill_read`로 절차와 참고 파일을 읽습니다. `connect.py --omp-profile`은 프로필 읽기를 준비합니다. 명령 실행이 필요한 작업은 제공자 서버에서 작업 폴더와 권한도 지정하세요.
+
+```sh
+# Musemation 폴더에서. 빌드에는 bun이 필요합니다.
+python3 -B server.py omp-profile build --model claude-fable-5-2 --skills ~/.agents/skills
+python3 -B server.py serve --public-host muse.example.com --omp-profile \
+  --workspace /absolute/project --allow-write --allow-exec --exec-network
+# 허브에서
+python3 -B bothub.py submit muse '프로젝트 문서의 공개 API 예제를 공식 문서와 대조해 줘.' --key docs-1 --workspace exec
+```
+
+`--exec-network`는 명령이 외부 호스트에 접속하게 합니다. 명령이 읽을 수 있는 파일을 밖으로 보낼 수 있으므로 자격 증명이 없는 작업 사본에서만 켜세요. 자세한 내용은 [Musemation의 OMP처럼 실행하기](https://github.com/remorser58/Musemation#omp처럼-실행하기)에 있습니다.
 
 ## HTTP와 장애 복구
 
