@@ -107,12 +107,16 @@ HINTS = {
     "unknown_model": "Use dots, duet, muse or gemini, or an alias listed by GET /v1/models.",
     "route_paused": "Check the job and account at the provider, then resume the route.",
     "accounts_paused": "Check the pool members in owner status. Resume a member after resolving its hold.",
+    "account_hold_unnamed": "This route no longer names an account that is still held here, and its provider "
+                            "would pick the account itself. Owner status lists it under unnamed_holds. Lift the "
+                            "hold with resume and --account, or name the accounts again in config.json. "
+                            "Nothing was stored.",
     "unknown_account": "Check the configured pool and the provider's registered accounts.",
     "invalid_account_pool": "Configure 1 to 32 different account aliases using lower-case letters, digits, _ or -. "
                             "Give each Dots member its registered agent, dot, project and control socket.",
     "upstream_account_paused": "Check this member's limit or pause at the provider, then resume the member.",
-    "accounts_unavailable": "The provider has stopped or capped every configured member. Nothing was queued. "
-                            "Check GET /v1/accounts on the provider's owner port.",
+    "accounts_unavailable": "The provider has stopped its route, or stopped or capped every configured member. "
+                            "Nothing was queued. Check GET /v1/accounts on the provider's owner port.",
     "queue_full": "Wait for queued jobs on this route to finish.",
     "not_configured": "Enable and configure this route in config.json, then restart the hub.",
     "preflight_unavailable": "Start the provider's local server, then try again with the same key.",
@@ -536,19 +540,20 @@ class Routes:
         return tuple(account_configs(name, self.settings.get(name, {})))
 
     def _stops(self, name, token=None):
-        """Each worker account's own stop at a sibling, by account. None: it takes jobs."""
+        """The stop of the sibling's whole route, then each worker account's own stop by account.
+        None: it takes jobs. A sibling that names no stop of its route is asked at the send."""
         code, body = remote(self.settings[name],"/v1/accounts",token=token)
         rows = body.get("data") if code==200 and body.get("object")=="list" else None
         require(isinstance(rows,list) and len(rows)<=32 and
                 all(isinstance(r,dict) and isinstance(r.get("account"),str) for r in rows),
                 "preflight_unavailable",503)
-        return {r["account"]:r.get("paused") for r in rows}
+        return body.get("paused"), {r["account"]:r.get("paused") for r in rows}
 
     def _own_stop(self, name, account, token):
-        """Whether the sibling stopped this worker account itself. An unreadable answer counts as
-        its own stop, which keeps the hold on one member."""
+        """Whether the sibling stopped this worker account itself, for a refusal that does not say.
+        An unreadable answer counts as its own stop, which keeps the hold on one member."""
         try:
-            stops = self._stops(name,token)
+            stops = self._stops(name,token)[1]
         except Exception:
             return True
         return account not in stops or stops[account] is not None
@@ -561,9 +566,9 @@ class Routes:
         binding = self.precheck(name, ws, record=record)
         try:
             if name in SINGLES:
-                stops = self._stops(name)
+                whole, stops = self._stops(name)
                 known = [a for a in members if a in self.registered(record)]
-                ready = [a for a in known if a in stops and stops[a] is None]
+                ready = [a for a in known if not whole and a in stops and stops[a] is None]
                 require(ready or not known,"accounts_unavailable",409)
             elif name=="gemini":
                 states = record["worker_accounts"]
@@ -650,11 +655,15 @@ class Routes:
         require(cfg and cfg.get("enabled",True) is True,"not_configured",503)
         try:
             identity = self.binding(name, account)
-            if name=="gemini" and "accounts" in cfg:
+            fixed = fixed_account(name, cfg)
+            if name=="gemini" and ("accounts" in cfg or fixed):
+                # A named account lives in one pool. The pool's id stays with the job, so a gateway
+                # that serves another pool under the same alias gets nothing.
                 pool, members = gemini_pool(cfg)
                 if record is not None:
                     record["worker_accounts"] = members
-                require(account is None or account in members,"unknown_account",409)
+                named = account or fixed
+                require(named is None or named in members,"unknown_account",409)
                 return identity + ":" + pool
             if name not in SINGLES:
                 return identity
@@ -696,7 +705,8 @@ class Routes:
         account = row["account"]
         token = self._credential(row)
         if model not in SINGLES:
-            pool = row["route"].rsplit(":",1)[-1] if model=="gemini" and account is not None else None
+            # A Gemini job that names an account carries its pool after the colon.
+            pool = row["route"].partition(":")[2] or None if model=="gemini" else None
             return self.backends.submit(model,row["id"],row["prompt"],row["role"],
                                         account=account, token=token, pool=pool)
         body = {k:row[k] for k in ("role","prompt","workspace")}
@@ -721,10 +731,12 @@ class Routes:
                 return dict(state="blocked",error=err)
             stops = ("quota_exhausted","login_required","uncertain")
             if account is not None and err in ("manual","accounts_paused","account_dispatch_cap","unknown_account",*stops):
-                # A sibling names a stop of the route and a stop of one worker account alike. The
-                # member is held here only for its own stop. A stop of the whole route holds the
-                # route, or refuses this job, as it does without a pool.
-                if err=="unknown_account" or self._own_stop(model,account,token):
+                # A sibling names a stop of the route and a stop of one worker account alike, and says
+                # in scope which it is. The member is held here only for its own stop. A stop of the
+                # whole route holds the route, or refuses this job, as it does without a pool.
+                scope = job["error"].get("scope")
+                own = scope=="account" if scope in ("route","account") else self._own_stop(model,account,token)
+                if err=="unknown_account" or own:
                     return (dict(state=err,error=err) if err in stops else
                             dict(state="blocked",error="upstream_account_paused"))
                 if err in stops:
@@ -940,10 +952,13 @@ class Hub:
 
     @staticmethod
     def _hold(db,model,why,account=None):
+        # The owner's pause never takes the place of a stop that still needs a look: status keeps
+        # naming that stop, and resume lifts it knowingly. A stop does take the place of a pause.
+        verb="INSERT OR IGNORE" if why=="manual" else "INSERT OR REPLACE"
         if account is None:
-            db.execute("INSERT OR REPLACE INTO holds VALUES(?,?)",(model,why))
+            db.execute(verb+" INTO holds VALUES(?,?)",(model,why))
         else:
-            db.execute("INSERT OR REPLACE INTO account_holds VALUES(?,?,?)",(model,account,why))
+            db.execute(verb+" INTO account_holds VALUES(?,?,?)",(model,account,why))
 
     def _wake(self,model,account=None):
         self.wake[model].set()
@@ -984,6 +999,21 @@ class Hub:
         info=self._thread(db,sender,thread)
         require(model in json.loads(info["members"]),"thread_member_required",403)
         return info
+
+    def _unnamed(self,db,model):
+        """The accounts still held on this route although its configuration no longer names them, each
+        with its reason. Such a hold is shown and can be lifted. While the route names no account at all
+        its provider would pick one itself, perhaps a held one, so the route then takes no work."""
+        settings=self.routes.settings.get(model,{})
+        named={*account_configs(model,settings),fixed_account(model,settings)}
+        return [(account,why) for account,why in db.execute(
+            "SELECT account,reason FROM account_holds WHERE model=? ORDER BY account",(model,))
+            if account not in named]
+
+    def _unpinned(self,model):
+        """Whether this route sends without naming an account."""
+        settings=self.routes.settings.get(model,{})
+        return not account_configs(model,settings) and fixed_account(model,settings) is None
 
     @staticmethod
     def _select_account(db,model,candidates):
@@ -1030,6 +1060,7 @@ class Hub:
             fixed=fixed_account(model,self.routes.settings.get(model,{}))
             require(not db.execute("SELECT 1 FROM account_holds WHERE model=? AND account=?",
                                    (model,fixed)).fetchone(),"accounts_paused",409)
+            require(members or fixed is not None or not self._unnamed(db,model),"account_hold_unnamed",409)
             n=db.execute("SELECT count(*) FROM jobs WHERE model=? AND state='queued'",(model,)).fetchone()[0]
             require(n<100,"queue_full",429)
             account=None
@@ -1249,11 +1280,13 @@ class Hub:
 
     def control(self,model,pause,account=None):
         require(model in PRODUCTS)
-        if account is not None:
-            settings=self.routes.settings.get(model,{})
-            require(isinstance(account,str) and (account in account_configs(model,settings)
-                    or account==fixed_account(model,settings)),"unknown_account",404)
         with self.tx() as db:
+            if account is not None:
+                settings=self.routes.settings.get(model,{})
+                # A hold left on an account the route no longer names can be lifted, never placed.
+                require(isinstance(account,str) and (account in account_configs(model,settings)
+                        or account==fixed_account(model,settings)
+                        or not pause and account in dict(self._unnamed(db,model))),"unknown_account",404)
             if pause:
                 self._hold(db,model,"manual",account)
             elif account is not None:
@@ -1295,6 +1328,9 @@ class Hub:
                        "in_flight":unfinished.get((m,"sending"),0)+unfinished.get((m,"running"),0)}
                     for m in PRODUCTS if sender=="owner" or sender+">"+m in self.edges}
             for model,(members,fixed) in pools.items():
+                unnamed=self._unnamed(db,model)
+                if unnamed:
+                    result[model]["unnamed_holds"]=[{"account":a,"paused":why} for a,why in unnamed]
                 if not members:
                     continue
                 holds=dict(db.execute("SELECT account,reason FROM account_holds WHERE model=?",(model,)))
@@ -1390,7 +1426,8 @@ class Hub:
     def _next(self,db,model,account,now):
         member=" AND j.account=?" if account is not None else ""
         args=(model,account) if account is not None else (model,)
-        if not db.execute("SELECT 1 FROM holds WHERE model=?",(model,)).fetchone():
+        if not (db.execute("SELECT 1 FROM holds WHERE model=?",(model,)).fetchone()
+                or account is None and self._unpinned(model) and self._unnamed(db,model)):
             # A job without a member goes to the route's one fixed account, when it names one.
             fixed=fixed_account(model,self.routes.settings.get(model,{}))
             row=db.execute("""SELECT j.* FROM jobs j WHERE j.model=? AND j.state='queued'"""+member+"""
@@ -1413,16 +1450,24 @@ class Hub:
             return False
         send=row["state"]=="queued"
         expected="sending" if send else "running"
+        refused=False
+        sending=row
         try:
             self.access(row["sender"],model,row["workspace"])
             pin={"account":row["account"]} if row["account"] is not None else {}
             binding=self.routes.precheck(model,row["workspace"],**pin) if send else self.routes.binding(model,**pin)
+            if send and model=="gemini" and ":" not in row["route"]:
+                # Release 1.4.0 kept no pool with a job for one fixed account. It is still sent, and
+                # only to the pool this check has just read: the send compares it once more.
+                sending={**row,"route":binding}
+                binding=binding.split(":")[0]
             require(binding==(row["route"] if send else row["route"].split(":")[0]),"route_changed")
         except Exception as exc:
             code=exc.code if isinstance(exc,Problem) else "route_unavailable"
             if send and code=="gemini_gateway_auth":
                 # Nothing was sent. The refused key stops every member, so the route is held.
                 result={"state":"login_required","error":code}
+                refused=True
             else:
                 result={"state":"blocked" if send else "uncertain","error":code}
         else:
@@ -1434,7 +1479,9 @@ class Hub:
                     if not send:
                         self._cancel_external(row)
                 else:
-                    result=self.routes.submit(row) if send else self._read(row)
+                    result=self.routes.submit(sending) if send else self._read(row)
+                    # The gateway can also refuse the key at the check on the send's own connection.
+                    refused=send and result.get("unsent") is True and result.get("error")=="gemini_gateway_auth"
                 require(result["state"] in FINAL|{"running"})
                 if result["state"]=="running":
                     valid_text(result["handle"],512)
@@ -1451,6 +1498,12 @@ class Hub:
         late=None
         with self.tx() as db:
             now=int(time.time())
+            if refused and db.execute("SELECT 1 FROM holds WHERE model=?",(model,)).fetchone():
+                # Another member's dispatcher met the same refusal first, ended its job and holds the
+                # route. This job was not sent either: it waits in the queue like the ones never claimed.
+                db.execute("UPDATE jobs SET state='queued',sent_at=NULL,prompt=? WHERE id=? AND state='sending'",
+                           (row["prompt"],row["id"]))
+                return False
             if row["deadline"]<=now and state in ("completed","running"):
                 if state=="running":
                     late={**row,"handle":result["handle"]}
@@ -1516,7 +1569,8 @@ class Hub:
             now=int(time.time())
             held=account if account is not None else fixed_account(model,self.routes.settings.get(model,{}))
             if (db.execute("SELECT 1 FROM holds WHERE model=?",(model,)).fetchone() or
-                    db.execute("SELECT 1 FROM account_holds WHERE model=? AND account=?",(model,held)).fetchone()):
+                    db.execute("SELECT 1 FROM account_holds WHERE model=? AND account=?",(model,held)).fetchone()
+                    or account is None and self._unpinned(model) and self._unnamed(db,model)):
                 return max(.05,first-now)
             last=db.execute("SELECT sent_at FROM jobs WHERE model=? AND sent_at>? "
                             "ORDER BY sent_at DESC LIMIT 1 OFFSET ?",(model,now-18000,self.cap-1)).fetchone()

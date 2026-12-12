@@ -67,7 +67,8 @@ class BrowserFixture(http.server.BaseHTTPRequestHandler):
         self.server.calls.append((self.command, self.path, self.headers, raw))
         self.server.peers.append(self.client_address)
         if self.command == "GET":
-            status, headers, data = self.server.pool if self.path=="/v1/pool" else self.server.preflight
+            reply = self.server.pool if self.path=="/v1/pool" else self.server.preflight
+            status, headers, data = reply(self.headers) if callable(reply) else reply
             if self.path == "/v1/capabilities" and self.server.hang_up:
                 headers = {**headers, "Connection": "close"}
                 self.close_connection = True
@@ -511,6 +512,150 @@ class GeminiTests(Fixtures):
         self.assertTrue(hub.step("gemini"))
         self.assertEqual(hub.get("owner",job["id"])["output"],"alpha")
         self.assertEqual(hub.status("owner")["gemini"]["accounts"][0]["dispatches_5h"],1)
+
+    def test_a_hold_on_an_account_the_route_no_longer_names_stops_the_route(self):
+        hub=self.pooled_hub()
+        request={"model":"gemini","prompt":"turn"}
+        hub.control("gemini",True,account="alpha")
+        del self.cfg["accounts"]  # the gateway would now pick the account itself, perhaps the held one
+        del self.api.preflight[2]["pooling"]
+        hub=Hub(hub.path,Routes({"gemini":self.cfg}),edges=["dots>gemini"])
+        hub.recover()
+        self.assertEqual(hub.status("owner")["gemini"]["unnamed_holds"],[{"account":"alpha","paused":"manual"}])
+        self.assertNotIn("unnamed_holds",hub.status("dots")["gemini"])
+        with self.assertRaisesRegex(Problem,"account_hold_unnamed"):
+            hub.submit("owner","one",request)
+        for pause,account in ((True,"alpha"),(False,"beta")):  # such a hold is lifted, never placed
+            with self.assertRaisesRegex(Problem,"unknown_account"):
+                hub.control("gemini",pause,account=account)
+        hub.control("gemini",False,account="alpha")
+        self.assertNotIn("unnamed_holds",hub.status("owner")["gemini"])
+        job,_=hub.submit("owner","one",request)
+        # A job that was queued before the hub knew of such a hold waits with it.
+        with hub.tx() as db:
+            db.execute("INSERT INTO account_holds VALUES('gemini','alpha','manual')")
+        self.assertFalse(hub.step("gemini"))
+        self.assertGreater(hub.next_delay("gemini"),1)  # its dispatcher sleeps until the deadline, not 50 ms
+        self.assertFalse(any(m=="POST" for m,_,_,_ in self.api.calls))
+        hub.control("gemini",False,account="alpha")
+        self.assertTrue(hub.step("gemini"))
+        self.assertEqual(hub.get("owner",job["id"])["output"],"완료")
+
+    def test_a_fixed_account_job_stays_with_the_pool_it_was_queued_for(self):
+        hub=self.pooled_hub()
+        del self.cfg["accounts"]
+        self.cfg["account"]="alpha"
+        hub=Hub(hub.path,Routes({"gemini":self.cfg}))
+        hub.recover()
+        self.api.completion=self.receipt
+        job,_=hub.submit("owner","one",{"model":"gemini","prompt":"turn"})
+        # Another gateway answers on the port. It serves a different pool under the same alias.
+        self.api.pool[2]["id"]=self.api.preflight[2]["pooling"]["id"]="other"
+        self.assertTrue(hub.step("gemini"))
+        moved=hub.get("owner",job["id"])
+        self.assertEqual((moved["state"],moved["error"]),("blocked","route_changed"))
+        # The pool list reads as before. Only the check on the send's own connection sees the other pool.
+        self.api.pool[2]["id"]="work"
+        late,_=hub.submit("owner","two",{"model":"gemini","prompt":"turn"})
+        self.assertTrue(hub.step("gemini"))
+        moved=hub.get("owner",late["id"])
+        self.assertEqual((moved["state"],moved["error"]),("blocked","route_changed"))
+        self.assertFalse(any(m=="POST" for m,_,_,_ in self.api.calls))
+
+    def fixed_job_of_the_release_before(self):
+        hub=self.pooled_hub()
+        del self.cfg["accounts"]
+        self.cfg["account"]="alpha"
+        hub=Hub(hub.path,Routes({"gemini":self.cfg}))
+        hub.recover()
+        self.api.completion=self.receipt
+        job,_=hub.submit("owner","one",{"model":"gemini","prompt":"turn"})
+        with hub.tx() as db:  # 1.4.0 stored the route of such a job without its pool
+            route=db.execute("SELECT route FROM jobs WHERE id=?",(job["id"],)).fetchone()[0]
+            self.assertEqual(route.partition(":")[2],"work")
+            db.execute("UPDATE jobs SET route=? WHERE id=?",(route.partition(":")[0],job["id"]))
+        return hub,job
+
+    def test_a_fixed_account_job_queued_by_the_release_before_is_sent(self):
+        hub,job=self.fixed_job_of_the_release_before()
+        self.assertTrue(hub.step("gemini"))
+        self.assertEqual(hub.get("owner",job["id"])["output"],"alpha")
+
+    def test_a_job_of_the_release_before_is_sent_only_to_the_pool_its_dispatch_read(self):
+        hub,job=self.fixed_job_of_the_release_before()
+        # The pool list still says work. The gateway that answers on the send's connection serves another.
+        self.api.preflight[2]["pooling"]["id"]="replacement"
+        self.assertTrue(hub.step("gemini"))
+        moved=hub.get("owner",job["id"])
+        self.assertEqual((moved["state"],moved["error"]),("blocked","route_changed"))
+        self.assertFalse(any(m=="POST" for m,_,_,_ in self.api.calls))
+
+    def refused_together(self,where):
+        """Two dispatchers have each claimed a job when the gateway refuses the key to both at `where`."""
+        hub=self.pooled_hub()
+        request={"model":"gemini","prompt":"turn"}
+        jobs=[hub.submit("owner",key,request)[0] for key in ("one","two")]
+        served,both=getattr(self.api,where),threading.Barrier(2)
+        def refuse(_headers):
+            both.wait(5)  # neither is answered before both have asked
+            return 401,{},{"error":{"code":"invalid_api_key"}}
+        setattr(self.api,where,refuse)
+        with ThreadPoolExecutor(2) as dispatchers:
+            list(dispatchers.map(lambda job:hub.step("gemini",job["account"]),jobs))
+        ended=[hub.get("owner",job["id"]) for job in jobs]
+        self.assertEqual(sorted(job["state"] for job in ended),["login_required","queued"])
+        snap=hub.status("owner")["gemini"]
+        self.assertEqual((snap["paused"],snap["dispatches_5h"],snap["queued"]),("login_required",1,1))
+        self.assertFalse(any(m=="POST" for m,_,_,_ in self.api.calls))
+        # The job that went back to the queue kept its request and is sent once the key works again.
+        setattr(self.api,where,served)
+        self.api.completion=self.receipt
+        hub.control("gemini",False)
+        kept=next(job for job in ended if job["state"]=="queued")
+        self.assertTrue(hub.step("gemini",kept["account"]))
+        self.assertEqual(hub.get("owner",kept["id"])["output"],kept["account"])
+        self.assertEqual(json.loads(self.api.calls[-1][3])["messages"][0]["content"].splitlines()[-1],"turn")
+        self.assertEqual(sum(m=="POST" for m,_,_,_ in self.api.calls),1)
+
+    def test_members_that_meet_a_refused_gateway_key_together_end_one_job(self):
+        self.refused_together("pool")
+
+    def test_members_refused_together_at_the_check_of_the_send_end_one_job(self):
+        self.refused_together("preflight")
+
+    def refused_after_another(self,where):
+        """The first job's dispatcher waits for the gateway's answer at `where`. Meanwhile the second
+        meets a refused key at the pool list and ends. Then the first is refused as well."""
+        hub=self.pooled_hub()
+        request={"model":"gemini","prompt":"turn"}
+        jobs=[hub.submit("owner",key,request)[0] for key in ("one","two")]
+        asked,answer=threading.Event(),threading.Event()
+        def refuse(_headers):
+            asked.set()
+            answer.wait(5)
+            return 401,{},{"error":{"code":"invalid_api_key"}}
+        setattr(self.api,where,refuse)
+        with ThreadPoolExecutor(1) as first:
+            waiting=first.submit(hub.step,"gemini",jobs[0]["account"])
+            try:
+                self.assertTrue(asked.wait(5))
+                self.api.pool=(401,{},{"error":{"code":"invalid_api_key"}})
+                self.assertTrue(hub.step("gemini",jobs[1]["account"]))
+            finally:
+                answer.set()
+            waiting.result(5)
+        return hub,[hub.get("owner",job["id"]) for job in jobs]
+
+    def test_a_member_refused_at_the_check_of_the_send_after_another_keeps_its_job(self):
+        hub,ended=self.refused_after_another("preflight")
+        self.assertEqual([job["state"] for job in ended],["queued","login_required"])
+        self.assertEqual(hub.status("owner")["gemini"]["dispatches_5h"],1)
+        self.assertFalse(any(m=="POST" for m,_,_,_ in self.api.calls))
+
+    def test_a_job_the_gateway_refused_at_the_send_itself_ends_and_is_not_queued_again(self):
+        hub,ended=self.refused_after_another("completion")
+        self.assertEqual([(job["state"],job["error"]) for job in ended],[("login_required","gemini_gateway_auth")]*2)
+        self.assertEqual(sum(m=="POST" for m,_,_,_ in self.api.calls),1)
 
     def test_a_member_in_gateway_cooldown_gets_no_new_job(self):
         hub=self.pooled_hub()

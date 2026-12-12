@@ -386,6 +386,25 @@ class FrontEnds(unittest.TestCase):
         self.cli("pause","gemini","--account",external_id)
         self.assertEqual(self.http("/v1/quota")["gemini"]["accounts"][0]["paused"],"manual")
         self.cli("resume","gemini","--account",external_id)
+        # The pool is taken out of the configuration while one of its members is still paused.
+        self.cli("pause","muse","--account","red")
+        del settings["muse"]["accounts"]
+        config_path.write_text(json.dumps(settings))
+        self.hub,_,_=bothub.load(self.home)
+        self.o.store=self.p.store=self.hub
+        route=json.loads(self.cli("status"))["muse"]
+        self.assertEqual((route["unnamed_holds"],"accounts" in route),([{"account":"red","paused":"manual"}],False))
+        self.assertNotIn("unnamed_holds",json.loads(self.cli("--as-peer","dots","status"))["muse"])
+        with patch.object(self.hub.routes,"precheck",return_value="muse-as-configured"):  # no sibling runs here
+            refused=self.http("/v1/jobs",{"model":"muse","prompt":"확인"},key="unnamed",status=409)["error"]
+            self.assertEqual((refused["code"],refused["message"]),
+                             ("account_hold_unnamed",core.HINTS["account_hold_unnamed"]))
+            todo=self.cli("page").split('<h2 id="attention">')[1].split('<h2 id="routes">')[0]
+            self.assertIn("설정에 없는 계정에 보류가 남아 있습니다 (red)",todo)
+            self.cli("resume","muse","--account","red")
+            self.assertNotIn("unnamed_holds",json.loads(self.cli("status"))["muse"])
+            self.assertEqual(self.http("/v1/jobs",{"model":"muse","prompt":"확인"},key="unnamed",status=201)["state"],
+                             "queued")
 
     def test_safe_configuration(self):
         spec=json.loads(self.cli("peer-spec","Peer.Example.com"))

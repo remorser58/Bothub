@@ -1,5 +1,6 @@
 """Only local fixtures and a mocked Git CLI. No provider code is imported."""
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -8,7 +9,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import sources
 from sources import SourceError, resolve_sources
@@ -121,37 +122,43 @@ class Sources(unittest.TestCase):
             path.rmdir() if path.is_dir() else path.unlink()
 
     @contextlib.contextmanager
-    def group(self, gid, primary, listed):
-        """Pin who is in a group: the accounts whose primary group it is and the names it lists."""
+    def group(self, gid, primary, listed, attributes):
+        """Pin who is in a group (the accounts whose primary group it is and the names it lists) and the
+        extended attributes an entry shows: their names, the errno of a failed read, or None for a
+        system that cannot show any. The group is read again for every resolution, so nothing is cleared."""
         users = [SimpleNamespace(pw_name=f"u{uid}", pw_uid=uid, pw_gid=gid) for uid in primary]
         found = {"return_value": SimpleNamespace(gr_mem=listed)} if listed is not None else {"side_effect": KeyError}
-        sources._alone.cache_clear()
-        try:
-            with patch.object(sources.grp, "getgrgid", **found), \
-                    patch.object(sources.pwd, "getpwuid", return_value=SimpleNamespace(pw_name="me")), \
-                    patch.object(sources.pwd, "getpwall", return_value=users):
-                yield
-        finally:
-            sources._alone.cache_clear()
+        look = (None if attributes is None else Mock(side_effect=OSError(attributes, "refused"))
+                if isinstance(attributes, int) else Mock(return_value=attributes))
+        with patch.object(sources.grp, "getgrgid", **found), \
+                patch.object(sources.pwd, "getpwuid", return_value=SimpleNamespace(pw_name="me")), \
+                patch.object(sources.pwd, "getpwall", return_value=users), \
+                patch.object(sources.os, "listxattr", look, create=True):
+            yield
 
-    def test_group_write_is_trusted_only_when_the_group_is_this_account_alone(self):
+    def test_group_write_is_trusted_only_when_it_reaches_this_account_alone(self):
         dest = self.make("Musemation")
         me, guest = os.getuid(), os.getuid() + 1
-        cases = (  # mode bit, accounts whose primary group it is, names listed in it, trusted
-            (0o020, [me], [], True),          # the per-user group of a Linux account
-            (0o020, [], ["me"], True),        # a group that lists this account and nobody else
-            (0o020, [me, guest], [], False),  # also another account's primary group
-            (0o020, [me], ["guest"], False),  # another account is listed
-            (0o020, [], [], False),           # a group of nobody
-            (0o020, [me], None, False),       # a group the system does not know
-            (0o002, [me], [], False),         # anyone may write
+        cases = (  # mode bit, accounts whose primary group it is, names it lists, extended attributes, trusted
+            (0o020, [me], [], [], True),                # the per-user group of a Linux account
+            (0o020, [me, guest], [], [], False),        # the same group once another account joined it
+            (0o020, [], ["me"], [], True),              # a group that lists this account and nobody else
+            (0o020, [me], ["guest"], [], False),        # another account is listed
+            (0o020, [], [], [], False),                 # a group of nobody
+            (0o020, [me], None, [], False),             # a group the system does not know
+            (0o020, [me], [], ["user.note"], True),     # an attribute that is no access control list
+            (0o020, [me], [], errno.ENOTSUP, True),     # a volume without extended attributes
+            (0o020, [me], [], ["system.posix_acl_access"], False),  # the group bits are an ACL's mask
+            (0o020, [me], [], errno.EACCES, False),     # the attributes cannot be read
+            (0o020, [me], [], None, False),             # a system that cannot show them, such as macOS
+            (0o002, [me], [], [], False),               # anyone may write
         )
         for path in (self.root, dest, dest / "server.py"):
             mode = path.stat().st_mode
-            for bit, primary, listed, trusted in cases:
+            for bit, primary, listed, attributes, trusted in cases:
                 path.chmod(mode | bit)
-                with self.subTest(path=path.name, bit=oct(bit), primary=primary, listed=listed), \
-                        self.group(path.stat().st_gid, primary, listed):
+                with self.subTest(path=path.name, bit=oct(bit), primary=primary, listed=listed, attributes=attributes), \
+                        self.group(path.stat().st_gid, primary, listed, attributes):
                     if trusted:
                         self.assertEqual(resolve_sources(self.root, ["muse"]), {"muse": dest})
                     else:

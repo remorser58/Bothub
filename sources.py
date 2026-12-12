@@ -3,6 +3,7 @@
 Callers run Python in isolated mode with a fresh, empty -X pycache_prefix.
 As with the launcher, the local account and its Git credential helper are trusted.
 """
+import errno
 import functools
 import grp
 import hashlib
@@ -40,17 +41,33 @@ def _alone(gid, uid):
     return listed <= {name} and primary <= {uid} and bool(listed or primary)
 
 
-def _trusted(st, directory=False):
+def _listed(where):
+    """Whether an access control list may name further writers of this path or descriptor.
+
+    With such a list the group bits are its mask, which also covers every user and group it names.
+    A system that cannot show the list counts as having one.
+    """
+    look = getattr(os, "listxattr", None)
+    if look is None:
+        return True
+    try:
+        names = look(where) if isinstance(where, int) else look(where, follow_symlinks=False)
+    except OSError as exc:
+        return exc.errno != errno.ENOTSUP  # a volume without extended attributes holds no list
+    return any("acl" in name.lower() for name in names)
+
+
+def _trusted(st, where, directory=False):
     kind = stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink == 1
     if (not kind or st.st_uid != os.getuid() or st.st_mode & 0o002
-            or st.st_mode & 0o020 and not _alone(st.st_gid, st.st_uid)):
+            or st.st_mode & 0o020 and (_listed(where) or not _alone(st.st_gid, st.st_uid))):
         raise SourceError("본인 소유의 원본 경로와 파일을 사용하고 그룹·기타 쓰기 권한을 제거하세요.")
 
 
 def _read(path):
-    _trusted(path.lstat())
+    _trusted(path.lstat(), path)
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
-        _trusted(os.fstat(f.fileno()))
+        _trusted(os.fstat(f.fileno()), f.fileno())
         data = f.read(2**21 + 1)
         if len(data) > 2**21:
             raise SourceError("소스 크기 제한을 넘었습니다. 고정 버전을 확인하세요.")
@@ -80,7 +97,7 @@ def _pins(providers):
 
 
 def _verify(root, pin):
-    _trusted(root.lstat(), directory=True)
+    _trusted(root.lstat(), root, directory=True)
     files = pin["files"]
     for path in root.iterdir():
         if (path.is_symlink() or path.is_dir() and path.name not in
@@ -127,12 +144,13 @@ def resolve_sources(parent: Path, providers: list[str], fetch: bool = False) -> 
     if (type(fetch) is not bool or not isinstance(providers, (list, tuple)) or not providers or
             any(not isinstance(n, str) or n not in REPOS for n in providers)):
         raise SourceError("duet 또는 muse를 선택하고 다운로드는 --fetch로 지정하세요.")
+    _alone.cache_clear()  # who is in a group is read once per resolution, never kept from an earlier one
     pins = _pins(providers)
     try:
         parent = Path(parent).expanduser().absolute()
         if fetch:
             parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _trusted(parent.lstat(), directory=True)
+        _trusted(parent.lstat(), parent, directory=True)
         parent = parent.resolve(strict=True)
         targets = {n: parent / REPOS[n] for n in providers}
         missing = []

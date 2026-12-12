@@ -102,6 +102,10 @@ def attention(data, now):
             items.append(("bad", f"{NAMES.get(name, name)} 경로가 멈춰 있습니다 ({route['paused']})."
                           + (f" 끝나지 않은 작업 {held}건이 기다립니다." if held else ""), hint(route["paused"])))
             continue
+        unnamed = [str(row.get("account")) for row in route.get("unnamed_holds", [])]
+        if unnamed:
+            items.append(("warn", f"{NAMES.get(name, name)} 경로의 설정에 없는 계정에 보류가 남아 있습니다 "
+                          f"({', '.join(unnamed)}).", hint("account_hold_unnamed")))
         for member in route.get("accounts", []):
             queued = whole(member.get("queued"))
             if member.get("paused") and queued:

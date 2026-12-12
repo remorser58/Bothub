@@ -1,33 +1,33 @@
 {
   "muse": {
     "repo": "Musemation",
-    "commit": "e2eda9d8d45d6975433e89d6d3cd688b873e716e",
+    "commit": "bbffd2c0bc846aa0ae6510da89a25f8a79bcfaf8",
     "files": {
       "chat.py": "41cbf52b35f8b863cea1c8c1cfc3d82fef04c4a531e135f2c3d91410a6e70baa",
       "client.py": "0b8faacbecbc48a143626c2621bc4a4972032aa621a03f7060b72203d4ade98c",
       "config.py": "3b3564d790fec30ead69943c53b1decd04ed8caa93e339d60a717b7e071e6236",
       "connect.py": "d5448beab986be1e7792238b83cfd4309b933610a77fbd97b95a9645d95121f8",
       "gadget.py": "a7a304cf72526f5b13debedce3f89bc94be526d1826416f5455c7da9c4eab15f",
-      "ledger.py": "ce3a4b00c7eee33341488684d123a2611ad1434a48330a3d1d33869e051527f1",
+      "ledger.py": "88a645c5140a1350f46b121662f2eb9550df57cd13e990c2902b43675d963d6e",
       "omp_profile.py": "ec336a59d09c39309604385fa24fcf9fb0fba4e1ba28d438442ca14c6ed2d6f9",
-      "server.py": "a6fb5c141d9cfd154ea5f97c67a0a84443114957ab43ef6c6e9fed26289fb97a",
+      "server.py": "174d1f00700604b8583d889c658cc903c65232840b5ba87022eefaca824f89f1",
       "worker.py": "e4e53eb20dd05e2bbe3ef79680d29fda43465558738a7728115560bf84fd1a2a",
-      "workspace.py": "bca7a49ac6512fc395785b2e733a9a5df6f6b83b8efa40fa98080e2dc5df2121"
+      "workspace.py": "97791f5d0dfa1c91c1083202c7861d38cccb2387c226c48e00530f5eb92f385d"
     }
   },
   "duet": {
     "repo": "Duetomation",
-    "commit": "7b991b8905fe74eeeed25952867bfd4bcb84538a",
+    "commit": "da2220463dca86961f30f904a54cb3ddd71db418",
     "files": {
       "chat.py": "41cbf52b35f8b863cea1c8c1cfc3d82fef04c4a531e135f2c3d91410a6e70baa",
       "client.py": "e476e79e4ca94bac40cae05e0e8cb0990723ab89829ea07f98392aff075fa5a9",
       "config.py": "f48be8f9a98c9b61d2b7dc94bd88db4f2730eacc83228aa1ed07fb1844ecd68b",
       "connect.py": "9cd51825f93bf84de851b9e49b865df41c427e411fef61f9fec0d9edf9bef449",
-      "ledger.py": "aed8530b871b57a390a0d639b5e02192343d3bfc9671e61a5b69103071a38525",
+      "ledger.py": "5bcac1106381c320ec2af5840c8749569a840c920a1146bbde220d2210d96aa9",
       "omp_profile.py": "ec336a59d09c39309604385fa24fcf9fb0fba4e1ba28d438442ca14c6ed2d6f9",
-      "server.py": "20e6e0f845a6f47a18f74dce7a85c6a0131e4acdf3ca689ce11628b2491f22c9",
+      "server.py": "909724c7d28894dbddddc19fc7186d368b261ba8b81244ccac8822688526ae10",
       "worker.py": "e4e53eb20dd05e2bbe3ef79680d29fda43465558738a7728115560bf84fd1a2a",
-      "workspace.py": "bca7a49ac6512fc395785b2e733a9a5df6f6b83b8efa40fa98080e2dc5df2121"
+      "workspace.py": "97791f5d0dfa1c91c1083202c7861d38cccb2387c226c48e00530f5eb92f385d"
     }
   }
 }

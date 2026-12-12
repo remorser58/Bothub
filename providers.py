@@ -486,9 +486,13 @@ class Providers:
                 if account is not None and pool is None:
                     pool, members = gemini_pool(cfg)
                     _require(account in members)
-                return _gemini(cfg, key, instruction, mark_sent, token=token, pool=pool)
-            _require(model == "dots")
-            return _dots_submit(cfg, key, instruction, mark_sent)
+                result = _gemini(cfg, key, instruction, mark_sent, token=token, pool=pool)
+            else:
+                _require(model == "dots")
+                result = _dots_submit(cfg, key, instruction, mark_sent)
+            # An answer that came before the send says so. The error code alone does not: a gateway
+            # can refuse the key at the check or at the send.
+            return result if sent else {**result, "unsent": True}
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError,
                 OverflowError, RecursionError, RuntimeError):
             if sent:
