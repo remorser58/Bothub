@@ -73,6 +73,8 @@ class ThreadTests(unittest.TestCase):
                          [("owner", "request", "첫 질문"), ("dots", "result", "answer from dots"),
                           ("muse", "note", "참고 메모")])
         self.assertEqual(context(shared)[0]["to"], "dots")
+        # A result names the request it answers. A note belongs to no job.
+        self.assertEqual([e.get("job") for e in context(shared)], [first["id"], first["id"], None])
         posts = self.hub.read("owner", self.room)["posts"]
         self.assertEqual([(p["seq"], p["author"], p["kind"]) for p in posts],
                          [(1, "owner", "request"), (2, "dots", "result"), (3, "muse", "note"),

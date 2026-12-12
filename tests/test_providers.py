@@ -38,7 +38,9 @@ class SocketFixture(socketserver.StreamRequestHandler):
             elif method == "agent.list":
                 result = {"agents": getattr(self.server,"agents",[self.server.agent])}
             elif method == "agent.status":
-                result = {"agent": self.server.agent, "recent_messages": self.server.history}
+                listed = getattr(self.server,"agents",[self.server.agent])
+                asked = next((a for a in listed if a["agent_id"]==req["params"]["agent_id"]),self.server.agent)
+                result = {"agent": asked, "recent_messages": self.server.history}
             elif method == "message.inbox":
                 result = {"messages": self.server.inbox}
             elif method == "message.send_read_only":
@@ -223,6 +225,17 @@ class DotTests(Fixtures):
         self.assertEqual(self.hub.calls[-1]["params"], {"agent_id": "worker-01", "include_read": True})
         self.assertEqual(sum(m["method"] == "message.send_read_only" for m in self.hub.calls), 1)
 
+    def test_two_different_results_for_one_request_are_ambiguous_whichever_came_last(self):
+        handle = self.submit()["handle"]
+        self.reply()
+        answer = self.hub.reply
+        poll = lambda: self.providers.poll("dots", JOB, handle)
+        # The newest reply is a result. An earlier result for the same request said something else.
+        self.hub.history = [answer, dict(answer, text="contradiction")]
+        self.assertEqual(poll(), {"state": "uncertain", "error": "dots_poll_unconfirmed"})
+        self.hub.history = [answer, dict(answer)]  # one result recorded twice is still one result
+        self.assertEqual(poll(), {"state": "completed", "output": "보고됨"})
+
     def test_correlated_answer_only(self):
         handle = self.submit()["handle"]
         for changes in ({"agent_id": "other"}, {"task": "other"}, {"re_id": "other"},
@@ -298,6 +311,21 @@ class DotTests(Fixtures):
         self.assertEqual(hub.get("owner",job["id"])["error"],"dots_not_active")
         self.assertEqual([row["paused"] for row in hub.status("owner")["dots"]["accounts"]],[None,"dots_not_active"])
         self.assertEqual(self.sends(),[])
+
+    def test_a_hold_on_a_member_survives_the_switch_to_that_worker_alone(self):
+        hub=self.pooled()
+        hub.control("dots",True,account="alpha")
+        # The pool is taken out. The route now names alpha's own worker and no account.
+        alone={"dots":{"enabled":True,"socket":str(self.path),"project":"project-a","agent":"worker-01","dot":"first"}}
+        hub=Hub(hub.path,Routes(alone))
+        hub.recover()
+        self.assertEqual(hub.status("owner")["dots"]["unnamed_holds"],[{"account":"alpha","paused":"manual"}])
+        with self.assertRaisesRegex(Problem,"account_hold_unnamed"):
+            hub.submit("owner","one",{"model":"dots","prompt":"one"})
+        hub.control("dots",False,account="alpha")
+        hub.submit("owner","one",{"model":"dots","prompt":"one"})
+        hub.step("dots")
+        self.assertEqual(self.sends(),["worker-01"])
 
     def test_a_changed_route_default_leaves_a_member_that_overrides_it_bound(self):
         hub=self.pooled()

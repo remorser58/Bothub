@@ -175,7 +175,8 @@ class Handler(BaseHTTPRequestHandler):
             sock.settimeout(wait)
 
     def hold(self, user, key, job, extra):
-        """Keep one keyless stream open until its job ends. False when no hold is free."""
+        """Keep one stream open until its job ends. False when no hold is free.
+        `key` is the key the hub made for a keyless request, or None for the client's own."""
         hub = self.server.store
         if not self.server.holds.acquire(blocking=False):
             return False
@@ -194,7 +195,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b": waiting\n")
                 job = hub.get(user, job["id"], self.server.keepalive)
             done = job["state"] == "completed"
-            tell = not done and job["state"] in FINAL and not self.gone()
+            tell = key is not None and not done and job["state"] in FINAL and not self.gone()
             self.wfile.write(chat.completion(job, True) if done else chat.stream_error(failure(job)[1]))
             self.finished = True
             if tell:
@@ -316,7 +317,8 @@ class Handler(BaseHTTPRequestHandler):
                 key=hub.auto_key(user,request)
             job,_=hub.submit(user,key or "",request)
             more={"X-Job-Id":job["id"],"Location":"/v1/jobs/"+job["id"]}
-            if keyless and stream and job["state"] not in FINAL and self.hold(user,key,job,more):
+            # A client that asked for a stream gets one, whether it sent a key or not.
+            if stream and job["state"] not in FINAL and self.hold(user,key if keyless else None,job,more):
                 return
             job=hub.get(user,job["id"],self.server.chat_wait)
             if job["state"]=="completed":

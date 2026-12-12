@@ -380,6 +380,31 @@ class KeylessChat(unittest.TestCase):
         self.assertEqual(replay.getheader("X-Job-Id"), response.getheader("X-Job-Id"))
         self.assertEqual(self.frames(replay.read()), frames)
 
+    def test_a_stream_is_held_for_a_client_that_sent_its_own_key(self):
+        self.srv.keyless = False  # a key was sent: the flag for keyless clients plays no part
+        response = self.open({**self.chat, "stream": True}, **{"Idempotency-Key": "own-key-1"})
+        self.assertEqual((response.status, response.getheader("Content-Length")), (200, None))
+        self.assertTrue(response.getheader("Content-Type").startswith("text/event-stream"))
+        self.assertEqual(response.fp.readline(), b": waiting\n")
+        self.hub.step("muse")
+        frames = self.frames(response.read())
+        self.assertEqual([f["choices"][0]["delta"].get("content") for f in frames],
+                         [None, "answer from muse", None])
+        # A failure inside such a stream is an event too, and starts no window of a keyless request.
+        self.hub.routes.reply = lambda row: {"state": "failed", "error": "provider_preflight"}
+        other = {**self.chat, "messages": [{"role": "user", "content": "다른 질문"}], "stream": True}
+        with patch.object(self.hub, "told") as told:
+            failed = self.open(other, **{"Idempotency-Key": "own-key-2"})
+            self.assertEqual(failed.fp.readline(), b": waiting\n")
+            self.hub.step("muse")
+            self.assertEqual(self.frames(failed.read())[-1]["error"]["code"], "provider_preflight")
+        told.assert_not_called()
+        # Without stream the client's own key still gets the job to poll while it is unfinished.
+        self.hub.routes.reply = lambda row: {"state": "completed", "output": "late"}
+        third = {**self.chat, "messages": [{"role": "user", "content": "세 번째"}]}
+        _, waiting = self.post(third, 202, **{"Idempotency-Key": "own-key-3"})
+        self.assertEqual(waiting["state"], "queued")
+
     def test_a_held_stream_reports_the_failure_and_the_next_request_starts_again(self):
         self.hub.routes.reply = lambda row: {"state": "quota_exhausted", "error": "quota_exhausted"}
         response = self.open({**self.chat, "stream": True})
