@@ -97,15 +97,19 @@ def attention(data, now):
     """What the owner should look at, most pressing first: (kind, title, detail)."""
     items = []
     for name, route in data["status"].items():
+        unnamed = [str(row.get("account")) for row in route.get("unnamed_holds", [])]
+        if unnamed:
+            # Shown beside a pause of the route as well: lifting the pause does not lift these.
+            blocked = not route.get("accounts")
+            items.append(("bad" if blocked else "warn",
+                          f"{NAMES.get(name, name)} 경로의 설정에 없는 계정에 보류가 남아 있습니다 "
+                          f"({', '.join(unnamed)})." + (" 이 경로는 새 작업을 받지 않습니다." if blocked else ""),
+                          hint("account_hold_unnamed")))
         if route.get("paused"):
             held = whole(route.get("queued")) + whole(route.get("in_flight"))
             items.append(("bad", f"{NAMES.get(name, name)} 경로가 멈춰 있습니다 ({route['paused']})."
                           + (f" 끝나지 않은 작업 {held}건이 기다립니다." if held else ""), hint(route["paused"])))
             continue
-        unnamed = [str(row.get("account")) for row in route.get("unnamed_holds", [])]
-        if unnamed:
-            items.append(("warn", f"{NAMES.get(name, name)} 경로의 설정에 없는 계정에 보류가 남아 있습니다 "
-                          f"({', '.join(unnamed)}).", hint("account_hold_unnamed")))
         for member in route.get("accounts", []):
             queued = whole(member.get("queued"))
             if member.get("paused") and queued:
@@ -148,6 +152,9 @@ def routes(status):
             state, label = "idle", "꺼짐"
         elif route.get("paused"):
             state, label = "bad", "멈춤"
+        elif route.get("unnamed_holds") and not members:
+            # The route names no account while a hold on a former one remains: it takes no new job.
+            state, label = "bad", "보류 남음"
         elif held:
             state, label = ("bad", "전체 보류") if held == len(members) else ("warn", "일부 보류")
         else:

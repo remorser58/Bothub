@@ -399,9 +399,15 @@ class FrontEnds(unittest.TestCase):
             refused=self.http("/v1/jobs",{"model":"muse","prompt":"확인"},key="unnamed",status=409)["error"]
             self.assertEqual((refused["code"],refused["message"]),
                              ("account_hold_unnamed",core.HINTS["account_hold_unnamed"]))
-            todo=self.cli("page").split('<h2 id="attention">')[1].split('<h2 id="routes">')[0]
-            self.assertIn("설정에 없는 계정에 보류가 남아 있습니다 (red)",todo)
+            def todo():
+                return self.cli("page").split('<h2 id="attention">')[1].split('<h2 id="routes">')[0]
+            self.assertIn("설정에 없는 계정에 보류가 남아 있습니다 (red)",todo())
+            self.assertIn("보류 남음",self.cli("page"))  # the route's card does not read as usable
+            self.cli("pause","muse")
+            self.assertIn("설정에 없는 계정에 보류가 남아 있습니다 (red)",todo())  # beside the route's own pause
+            self.cli("resume","muse")
             self.cli("resume","muse","--account","red")
+            self.assertNotIn("보류 남음",self.cli("page"))
             self.assertNotIn("unnamed_holds",json.loads(self.cli("status"))["muse"])
             self.assertEqual(self.http("/v1/jobs",{"model":"muse","prompt":"확인"},key="unnamed",status=201)["state"],
                              "queued")

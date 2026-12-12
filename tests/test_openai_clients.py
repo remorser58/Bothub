@@ -438,6 +438,9 @@ class KeylessChat(unittest.TestCase):
         response, body = self.post({**self.chat, "stream": True}, 504)
         self.assertEqual((response.getheader("Content-Type"), body["error"]["code"]),
                          ("application/json", "still_running"))
+        # A stream client that sent its own key is told the same, not handed a job to poll.
+        keyed, body = self.post({**self.chat, "stream": True}, 504, **{"Idempotency-Key": "own-key"})
+        self.assertEqual((keyed.getheader("X-Should-Retry"), body["error"]["code"]), ("true", "still_running"))
 
     def test_without_a_free_hold_an_answer_inside_the_wait_is_still_a_stream(self):
         class Taken(threading.BoundedSemaphore):

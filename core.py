@@ -1504,9 +1504,11 @@ class Hub:
         late=None
         with self.tx() as db:
             now=int(time.time())
-            if refused and db.execute("SELECT 1 FROM holds WHERE model=?",(model,)).fetchone():
+            if refused and db.execute("SELECT 1 FROM holds WHERE model=? AND reason='login_required'",
+                                      (model,)).fetchone():
                 # Another member's dispatcher met the same refusal first, ended its job and holds the
                 # route. This job was not sent either: it waits in the queue like the ones never claimed.
+                # Any other hold, such as the owner's pause, does not record the refusal: this job does.
                 db.execute("UPDATE jobs SET state='queued',sent_at=NULL,prompt=? WHERE id=? AND state='sending'",
                            (row["prompt"],row["id"]))
                 return False

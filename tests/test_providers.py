@@ -225,16 +225,13 @@ class DotTests(Fixtures):
         self.assertEqual(self.hub.calls[-1]["params"], {"agent_id": "worker-01", "include_read": True})
         self.assertEqual(sum(m["method"] == "message.send_read_only" for m in self.hub.calls), 1)
 
-    def test_two_different_results_for_one_request_are_ambiguous_whichever_came_last(self):
+    def test_a_result_is_taken_without_reading_the_agents_other_messages(self):
         handle = self.submit()["handle"]
         self.reply()
-        answer = self.hub.reply
-        poll = lambda: self.providers.poll("dots", JOB, handle)
-        # The newest reply is a result. An earlier result for the same request said something else.
-        self.hub.history = [answer, dict(answer, text="contradiction")]
-        self.assertEqual(poll(), {"state": "uncertain", "error": "dots_poll_unconfirmed"})
-        self.hub.history = [answer, dict(answer)]  # one result recorded twice is still one result
-        self.assertEqual(poll(), {"state": "completed", "output": "보고됨"})
+        # The history holds every recent message of the agent, of any size. A result needs none of it.
+        self.hub.history = [dict(self.hub.reply, re_id="another-request", text="x" * 70000)] * 20
+        self.assertEqual(self.providers.poll("dots", JOB, handle), {"state": "completed", "output": "보고됨"})
+        self.assertEqual([m["method"] for m in self.hub.calls if m["method"] != "hello"][-1], "message.await")
 
     def test_correlated_answer_only(self):
         handle = self.submit()["handle"]
@@ -684,6 +681,29 @@ class GeminiTests(Fixtures):
         hub,ended=self.refused_after_another("completion")
         self.assertEqual([(job["state"],job["error"]) for job in ended],[("login_required","gemini_gateway_auth")]*2)
         self.assertEqual(sum(m=="POST" for m,_,_,_ in self.api.calls),1)
+
+    def test_a_refusal_met_while_the_owner_paused_the_route_is_recorded(self):
+        hub=self.pooled_hub()
+        job,_=hub.submit("owner","one",{"model":"gemini","prompt":"turn"})
+        asked,answer=threading.Event(),threading.Event()
+        def refuse(_headers):
+            asked.set()
+            answer.wait(5)
+            return 401,{},{"error":{"code":"invalid_api_key"}}
+        self.api.preflight=refuse
+        with ThreadPoolExecutor(1) as only:
+            waiting=only.submit(hub.step,"gemini",job["account"])
+            try:
+                self.assertTrue(asked.wait(5))
+                hub.control("gemini",True)  # the owner pauses while the gateway is still answering
+            finally:
+                answer.set()
+            self.assertTrue(waiting.result(5))
+        # The pause is no record of the refused key. The job ends with it, and the route names it.
+        ended=hub.get("owner",job["id"])
+        self.assertEqual((ended["state"],ended["error"]),("login_required","gemini_gateway_auth"))
+        self.assertEqual(hub.status("owner")["gemini"]["paused"],"login_required")
+        self.assertFalse(any(m=="POST" for m,_,_,_ in self.api.calls))
 
     def test_a_member_in_gateway_cooldown_gets_no_new_job(self):
         hub=self.pooled_hub()

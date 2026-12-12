@@ -323,7 +323,9 @@ class Handler(BaseHTTPRequestHandler):
             job=hub.get(user,job["id"],self.server.chat_wait)
             if job["state"]=="completed":
                 return self.send(200,chat.completion(job,stream),more)
-            if job["state"] not in FINAL and not keyless:
+            if job["state"] not in FINAL and not keyless and not stream:
+                # A job to poll is the answer for a keyed request without stream only. A stream
+                # that found no free hold gets still_running, like a keyless one.
                 return self.send(202,job,more)
             status,body=failure(job)
             if status==504:

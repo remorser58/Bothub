@@ -437,9 +437,6 @@ def _dots_poll(config, key, handle):
             if message is None:
                 return pending
             _require(message.get("project") == project)
-        else:
-            # Two different results for one request are ambiguous, whichever kind came last.
-            _prior_terminal(call, agent, mid)
     _require(message.get("task") == key)
     kind = message.get("kind")
     if kind in ("question", "block", "exec_interrupted"):
