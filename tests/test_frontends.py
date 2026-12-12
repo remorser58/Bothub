@@ -386,12 +386,23 @@ class FrontEnds(unittest.TestCase):
         self.cli("pause","gemini","--account",external_id)
         self.assertEqual(self.http("/v1/quota")["gemini"]["accounts"][0]["paused"],"manual")
         self.cli("resume","gemini","--account",external_id)
-        # The pool is taken out of the configuration while one of its members is still paused.
+        # A paused member leaves the pool. The route still names blue and takes jobs: the page says
+        # how to lift the hold, not that a request was refused.
         self.cli("pause","muse","--account","red")
+        refusal=page.text(core.HINTS["account_hold_unnamed"])
+        settings["muse"]["accounts"]=["blue"]
+        config_path.write_text(json.dumps(settings))
+        self.hub,_,_=bothub.load(self.home)
+        self.o.store=self.p.store=self.hub
+        shown=self.cli("page")
+        self.assertIn("설정에 없는 계정에 보류가 남아 있습니다 (red)",shown)
+        self.assertNotIn(refusal,shown)
+        # The pool is taken out of the configuration while that hold remains.
         del settings["muse"]["accounts"]
         config_path.write_text(json.dumps(settings))
         self.hub,_,_=bothub.load(self.home)
         self.o.store=self.p.store=self.hub
+        self.assertIn(refusal,self.cli("page"))
         route=json.loads(self.cli("status"))["muse"]
         self.assertEqual((route["unnamed_holds"],"accounts" in route),([{"account":"red","paused":"manual"}],False))
         self.assertNotIn("unnamed_holds",json.loads(self.cli("--as-peer","dots","status"))["muse"])

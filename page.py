@@ -101,10 +101,12 @@ def attention(data, now):
         if unnamed:
             # Shown beside a pause of the route as well: lifting the pause does not lift these.
             blocked = not route.get("accounts")
+            # A route that still names accounts takes jobs: the hint of a refused request would be wrong there.
             items.append(("bad" if blocked else "warn",
                           f"{NAMES.get(name, name)} 경로의 설정에 없는 계정에 보류가 남아 있습니다 "
                           f"({', '.join(unnamed)})." + (" 이 경로는 새 작업을 받지 않습니다." if blocked else ""),
-                          hint("account_hold_unnamed")))
+                          hint("account_hold_unnamed") if blocked
+                          else f"python3 -B bothub.py resume {name} --account <계정>"))
         if route.get("paused"):
             held = whole(route.get("queued")) + whole(route.get("in_flight"))
             items.append(("bad", f"{NAMES.get(name, name)} 경로가 멈춰 있습니다 ({route['paused']})."
