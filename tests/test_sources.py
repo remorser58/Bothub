@@ -114,12 +114,41 @@ class Sources(unittest.TestCase):
 
     def test_extra_modules_block_the_checkout(self):
         dest = self.make("Musemation")
-        for name in ["extra.py", "server.pyc", "os.so", "ssl"]:
+        for name in ["extra.py", "server.pyc", "os.so", "ssl", "browser_driver.mjs", "extra.mjs"]:
             path = dest / name
             path.mkdir() if name == "ssl" else path.touch()
             with self.assertRaises(SourceError):
                 resolve_sources(self.root, ["muse"])
             path.rmdir() if path.is_dir() else path.unlink()
+
+    def test_browser_checkout_requires_exact_driver_and_release_tool(self) -> None:
+        dest = self.make("Duetomation")
+        tools = dest / "tools"
+        tools.mkdir()
+        files = self.pins["duet"]["files"]
+        for name in ("browser_driver.mjs", "tools/build_release.py"):
+            data = name.encode()
+            (dest / name).write_bytes(data)
+            files[name] = hashlib.sha256(data).hexdigest()
+        self.manifest.write_text(json.dumps(self.pins))
+        self.assertEqual(resolve_sources(self.root, ["duet"]), {"duet": dest})
+        for name in ("browser_driver.mjs", "tools/build_release.py"):
+            with self.subTest(name=name):
+                (dest / name).write_bytes(b"changed")
+                with self.assertRaisesRegex(SourceError, name):
+                    resolve_sources(self.root, ["duet"])
+                (dest / name).write_bytes(name.encode())
+        unexpected = tools / "__init__.py"
+        unexpected.touch()
+        with self.assertRaises(SourceError):
+            resolve_sources(self.root, ["duet"])
+        unexpected.unlink()
+        real = self.root / "external-tools"
+        tools.rename(real)
+        tools.symlink_to(real, target_is_directory=True)
+        with self.assertRaises(SourceError):
+            resolve_sources(self.root, ["duet"])
+        self.git.assert_not_called()
 
     @contextlib.contextmanager
     def group(self, gid, primary, listed, attributes):

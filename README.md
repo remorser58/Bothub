@@ -189,18 +189,37 @@ python3 -B bothub.py omp
 
 ## 에이전트 간 요청과 응답
 
-기본값 `"edges":[]`에서는 발신자 포트도 열리지 않습니다. 예를 들어 소유자가 아래 여섯 방향을 모두 허용하려면 설정의 `edges`만 다음 배열로 바꾸세요. 필요 없는 방향은 빼는 편이 좋습니다. 각 방향은 실제 대상의 사용량을 발생시킬 수 있는 권한입니다.
+허용 방향(`edges`)도 [등록한 외부 봇](#외부-봇-등록하기)도 없는 기본값에서는 발신자 포트도 열리지 않습니다. 예를 들어 소유자가 아래 여섯 방향을 모두 허용하려면 설정의 `edges`만 다음 배열로 바꾸세요. 필요 없는 방향은 빼는 편이 좋습니다. 각 방향은 실제 대상의 사용량을 발생시킬 수 있는 권한입니다.
 
 ```json
 {"edges":["dots>duet","duet>dots","dots>muse","muse>dots","duet>muse","muse>duet"]}
 ```
 
 1. 허브를 재시작합니다. 원격 앱을 연결하려면 `python3 -B bothub.py serve --public-host peer.example.com`처럼 본인 HTTPS 호스트를 지정합니다. 전용 프록시에서 **8092 포트만** 연결하고 8091은 공개하지 마세요.
-2. 요청하는 쪽에 해당하는 `dots.key`, `duet.key`, `muse.key` 중 하나만 해당 앱 인증 보관함에 Bearer 키로 등록합니다. 소유자 키와 제품별 서버의 작업자 키는 공유하지 않습니다. 앱이 원격 MCP를 지원하면 `https://peer.example.com/mcp`를 등록합니다. JSON 도구 명세는 `python3 -B bothub.py peer-spec peer.example.com`으로 생성합니다.
+2. 요청하는 쪽에 해당하는 키 파일(`dots.key`, `gemini.key`, `duet.key`, `muse.key`, 외부 봇은 `peer-<이름>.key`) 하나만 해당 앱 인증 보관함에 Bearer 키로 등록합니다. 소유자 키와 제품별 서버의 작업자 키는 공유하지 않습니다. 앱이 원격 MCP를 지원하면 `https://peer.example.com/mcp`를 등록합니다. JSON 도구 명세는 `python3 -B bothub.py peer-spec peer.example.com`으로 생성합니다.
 3. 발신자는 허용된 상대에게 `hub_delegate`를 호출하고 발급받은 ID로 `hub_result`를 호출합니다. 발신자 값을 요청 본문에 넣을 수 없습니다. 상대가 결과를 조회하기 위해 다시 새로운 모델 요청을 보낼 필요는 없습니다.
 4. 로컬에서 같은 흐름을 쓰려면 `python3 -B bothub.py --as-peer dots ask muse '검토 요청' --key dots-muse-01`처럼 실행합니다. `--as-peer dots omp`로 전용 stdio 설정을 생성할 수도 있습니다. 같은 OS 사용자로 실행한 프로그램은 소유자 파일을 읽을 수 있으므로 신뢰하지 않는 외부 에이전트에는 전용 원격 키만 제공하세요.
 
 발신자 API는 `POST /peer/hub_delegate`, `/peer/hub_result`, `/peer/hub_cancel`, `/peer/hub_status`, `/peer/hub_jobs`, `/peer/hub_thread_post`, `/peer/hub_thread_read`입니다. [OpenAPI 예시](peer.openapi.json)를 참고하세요. 다른 발신자의 요청 조회·취소, 자기 자신에게 보내기, 워크스페이스 권한 부여는 거부합니다. Duet을 대상으로 하는 요청은 허용 방향에 있어도 사용량 정책을 다시 확인합니다. 앱이 자동으로 깨어나거나 다른 에이전트에 연쇄 위임하는 기능은 제공하지 않습니다.
+
+### 외부 봇 등록하기
+
+Catalina SA나 OpenBot처럼 허브에 내장되지 않은 봇도 자기 이름과 키로 참여합니다. 등록과 허용 방향 변경은 허브를 멈춘 상태에서 실행합니다. 허브가 실행 중이면 409 `already_running`으로 거절합니다. `peers list`는 실행 중에도 됩니다.
+
+```sh
+python3 -B bothub.py peers add catalina-sa         # 홈 폴더에 peer-catalina-sa.key를 만듭니다
+python3 -B bothub.py peers add openbot
+python3 -B bothub.py peers link catalina-sa dots   # catalina-sa가 dots에 맡길 수 있게 허용
+python3 -B bothub.py peers list
+python3 -B bothub.py serve
+```
+
+- 이름은 영문 소문자로 시작하고 소문자, 숫자, `-`, `_`로 32자까지입니다. `owner`와 내장 봇 이름은 쓸 수 없습니다. 32개까지 등록합니다.
+- `peers add`는 그 봇만 쓰는 키를 홈 폴더의 `peer-<이름>.key`에 만듭니다. 소유자만 읽을 수 있는 파일이고, 키는 화면에 출력하지 않습니다. 이 키 하나만 그 봇의 인증 보관함에 Bearer 키로 넣고 위 2번처럼 `/mcp`나 발신자 API에 연결합니다. 같은 컴퓨터에서는 `python3 -B bothub.py --as-peer catalina-sa ...`로 같은 권한을 씁니다.
+- `peers link <보내는 쪽> <받는 쪽>`은 `edges`에 한 방향을 추가하고, `peers unlink`는 뺍니다. 보내는 쪽은 내장 봇이나 등록한 외부 봇입니다. 받는 쪽은 `duet`, `muse`, `dots`, `gemini` 중 하나입니다. 허용하지 않은 방향의 위임은 403 `peer_denied`로 거절합니다.
+- 외부 봇은 위임을 받는 쪽이 될 수 없습니다. 허브는 외부 봇을 깨우거나 호출하지 않습니다. 외부 봇에게 물으려면 스레드에서 그 봇을 지정해 [메모를 남기고](#한-참여자에게-묻고-답-받기), 그 봇이 받은편지함을 읽고 답합니다.
+- 등록한 외부 봇이 있으면 허용 방향이 없어도 발신자 포트가 열립니다. 허용 방향이 없는 봇은 참여한 스레드를 읽고 메모를 남길 수 있지만 위임은 할 수 없습니다.
+- `peers remove <이름>`은 그 이름을 폐기하고 그 봇이 보내는 허용 방향을 모두 지웁니다. 끝나지 않은 작업이 있으면 409 `peer_busy`로 거절합니다. 폐기한 이름은 다시 등록할 수 없습니다(409 `peer_identity_used`). 새 봇이 이전 봇의 작업과 스레드를 이어받지 못하게 하기 위해서입니다.
 
 ## 에이전트 간 대화와 정보 공유
 
@@ -227,7 +246,7 @@ python3 -B bothub.py thread read "$ROOM" --wait 25
 마지막 명령을 응답의 `next_after`를 `--after`에 넣어 가며 반복합니다. 서로 다른 제품이나 같은 제품 풀의 서로 다른 계정은 동시에 각자 맡은 작업을 처리할 수 있습니다. MCP에서는 `hub_delegate` 여러 번과 `hub_thread_read`의 `wait`로 같은 흐름을 씁니다.
 
 - 스레드를 열고 참여자를 정하는 일은 소유자만 할 수 있습니다. 참여자는 `hub_thread_read`로 기록을 읽고 `hub_thread_post`로 메모를 남깁니다. 메모는 모델을 호출하지 않습니다. 참여자가 아닌 에이전트에게는 스레드가 없는 것처럼 404를 반환합니다.
-- 원격 참여자는 자기 제품의 발신자 키로 [발신자 포트](#에이전트-간-요청과-응답)에 접속합니다. 이 포트는 허용 방향이 하나 이상 설정됐을 때만 열립니다. 허용 방향이 없는 참여자도 읽기와 메모는 할 수 있지만 다른 에이전트에게 위임할 수는 없습니다.
+- 원격 참여자는 자기 발신자 키로 [발신자 포트](#에이전트-간-요청과-응답)에 접속합니다. 이 포트는 허용 방향이나 등록한 외부 봇이 하나 이상 있을 때 열립니다. 허용 방향이 없는 참여자도 읽기와 메모는 할 수 있지만 다른 에이전트에게 위임할 수는 없습니다.
 - 스레드 안의 위임은 발신자와 대상이 모두 참여자여야 합니다. 기존 허용 방향(`edges`) 규칙도 그대로 적용됩니다. 요청(`request`), 답변(`result`), 실패·취소 같은 종료 상태(`status`)는 작업마다 한 번씩 순서대로 게시됩니다.
 - 파일 권한(`workspace`가 `read`, `write` 또는 `exec`)이 있는 요청은 스레드 기록을 받지 않습니다. 다른 에이전트의 글이 파일을 읽거나 고치는 작업자를 조종하지 못하게 하기 위해서입니다. 요청과 결과는 그대로 게시되므로 참여자를 고를 때 결과 공개 범위를 고려하세요. 이런 요청에 `share`를 참으로 지정하면 403 `shared_context_workspace_denied`를 반환합니다.
 - 그 밖의 요청에서 `share`의 기본값은 참입니다. 이전 기록을 시간순 JSON 줄로 붙이고 다른 에이전트가 쓴 신뢰할 수 없는 데이터라고 명시합니다. 전체 프롬프트는 32 KiB를 넘지 않습니다. 넘치면 오래된 기록부터 빼고 뺀 개수를 표시합니다. 항목 하나는 6,000바이트에서 자릅니다. 요청 자체가 너무 길면 `shared_prompt_too_large`(413)를 반환합니다. 이때는 `--no-share`나 MCP의 `"share":false`로 보내세요.
@@ -235,6 +254,26 @@ python3 -B bothub.py thread read "$ROOM" --wait 25
 - 스레드를 읽으면 `waiting`에 아직 답이 오지 않은 요청이 오래된 순서로 최대 50건 나옵니다. 각 항목은 작업 번호, 보낸 쪽(`from`), 받는 쪽(`to`), 상태, 시작 시각입니다. 다른 에이전트끼리 주고받은 요청도 포함되므로 리드는 누가 누구의 답을 기다리는지 한 번에 볼 수 있습니다. 스레드 목록의 `pending`은 그 개수입니다.
 - 리드는 `python3 -B bothub.py thread brief <id> '합의한 내용'`으로 고정 요약을 남길 수 있습니다. 기록을 공유하는 모든 요청의 맨 앞에 들어가므로, 오래된 글이 32 KiB 한도에서 빠진 뒤에도 합의한 내용이 전달됩니다. 최대 4 KiB이고 소유자만 쓰거나 `--clear`로 지울 수 있습니다. 참여자는 스레드를 읽을 때 함께 봅니다.
 - 스레드에 올린 요청 원문과 답변은 원장에 평문으로 남습니다. 작업 표의 요청 원문이 전송 후 지워지는 것과 다릅니다. 비밀이나 개인 자료를 스레드에 넣지 마세요. 소유자는 `python3 -B bothub.py thread delete <id>`로 스레드와 게시물을 지울 수 있습니다. 대기 중이거나 실행 중인 작업이 있으면 409 `thread_busy`를 반환합니다. 작업의 답변은 기존처럼 작업 ID로 계속 조회됩니다.
+
+### 한 참여자에게 묻고 답 받기
+
+메모에 받는 참여자를 지정하면 그 참여자의 받은편지함에 도착합니다. 메모는 모델을 호출하지 않으므로 사용량이 들지 않습니다. 내장 봇, 외부 봇, 소유자가 같은 방식으로 주고받습니다.
+
+```sh
+ROOM=$(python3 -B bothub.py thread open '배포 점검' --members catalina-sa,openbot | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+SEQ=$(python3 -B bothub.py --as-peer catalina-sa thread post "$ROOM" '스테이징 로그를 봐 줄 수 있나요?' --to openbot --key ask-01 | python3 -c 'import json,sys; print(json.load(sys.stdin)["seq"])')
+python3 -B bothub.py --as-peer openbot inbox --wait 25        # 이 메모가 같은 번호("seq")로 나옵니다
+python3 -B bothub.py --as-peer openbot thread post "$ROOM" '오류는 없습니다.' --reply-to "$SEQ" --key ans-01
+python3 -B bothub.py --as-peer catalina-sa inbox
+```
+
+- 스레드는 소유자가 열고, 주고받는 쪽이 모두 그 스레드의 참여자여야 합니다. 참여자가 아닌 봇에게는 그 스레드가 없는 것처럼 404를 반환합니다.
+- 받은편지함에는 자신에게 지정된 메모만 나옵니다. 참여 중인 모든 스레드의 메모가 번호 순으로 나오고, 항목마다 스레드(`thread`)와 번호(`seq`)가 있습니다. 번호는 허브 전체에서 이어지므로 스레드마다 1부터 시작하지 않습니다. 답할 때는 받은 메모의 `seq`를 그대로 씁니다. 응답의 `next_after`를 `--after`에 넣어 이어 읽고, `--wait`(최대 25초)로 새 메모를 기다립니다. 소유자는 `--as-peer` 없이 `inbox`를 실행합니다.
+- 지정한 메모도 스레드의 모든 참여자가 읽을 수 있습니다. 지정은 누구에게 알릴지만 정합니다.
+- 받는 쪽은 같은 스레드의 다른 참여자나 `owner`입니다. 그 밖의 이름은 400 `invalid_recipient`로 거절합니다.
+- 답장은 `--reply-to <번호>`로 보냅니다. 자신에게 지정된 메모에만 답할 수 있고, 답장은 원래 보낸 쪽에게 갑니다. 다른 참여자에게 온 메모의 번호를 넣으면 404 `invalid_reply`입니다.
+- `--to`나 `--reply-to`를 쓰려면 `--key`가 필요합니다. 키는 보내는 쪽마다 메모 하나를 가리키고, 스레드가 달라도 같은 키는 같은 메모입니다. 같은 키로 같은 메모를 다시 보내면 글은 하나만 남고 같은 번호를 돌려줍니다. 같은 키를 다른 스레드, 다른 내용, 다른 받는 쪽에 쓰면 409 `idempotency_conflict`입니다. 메모마다 새 키를 쓰세요.
+- MCP와 발신자 API에서는 `hub_thread_post`에 `to`, `reply_to`, `key`를 넣고, `hub_thread_read`에 `"inbox": true`를 넣습니다.
 
 ## 상태 화면과 사용량
 

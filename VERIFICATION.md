@@ -203,3 +203,23 @@ python3 -B -m unittest discover -s tests -v
 ```
 
 Dotomation이 다른 경로에 있으면 `BOTHUB_TEST_SUBDOTS`에 고정 버전의 로컬 파일을 지정하세요. 해당 소스는 이 저장소에 복제하지 않았습니다.
+
+측정과 실제 계정 확인은 테스트와 따로 실행합니다. 아래 앞의 두 명령은 모델도 계정도 쓰지 않습니다. `live_pool.py`는 `--send`를 붙였을 때만 계정마다 짧은 요청 한 건을 보냅니다.
+
+```sh
+python3 -B benchmarks/overhead.py --jobs 40      # 위임 1건에 허브와 형제 서버가 더하는 지연
+python3 -B benchmarks/conversations.py           # 스레드 80개, 게시물 4만 건, 32계정 풀에서 소유자 조회 두 가지의 중앙값(ms)
+python3 -B benchmarks/live_pool.py --model duet --accounts default team           # 준비 상태만 확인
+python3 -B benchmarks/live_pool.py --model duet --accounts default team --send    # 계정마다 한 건을 동시에 전송
+```
+
+`live_pool.py`는 실행 중인 Duet2api나 Muse2api의 브라우저 풀을 소유자 포트로 확인하고 결과를 JSON 한 줄로 출력합니다. `error`가 있으면 종료 코드 1로 끝납니다. `status`는 네 가지입니다.
+
+- `ready`: `--send` 없이 실행했고 선택한 계정이 모두 준비돼 있습니다. 보낸 것은 없습니다.
+- `refused`: 보내기 전에 멈췄습니다. 보낸 것은 없고 `error`에 사유(`login_required`, `browser_window_hidden`, `paused`, `not_ready`, `transport_unavailable` 등)가 있습니다.
+- `send_unconfirmed`: 전송을 시작한 뒤에 멈췄습니다. 요청이 이미 제공자에 전달돼 사용량을 썼을 수 있습니다. `error`는 멈춘 곳(`submission_unconfirmed`, `timeout`, `incorrect_output`, `reply_unverified`, `overlap_unverified` 등)입니다. `--send`를 다시 실행하기 전에 그 제품 서버에서 끝나지 않았거나 `uncertain`인 작업과 멈춘 경로가 있는지 확인하세요.
+- `verified`: 계정마다 자기 요청의 답만 받았습니다(`verified_replies`). 계정이 둘 이상이면 요청들이 겹쳐 실행된 것도 확인했다는 뜻입니다(`overlap`이 `observed`). 계정이 하나면 `overlap`은 `not_applicable`입니다.
+
+창이 화면에 보이지 않는 Muse 프로필(`browser_window_hidden`)은 준비 확인에서는 `refused`로 나오지만 `--send`는 그대로 진행합니다. 서버가 작업을 받으면 그 창을 보이게 하기 때문입니다. 창이 끝까지 보이지 않아 작업이 시작되지 못하면 `send_unconfirmed`와 함께 `error`가 `browser_window_hidden`으로 나옵니다. Duet은 창이 보이지 않으면 계정을 확인하지 못하므로 보내기 전에 `refused`로 멈춥니다.
+
+`distinct_accounts`는 선택한 프로필들이 서로 다른 제공자 계정인지를 따로 알려 줍니다. Duet은 모든 프로필이 계정을 구분할 값을 알려 주고 실행이 끝까지 갔을 때 `verified`, 두 프로필이 같은 계정이면 `duplicate`입니다. 그 값을 알려 주지 않는 프로필이 있거나 실행이 중간에 멈추면 `unverified`로 남습니다. Muse는 계정을 구분할 값을 주지 않아 늘 `unverified`입니다. 계정을 하나만 고르면 `not_applicable`입니다.

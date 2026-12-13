@@ -38,6 +38,22 @@
 - Muse의 Linux 기기 경로에는 `default`만 있습니다. Duet의 기존 사용 승인과 승인 번호 검사는 풀의 작업에도 적용됩니다. `doctor`는 계정 등록과 상태를 읽기만 합니다.
 - Dots 작업자는 각자의 agent·dot·project 등록값과 일치해야 합니다. 같은 프로젝트나 소켓을 쓰면 경로의 `project`와 `socket`을 공유합니다. 작업자마다 다른 값도 지정할 수 있습니다.
 
+설정 파일을 직접 고치지 않고 소유자 명령으로도 같은 값을 바꿀 수 있습니다. 변경은 허브를 멈춘 상태에서 실행합니다. 허브가 실행 중이면 409 `already_running`으로 거절합니다. `accounts list`는 실행 중에도 됩니다. `sync`만 제공자 서버의 등록 목록을 읽고, 어느 명령도 모델에 요청을 보내지 않습니다.
+
+```sh
+python3 -B bothub.py accounts list                   # 경로별 방식(pool·fixed·implicit), 구성원, 보류, 5시간 배정 수
+python3 -B bothub.py accounts add muse default       # 풀이 없던 경로는 지금 쓰는 계정부터 넣습니다
+python3 -B bothub.py accounts add muse team
+python3 -B bothub.py accounts add dots red --agent writer-a --dot TEAM-A
+python3 -B bothub.py accounts sync duet              # Duet 서버에 등록된 계정 중 풀에 없는 것을 추가
+python3 -B bothub.py accounts remove muse team
+```
+
+- `add`는 목록 끝에 구성원을 추가합니다. 풀이 없던 경로에서는 첫 `add`가 그 구성원 하나뿐인 풀을 만들고, 그때부터 허브는 풀에 있는 계정에만 배정합니다. 지금 쓰는 계정도 계속 쓰려면 그 별칭(Muse·Duet은 `default`)을 먼저 넣거나 `sync`로 등록된 계정을 모두 넣으세요. 이미 같은 값으로 있으면 아무것도 바꾸지 않고 `"changed": false`를 돌려줍니다. Dots 구성원에는 `--agent`와 `--dot`이 필요하고, `--project`와 `--socket`으로 경로와 다른 값을 지정합니다. 다른 경로에 이 옵션을 주면 `invalid_options`로 거절합니다.
+- `sync`는 `duet`, `muse`, `gemini`에 씁니다. 그 서버나 게이트웨이에 등록된 계정을 읽어 풀에 없는 것만 추가합니다. 서버가 실행 중이 아니면 503 `preflight_unavailable`입니다.
+- `remove`는 마지막 구성원(409 `account_pool_last`), 끝나지 않은 작업이 있는 구성원(409 `account_pool_busy`), 보류가 걸린 구성원(409 `account_pool_held`)을 빼지 않습니다. 보류는 먼저 `resume <경로> --account <계정>`으로 풉니다.
+- 풀이 없던 경로에 첫 구성원을 넣을 때 끝나지 않은 작업이 있으면 409 `account_pool_busy`입니다. `gemini.account`로 계정 하나를 고정한 경로는 409 `account_pool_fixed`로 거절합니다. 풀로 바꾸려면 설정에서 `account`를 `accounts` 목록으로 바꾸세요. 사용 중인 Dots 경로의 첫 구성원은 그 경로의 agent·dot·project·socket 값과 같아야 합니다.
+
 ```sh
 python3 -B bothub.py doctor
 python3 -B bothub.py status
@@ -57,6 +73,7 @@ python3 -B bothub.py resume muse --account team
 
 받을 구성원이 없으면 작업을 받지 않습니다. 저장한 것도 보낸 것도 없습니다. 제공자 전체에 걸린 정지와 상한은 어느 구성원으로도 우회하지 않습니다.
 
+- 브라우저로 보내는 Muse·Duet 풀은 `GET /v1/readiness`가 알려 주는 프로필 상태로 고릅니다. 준비된 프로필을 먼저 씁니다. 방금 답을 마쳤거나(`provider_busy`) 창이 화면에 보이지 않는(`browser_window_hidden`) 프로필은 준비된 프로필이 없을 때만 씁니다. 창이 보이지 않는 프로필에 맡긴 작업은 그 서버가 창을 보이게 한 뒤에 보냅니다. 창이 계속 가려져 있으면 작업은 대기열에서 기다립니다. 허브 마감 때 제품 서버가 작업을 취소하거나 만료시키고 전송을 시작하지 않았다고 확인하면 허브는 보류 없이 `expired`로 끝냅니다. 전송 여부를 확인할 수 없으면 `uncertain`으로 기록하고 배정을 보류합니다. 로그인이나 본인 확인을 기다리는 프로필에는 배정하지 않습니다. Duet은 창이 보이지 않으면 계정을 확인하지 못하므로 그 프로필에도 배정하지 않습니다.
 - Muse·Duet 서버가 경로 전체를 멈춘 뒤 보낸 거절은 구성원 보류로 남기지 않습니다. 그 계정 자체가 정지된 경우에만 구성원을 보류합니다. 한도·로그인·결과 불명으로 경로 전체가 멈췄으면 풀이 없을 때처럼 허브의 경로를 보류합니다.
 - 서버는 거절에 멈춘 범위를 `error.scope`(`route` 또는 `account`)로 적고, `GET /v1/accounts`의 `paused`로 경로 전체의 정지를 알립니다. 허브는 경로가 멈춘 동안 어느 구성원에게도 배정하지 않습니다. `scope`를 보내지 않는 이전 서버의 거절은 계정 목록을 다시 읽어 판단합니다.
 - Gemini의 `accounts`를 `account` 하나로 바꿔도 그 계정에 걸려 있던 보류는 남습니다. `status`에 그 계정이 보이고 `resume gemini --account <별칭>`으로 풉니다.

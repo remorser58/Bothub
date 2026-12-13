@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-from core import GRANTS, HINTS, PRODUCTS, NAMES, ROLES, FINAL, Hub, Routes, Problem, error_body, require
+from core import GRANTS, HINTS, PRODUCTS, NAMES, ROLES, FINAL, Hub, Routes, Problem, error_body, require, valid_peer
 from providers import account_configs, valid_account, _read_json, _secret
 from protocol import rpc, check, peer_spec
 from web import Endpoint, LIMIT
@@ -77,12 +77,11 @@ def piped(limit):
         raise Problem(400,"invalid_text") from None
 
 
-def load(home):
-    validate(home, True)
-    path=home/"config.json"
-    validate(path)
-    data=_read_json(path.read_bytes())
-    require(data.keys()==DEFAULTS.keys(),"config_fields")
+def validate_settings(data: dict) -> None:
+    require(DEFAULTS.keys() <= data.keys() <= DEFAULTS.keys() | {"peers"},"config_fields")
+    peers=data.get("peers",[])
+    require(isinstance(peers,list) and len(peers)<=32 and all(valid_peer(n) for n in peers)
+            and len(set(peers))==len(peers),"invalid_peer")
     for target in PRODUCTS:
         obj=data[target]
         require(type(obj) is dict and type(obj.get("enabled")) is bool,"invalid_route")
@@ -98,21 +97,36 @@ def load(home):
             required = {"enabled"} if target=="dots" and pool else DEFAULTS[target].keys()
             require(required<=obj.keys(),"incomplete_config")
     edges=data["edges"]
-    allowed={x+">"+y for x in PRODUCTS for y in PRODUCTS if x!=y}
+    allowed={x+">"+y for x in (*PRODUCTS,*peers) for y in PRODUCTS if x!=y}
     require(type(edges) is list and all(type(e) is str and e in allowed for e in edges),
             "invalid_peer_route")
     cap,wait=data["dispatch_cap_5h"],data["chat_wait"]
     require(type(cap) is int and 1<=cap<=10000 and type(wait) is int and 0<=wait<=600,
             "invalid_limits")
+
+
+def credential_path(home: Path, name: str) -> Path:
+    if name=="owner" or name in PRODUCTS:
+        return home/(name+".key")
+    require(valid_peer(name),"invalid_peer")
+    return home/("peer-"+name+".key")
+
+
+def load(home):
+    validate(home, True)
+    path=home/"config.json"
+    validate(path)
+    data=_read_json(path.read_bytes())
+    validate_settings(data)
     tokens={}
-    for name in ("owner",*PRODUCTS):
-        p=home/(name+".key")
+    for name in ("owner",*PRODUCTS,*data.get("peers",[])):
+        p=credential_path(home,name)
         validate(p)
         k=_secret(p)
         require(re.fullmatch(r"[a-zA-Z0-9_-]{43}",k) and k not in tokens.values(),"invalid_key")
         tokens[name]=k
     backends=Routes(data)
-    return Hub(home/"ledger.sqlite3",backends,edges,cap),tokens,wait
+    return Hub(home/"ledger.sqlite3",backends,data["edges"],data["dispatch_cap_5h"]),tokens,data["chat_wait"]
 
 
 def init(home):
@@ -189,9 +203,9 @@ def start(home,host,*,providers=None,keyless=False):
                     hub.routes.settings[name]={"enabled":False}
             hub.edges.clear()
         services=[owner]
-        if hub.edges:
+        if providers is None and (hub.edges or hub.peers):
             # Every agent key reaches its own results and threads. Delegation still needs an edge.
-            peers={name:auth[name] for name in PRODUCTS}
+            peers={name:token for name,token in auth.items() if name!="owner"}
             services.append(stack.enter_context(listener(peer_port,hub,peers,False,host)))
         hub.recover()
         workers=[threading.Thread(target=hub.run,args=(m,account),
@@ -223,7 +237,7 @@ def start(home,host,*,providers=None,keyless=False):
 
 def send(home,user,path,body=None,key=None,wait=0):
     port=ports()[0 if user=="owner" else 1]
-    token=_secret(home/(user+".key"))
+    token=_secret(credential_path(home,user))
     require(re.fullmatch("[a-zA-Z0-9_-]{43}",token),"unsafe_token")
     headers={"Authorization":"Bearer "+token, "Content-Type":"application/json","Host":f"127.0.0.1:{port}"}
     if key is not None:
@@ -266,13 +280,16 @@ def call(home,user,name,args):
     if name=="hub_thread_open":
         return send(home,user,"/v1/threads",{"title":args["title"],"members":args["members"]})
     if name=="hub_thread_post":
-        return send(home,user,"/v1/threads/"+args["thread"]+"/posts",{"text":args["text"]})
+        return send(home,user,"/v1/threads/"+args["thread"]+"/posts",
+                    {k:v for k,v in args.items() if k!="thread"})
     if name=="hub_thread_delete":
         return send(home,user,"/v1/threads/"+args["thread"]+"/delete",{})
     if name=="hub_thread_brief":
         return send(home,user,"/v1/threads/"+args["thread"]+"/brief",
                     {"text":args["text"]} if "text" in args else {})
     if name=="hub_thread_read":
+        if args.get("inbox"):
+            return send(home,user,f"/v1/inbox?after={args.get('after',0)}&wait={wait}",wait=wait)
         if "thread" not in args:
             return send(home,user,f"/v1/threads?after={args.get('after',0)}")
         return send(home,user,f"/v1/threads/{args['thread']}?after={args.get('after',0)}&wait={wait}",wait=wait)
@@ -304,12 +321,14 @@ def stdio(home,user):
 def main():
     os.umask(0o077)
     ap=argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--as-peer",choices=PRODUCTS)
+    ap.add_argument("--as-peer",help="Use one built-in bot or a registered peer's own credential.")
     cmds=ap.add_subparsers(dest="cmd",required=True)
     for c in ("init","status","omp","mcp","doctor"):
         cmds.add_parser(c)
     from onboarding import arguments
     arguments(cmds)
+    import management
+    management.arguments(cmds)
     import discord_bridge
     discord_bridge.register(cmds)
     usage=cmds.add_parser("duet-usage",help="Duet의 두 사용량 한도를 로컬에서 확인합니다.")
@@ -329,6 +348,7 @@ def main():
         sub.add_argument("model",choices=NAMES)
         sub.add_argument("prompt",help="Use - for stdin")
         sub.add_argument("--key",required=True)
+        sub.add_argument("--account",default=argparse.SUPPRESS,help="Owner only. Pin a registered pool member.")
         sub.add_argument("--role",choices=ROLES,default="worker")
         sub.add_argument("--ttl-seconds",type=int,default=3600)
         sub.add_argument("--workspace",choices=GRANTS,default="none")
@@ -362,6 +382,12 @@ def main():
     posted=acts.add_parser("post",help="Post a note. Use - for stdin.")
     posted.add_argument("thread")
     posted.add_argument("text")
+    posted.add_argument("--to",default=argparse.SUPPRESS,help="Notify one member. Everyone in the thread can read the note.")
+    posted.add_argument("--reply-to",type=int,default=argparse.SUPPRESS,help="Reply to a sequence from your inbox.")
+    posted.add_argument("--key",default=argparse.SUPPRESS,help="Stable message key. Required with --to or --reply-to.")
+    inbox=cmds.add_parser("inbox",help="Read notes addressed to this identity across threads.")
+    inbox.add_argument("--after",type=int,default=0)
+    inbox.add_argument("--wait",type=int,default=0,help="Wait up to 25 seconds for a new message.")
     acts.add_parser("delete",help="Owner only. Delete an idle thread and its posts.").add_argument("thread")
     pinned=acts.add_parser("brief",help="Owner only. Set or clear the standing summary of a thread.")
     pinned.add_argument("thread")
@@ -372,11 +398,15 @@ def main():
     reading.add_argument("--after",type=int,default=0)
     reading.add_argument("--wait",type=int,default=0)
     args=vars(ap.parse_args())
-    cmd,user=args.pop("cmd"),args.pop("as_peer") or "owner"
+    cmd,peer=args.pop("cmd"),args.pop("as_peer")
+    require(peer is None or peer in PRODUCTS or valid_peer(peer),"invalid_peer")
+    user=peer or "owner"
     home=home_dir()
     if user!="owner" and cmd in ("init","serve","pause","resume","doctor","connect","verify","web-check","discord",
-                                 "duet-usage","page"):
+                                 "duet-usage","page","accounts","peers"):
         raise Problem(403,"owner_only")
+    if cmd in ("accounts","peers"):
+        return management.execute(sys.modules[__name__],home,cmd,**args)
     if cmd=="discord":
         return discord_bridge.execute(sys.modules[__name__],home,**args)
     if cmd=="duet-usage":
@@ -418,14 +448,17 @@ def main():
             require(valid_account(args["model"],args["account"]),"invalid_request")
             path+="/accounts/"+args["account"]
         return send(home,user,path+"/"+cmd,{})
+    if cmd=="inbox":
+        return call(home,user,"hub_thread_read",{"inbox":True,**args})
     if cmd=="thread":
         action=args.pop("action")
         if action=="open":
             members=[m.strip() for m in args["members"].split(",") if m.strip()]
             return call(home,user,"hub_thread_open",{"title":args["title"],"members":members})
         if action=="post":
-            text=piped(8192) if args["text"]=="-" else args["text"]
-            return call(home,user,"hub_thread_post",{"thread":args["thread"],"text":text})
+            if args["text"]=="-":
+                args["text"]=piped(8192)
+            return call(home,user,"hub_thread_post",args)
         if action=="delete":
             return call(home,user,"hub_thread_delete",{"thread":args["thread"]})
         if action=="brief":

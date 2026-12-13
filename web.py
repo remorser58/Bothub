@@ -59,7 +59,8 @@ class Endpoint(ThreadingHTTPServer):
     def __init__(self, port, store, auth, owner, public_host=None, chat_wait=30, keyless=False):
         self.store, self.auth, self.owner = store, auth, owner
         self.public_host, self.chat_wait, self.keyless = public_host, chat_wait, keyless
-        self.slots = threading.BoundedSemaphore(32 if owner else 12)
+        # Leave request slots for writers while each registered bot waits on its own inbox.
+        self.slots = threading.BoundedSemaphore(32 if owner else 12+len(auth))
         self.holds = threading.BoundedSemaphore(self.held)
         super().__init__(("127.0.0.1", port), Handler)
 
@@ -245,7 +246,8 @@ class Handler(BaseHTTPRequestHandler):
                     "idempotency":{"header":"Idempotency-Key","unknown_outcome":"not_resent"},
                     "chat_wait_seconds":self.server.chat_wait,"prompt_bytes":PROMPT_BYTES,
                     "usage":False,"chat_controls_ignored":list(chat.IGNORED),
-                    "jobs":{"list":"newest_first_without_text","page":LIST_JOBS,"agents":"own_jobs_only"},
+                    "jobs":{"list":"newest_first_without_text","page":LIST_JOBS,"agents":"own_jobs_only",
+                            "account_header":"X-Worker-Account"},
                     "keyless_chat":{"enabled":self.server.keyless,"replay_seconds":REPLAY_SECONDS,
                                     "failure_seconds":FAILURE_SECONDS,
                                     "same_request":"joins_or_replays",
@@ -255,6 +257,7 @@ class Handler(BaseHTTPRequestHandler):
                                "brief":"owner_written","brief_bytes":BRIEF_BYTES,
                                "workspace_context":"never","delete":"owner_when_idle",
                                "chat_header":"X-Bothub-Thread",
+                               "inbox":"/v1/inbox","addressed_notes":"visible_to_thread_members",
                                "max_threads":THREADS,"max_posts":THREAD_POSTS,
                                "note_bytes":NOTE_BYTES,"read_posts":READ_POSTS,"read_wait_seconds":25}})
             try:
@@ -264,6 +267,9 @@ class Handler(BaseHTTPRequestHandler):
             if target.path=="/v1/threads":
                 options=query(target.query,{"after"})
                 return self.send(200,hub.read(user,None,options.get("after",0)))
+            if target.path=="/v1/inbox":
+                options=query(target.query,{"after","wait"})
+                return self.send(200,hub.read(user,inbox=True,**options))
             if target.path=="/v1/usage":
                 return self.send(200,hub.usage(user,query(target.query,{"days"}).get("days",7)))
             if target.path=="/v1/jobs":
@@ -284,6 +290,7 @@ class Handler(BaseHTTPRequestHandler):
             require(wait<=25,"invalid_wait")
             return self.send(200,hub.get(user,match[1],wait))
         if path=="/v1/jobs":
+            self.pin_account(body)
             item,fresh=hub.submit(user,self.header("Idempotency-Key"),body)
             return self.send(201 if fresh else 200,item)
         if path=="/v1/threads":
@@ -291,8 +298,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(201,hub.open_thread(user,body["title"],body["members"]))
         match=re.fullmatch(r"/v1/threads/([a-f0-9-]{36})/posts",path)
         if match:
-            require(body.keys()=={"text"},"invalid_post_fields")
-            return self.send(201,hub.post(user,match[1],body["text"]))
+            require({"text"}<=body.keys()<={"text","to","reply_to","key"},"invalid_post_fields")
+            return self.send(201,invoke(hub,user,"hub_thread_post",{"thread":match[1],**body}))
         match=re.fullmatch(r"/v1/threads/([a-f0-9-]{36})/brief",path)
         if match:
             # Leaving text out clears the brief. A null is a mistake, not a request to clear.
@@ -305,6 +312,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200,hub.delete_thread(user,match[1]))
         if path=="/v1/chat/completions":
             request,stream=chat.parse(body)
+            self.pin_account(request)
             thread=self.header("X-Bothub-Thread",None)
             if thread is not None:
                 # OpenAI-compatible clients join a shared thread with one header.
@@ -345,10 +353,18 @@ class Handler(BaseHTTPRequestHandler):
         require(match and (match[2] is None or valid_account(match[1],match[2])),"not_found",404)
         return self.send(200,hub.control(match[1],match[3]=="pause",account=match[2]))
 
+    def pin_account(self,request: dict) -> None:
+        account=self.header("X-Worker-Account",None)
+        if account is not None:
+            require("account" not in request or request["account"]==account,"invalid_request")
+            request["account"]=account
+
     def dispatch(self):
         try:
             user=self.authenticate()
-            self.route(user,self.read_object() if self.command=="POST" else None)
+            body=self.read_object() if self.command=="POST" else None
+            with self.server.store.session():
+                self.route(user,body)
         except Problem as exc:
             self.fail(exc.status,error_body(exc.status,exc.code))
         except (ConnectionError,TimeoutError):

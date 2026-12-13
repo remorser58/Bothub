@@ -57,9 +57,10 @@ def inspect_route(routes,name):
         return status
     model=PRODUCTS[name]
     transport=record["transport"][model]
-    if transport not in ("connector","gadget"):
+    kind=transport.partition(":")[0]
+    if kind not in ("connector","gadget","browser"):
         return {**status,"error":"unknown_transport"}
-    status.update(owner_api=True,transport=transport,check="owner_api_only")
+    status.update(owner_api=True,transport=kind,check="owner_api_only")
     info=record.get("connection")
     seen=reply=None
     if type(info) is dict and info.get("transport")==transport:

@@ -22,7 +22,7 @@ import web
 
 ROOT = Path(__file__).resolve().parents[1]
 PATH = "/v1/chat/completions"
-INTRO = "Answer the final user turn of this supplied transcript.\n"
+INTRO = chat.INTRO
 
 
 class Routes:

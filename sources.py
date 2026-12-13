@@ -88,7 +88,8 @@ def _pins(providers):
             files = pin["files"]
             if (pin["repo"] != REPOS[name] or not re.fullmatch("[0-9a-f]{40}", pin["commit"])
                     or not isinstance(files, dict) or "server.py" not in files
-                    or not all(re.fullmatch(r"[A-Za-z_]\w*\.py", f, re.ASCII)
+                    or not all((re.fullmatch(r"[A-Za-z_]\w*\.py", f, re.ASCII)
+                                or f in ("browser_driver.mjs", "tools/build_release.py"))
                                and re.fullmatch("[0-9a-f]{64}", h) for f, h in files.items())):
                 raise ValueError
         return pins
@@ -100,10 +101,14 @@ def _verify(root, pin):
     _trusted(root.lstat(), root, directory=True)
     files = pin["files"]
     for path in root.iterdir():
+        if path.name == "tools" and "tools/build_release.py" in files:
+            _trusted(path.lstat(), path, directory=True)
+            if all(entry.name == "build_release.py" for entry in path.iterdir()):
+                continue
         if (path.is_symlink() or path.is_dir() and path.name not in
                 {".git", ".github", ".venv", "tests", "__pycache__"}
                 or path.name not in files and path.name.lower().endswith(
-                    (".py", ".pyw", ".pyc", ".pyo", ".pyd", ".so"))):
+                    (".py", ".pyw", ".pyc", ".pyo", ".pyd", ".so", ".mjs"))):
             raise SourceError(f"{root.name}에 예상하지 않은 모듈 또는 링크가 있습니다. 깨끗한 사본을 사용하세요.")
     for filename, digest in files.items():
         path = root / filename

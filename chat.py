@@ -9,7 +9,9 @@ IGNORED = ("temperature", "top_p", "max_tokens", "max_completion_tokens", "stop"
            "service_tier", "reasoning_effort")
 FIELDS = {"model", "messages", "stream", "n", "stream_options", "tools", "tool_choice",
           "response_format", *IGNORED}
-INTRO = "Answer the final user turn of this supplied transcript.\n"
+INTRO = ("The task is to write the next assistant message of the conversation below, in reply to its last "
+         "user message. The system and developer messages are the requester's standing instructions, and "
+         "the earlier turns are context. Give the reply alone.\n")
 
 
 def text_of(content):
