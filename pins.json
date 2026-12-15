@@ -46,7 +46,7 @@
   },
   "pickle": {
     "repo": "Picklimation",
-    "commit": "57b024aca87a6e9f84a285982f645cc1ea33e627",
+    "commit": "00ed0824abb8ad6f6a75d839229a1998be621496",
     "files": {
       "api_product.py": "d5dd98753bc0ea012ce2270e77725d7a06c03786d3a71d9626a0451cd0961ecc",
       "browser_bridge.py": "f776202d05cd2397e4ad3bbf29ec34310535a7d90c6299a921c7b29c897ff34f",
@@ -74,7 +74,7 @@
   },
   "keyring": {
     "repo": "Keyrimation",
-    "commit": "1c2ef3f811a121f476ddc05ac89ec9df2d55c9c9",
+    "commit": "dafbb45770090f27166adff0bae1fd09dd412b31",
     "files": {
       "api_product.py": "cef93d63ff115c06a900f150955f1d559e107d8b49f8d5078851b992ca89deb8",
       "browser_bridge.py": "13454a442b594f245a963c1cbf3ead291f01fa4c0808832bf6ee01c17d79b526",
