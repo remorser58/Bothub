@@ -209,10 +209,6 @@ def execute(api: ModuleType, home: Path, cmd: str, *, action: str, **options) ->
                     args.title = f"Bot Hub · {args.lead}"
                 peer_setup.validate_targets(args, hub, home)
             changed = action != "list" and peer_setup.change(hub, args)
-            if action == "lead":
-                for target in args.targets:
-                    link = argparse.Namespace(action="link", source=args.lead, target=target)
-                    changed = peer_setup.change(hub, link) or changed
         if action in ("connect", "lead"):
             api.ports()
             title, members, room = peer_setup.room_for(hub, args)
@@ -226,7 +222,15 @@ def execute(api: ModuleType, home: Path, cmd: str, *, action: str, **options) ->
             if action == "lead":
                 client = api.omp_config(home, args.lead, uid)["mcpServers"]["bothub"]
                 result = peer_setup.export(home, peer_setup.Profile(args.lead, tuple(sorted(args.targets)), uid), client)
-                return {**result, "changed": changed or not room or result["changed"]}
+                # Only publish delegation rights after the lead extension is ready.
+                grants_changed = False
+                for target in args.targets:
+                    link = argparse.Namespace(action="link", source=args.lead, target=target)
+                    grants_changed = peer_setup.change(hub, link) or grants_changed
+                if grants_changed:
+                    api.validate_settings(hub.routes.settings)
+                    _save(home, hub.routes.settings, [])
+                return {**result, "changed": changed or not room or result["changed"] or grants_changed}
             return {"changed": changed or not room, "thread": uid,
                     "omp_extension_args": ["-e", str(Path(__file__).resolve().with_name("inbox.mjs")),
                                            "--bothub-python", sys.executable],

@@ -235,7 +235,9 @@ python3 -B bothub.py omp
 
 Bot Hub 1.6부터 카탈리(Cataly)와 SuperAgent는 각자의 대화방에서 직접 작업을 맡기고 결과를 종합할 수 있습니다. 리드와 참여자가 질문과 결과를 모두 읽을 수 있으니 함께 공유할 대상만 지정하세요. 기존에 설정한 다른 위임 권한은 유지됩니다.
 
-1. 허브를 중지하고 Bot Hub 폴더에서 필요한 리드만 설정하세요. 새 설치에서는 먼저 `python3 -B bothub.py init`을 실행하세요. 예시는 핔동화와 킬동화를 사용합니다.
+1. 허브를 중지하고 Bot Hub 폴더에서 필요한 리드만 설정하세요. 예시는 핔동화와 킬동화를 사용합니다.
+   - 통합 ZIP을 처음 설치할 때는 다른 초기화 명령보다 먼저 `python3 -B bothub.py init --all`을 실행하세요. 이어서 `python3 -B bothub.py connect --only pickle --prepare`와 `python3 -B bothub.py connect --only keyring --prepare`로 두 제품을 준비하세요.
+   - 이미 `init`을 실행했다면 기존 설정은 유지됩니다. `$BOTHUB_HOME/config.json`(기본 `~/.bothub/config.json`)에서 사용할 제품의 `enabled`만 `true`로 바꾸고 준비하지 않은 제품만 위 명령으로 설정하세요. 단독 설치에서는 먼저 해당 제품을 설치하세요.
 
 ```sh
 python3 -B bothub.py peers lead cataly pickle keyring
@@ -246,7 +248,7 @@ python3 -B bothub.py peers list
 2. 각 명령이 출력하는 `extension` 경로를 **해당 리드의 OMP 환경에만** 연결하세요. 두 리드 모두 신뢰하는 같은 컴퓨터에서 실행해야 합니다. 설정 파일에는 키가 들어가지 않으며 로컬 Python이 해당 봇의 키만 읽습니다.
    - [Cataly](https://github.com/vntrevx/Cataly/blob/main/docs/config.md)는 Cataly가 설치한 `cataly.ts`와 같은 OMP 확장 폴더에 파일을 연결합니다. 기본 설정 예시는 `ln -s "$HOME/.bothub/bothub-cataly.mjs" "$HOME/.omp/agent/extensions/bothub-cataly.js"`입니다. 기존 파일을 덮어쓰지 마세요. 현재 Cataly는 리드 세션에 `omp-overlay.yml`을 지정합니다. 하위 작업용 설정은 선택하지 마세요.
    - [SuperAgent](https://github.com/vntrevx/omp-superagent/blob/main/config.example.json)는 `config.local.json`의 기존 `command` 배열 끝에 출력의 `omp_extension_args` 두 항목을 추가하세요. 기존 Bun과 OMP 경로는 유지하세요. `head`에서만 리드 도구를 사용할 수 있습니다.
-3. 대상의 서버와 작업자를 연결하세요. 이 명령은 공급자나 과금을 켜지 않습니다. `python3 -B bothub.py doctor --only pickle` 등으로 확인하고 허브를 `python3 -B bothub.py serve`로 실행하세요. 리드 호스트를 다시 시작하세요.
+3. 통합 ZIP에서는 `python3 -B bothub.py up --no-bridges --no-subdots`로 허브와 준비한 서버를 실행하세요. 서버를 별도로 실행 중이라면 `python3 -B bothub.py serve`를 사용하세요. 각 제품의 작업자를 연결하고 다른 터미널에서 `python3 -B bothub.py doctor`로 활성화와 연결 상태를 확인한 뒤 리드 호스트를 재시작하세요. `doctor --only`는 해당 점검에만 경로를 켜므로 저장된 활성 상태를 보여주지 않습니다.
 4. 리드에게 `bothub_status`로 연결을 확인하도록 요청하세요. 실제 요청은 사용량을 소비할 수 있습니다. `bothub_delegate`에 지정한 대상 하나와 `prompt`, 요청마다 고유한 `key`를 전달합니다. 예를 들어 `{"model":"pickle","prompt":"일정의 누락 항목을 찾아 줘","key":"plan-01"}`을 사용합니다. 여러 대상에 보내려면 키를 다르게 지정하세요. 이전 대화도 전달하려는 경우에만 `share=true`를 사용하세요.
 5. `bothub_result`에 반환된 `id`와 `wait`(0~25초)를 전달하세요. 응답이 유실되면 `bothub_jobs`에서 원래 작업을 조회하세요. 새 키로 다시 보내지 마세요. `bothub_thread_read`로 진행 상황을 모아 리드가 최종 답변을 작성합니다. `bothub_thread_post`는 메모만 남기며 `bothub_cancel`은 원격 실행의 중단까지 보장하지 않습니다.
 
