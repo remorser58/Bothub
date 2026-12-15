@@ -408,7 +408,7 @@ class Bridge:
             self.store.set_thread_cursor(post["seq"])
 
     def _portal_base(self) -> str | None:
-        return getattr(self.bot, "portal_base_url", None) or "http://127.0.0.1:8765"
+        return getattr(self.bot, "portal_base_url", None) or f"http://127.0.0.1:{os.environ.get('BOTHUB_PORT', '8091')}"
 
     def _ops_board_payload(self) -> tuple[str, list[dict]]:
         status = self.call("hub_status", {})
