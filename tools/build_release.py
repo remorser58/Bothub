@@ -22,7 +22,10 @@ INCLUDE_PATTERNS = (
     "peer.openapi.json",
     "README.md",
     "PROVIDERS.md",
+    "DISCORD.md",
     "SLACK.md",
+    "VERIFICATION.md",
+    "assets/bothub.webp",
     "tools/build_release.py",
 )
 FIXED_TIME = (2026, 12, 15, 0, 0, 0)

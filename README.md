@@ -30,6 +30,26 @@ python3 -B bothub.py slack guide && python3 -B bothub.py slack setup
 
 Discord가 받는 권한은 소유자 한 명의 텍스트 요청으로 제한됩니다. Discord에서 작업 폴더 권한을 추가하거나 Claude 구독 사용을 승인할 수 없습니다. 기본 설정에서 Duet 전달은 차단됩니다. Muse 커넥터 경로에서는 앱이 작업을 가져와야 답변이 생깁니다.
 
+## 피클과 키링 통합 ZIP으로 시작하기
+
+Python 3.10 이상이 필요합니다. 압축을 풀면 `bothub`, `Picklimation`, `Keyrimation` 폴더가 나란히 있어야 합니다. 세 폴더의 상위 폴더에서 실행하세요. 동봉한 두 제품에는 Git이나 추가 다운로드가 필요하지 않습니다.
+
+```sh
+cd bothub
+python3 -B bothub.py init --all
+python3 -B bothub.py up --check --no-bridges --no-subdots
+```
+
+처음 사용하는 제품은 `provider_state`가 `setup_required`로 표시됩니다. 기기 연결은 먼저 해당 제품의 한국어 안내에서 `setup` 명령을 실행하세요. 커넥터 방식은 아래 명령으로 로컬 설정을 준비할 수 있습니다. 이 단계에서는 앱에 메시지를 보내지 않습니다.
+
+```sh
+python3 -B bothub.py connect --only pickle --prepare
+python3 -B bothub.py connect --only keyring --prepare
+python3 -B bothub.py up --no-bridges --no-subdots
+```
+
+실행한 터미널을 열어 두고 다른 터미널에서 `bothub` 폴더로 이동하세요. `python3 -B bothub.py doctor --only pickle`과 `python3 -B bothub.py doctor --only keyring`으로 계정별 상태를 확인합니다. 커넥터에서 작업자를 연결해야 실제 답변을 받을 수 있습니다. 기존 설정을 유지하면서 하나만 연결하려면 [개별 연결 안내](PROVIDERS.md)를 참고하세요.
+
 ## 처음이라면
 
 Mac이나 Linux에서 Python 3.10 이상과 GitHub 비공개 저장소를 읽을 수 있는 Git HTTPS 인증이 필요합니다. Bot Hub를 이미 받았다면 저장소 폴더에서 마지막 줄만 실행하세요.
@@ -74,7 +94,7 @@ python3 -B bothub.py connect --only muse --muse-gadget "$(command -v musegadget)
 python3 -B bothub.py connect --only duet --duet-host duet.example.com
 ```
 
-`connect`는 선택한 Muse와 Duet만 실행합니다. 저장된 Dots, Gemini 설정과 에이전트 간 포트는 이번 실행에서 사용하지 않습니다. `doctor`는 설정 파일을 기준으로 각 서비스에 직접 물어봅니다. 현재 허브의 활성 경로는 `python3 -B bothub.py status`를 확인하세요. 진행 중인 작업이 남아 있으면 자동 시작을 중단합니다. 복구와 4개 서비스 전체 실행에는 원래 옵션의 제품 서버와 아래의 `serve`를 사용하세요.
+`connect`의 기본 대상은 Muse와 Duet입니다. 피클과 키링은 `--only pickle` 또는 `--only keyring`으로 지정할 수 있습니다. 저장된 Dots, Gemini 설정과 에이전트 간 포트는 이번 실행에서 사용하지 않습니다. `doctor`는 설정 파일을 기준으로 각 서비스에 직접 물어봅니다. 현재 허브의 활성 경로는 `python3 -B bothub.py status`를 확인하세요. 진행 중인 작업이 남아 있으면 자동 시작을 중단합니다. 복구와 4개 서비스 전체 실행에는 원래 옵션의 제품 서버와 아래의 `serve`를 사용하세요.
 
 ### 실제 답변 판정
 
@@ -431,6 +451,8 @@ OpenAI Python SDK는 504 `still_running`을 받으면 스스로 다시 보내 �
 - **OMP Mnemopi SQLite FTS5 메모리**: 각 봇 및 공용 `shared` 메모리를 19-테이블 + FTS5 스키마(`<home>/memories/<bot>.db`)에 축적하며, `bothub.py memory`, `hub_memory_retain|recall|edit`, `/v1/memories*`, `bothub.py omp` 및 `inbox.mjs`의 `ctx.memory.save` 훅을 제공합니다.
 
 ## 검증
+
+아래 명령은 테스트가 포함된 원본 저장소에서 실행합니다. 배포 ZIP에서는 위의 `up --check`와 `doctor`를 사용하세요.
 
 ```sh
 python3 -B -m unittest discover -s tests -v
