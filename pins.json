@@ -46,7 +46,7 @@
   },
   "pickle": {
     "repo": "Picklimation",
-    "commit": "00ed0824abb8ad6f6a75d839229a1998be621496",
+    "commit": "6587d6862c4b3f45aa9bc3575327fd34853c0e19",
     "files": {
       "api_product.py": "d5dd98753bc0ea012ce2270e77725d7a06c03786d3a71d9626a0451cd0961ecc",
       "browser_bridge.py": "f776202d05cd2397e4ad3bbf29ec34310535a7d90c6299a921c7b29c897ff34f",
@@ -63,6 +63,7 @@
       "native_jxa.py": "8bfa3dff5ab6add65693a5bbf863a31dcb455740113fc3ca3f8040f7ee1b2adf",
       "omp_profile.py": "c5a7e8659a2224cc6429c98cc40ca6e962ad050be4a84d9a25e784110c71576d",
       "pickle2api.py": "429cb0e65a515d48631819d2fdd0f088adf61112df70134f6da3c59d04dc0405",
+      "pickle2cli.py": "82a397b9b363ad66dbb2aac5d4a101076ef14b3884cb76a864fc9581720647da",
       "responses_api.py": "9c91b966963b353f1927ff7599dff083ec931e5e20ae7a55fde3b13ad0df8395",
       "server.py": "b24ef7fe0cb9cf9ac453910c61f4a309d1152e17b11da49e592c82d11624f311",
       "targets.py": "16347a5c6aefd2e547a2a68f25a3cce39607a679f55bd0c3b50232ef69c1b3b1",
@@ -74,7 +75,7 @@
   },
   "keyring": {
     "repo": "Keyrimation",
-    "commit": "c4dac56baf67eaf591512c9df3eeb485e21bb923",
+    "commit": "afbde391c42832836dcc94a9a8109670c8a85032",
     "files": {
       "api_product.py": "cef93d63ff115c06a900f150955f1d559e107d8b49f8d5078851b992ca89deb8",
       "browser_bridge.py": "13454a442b594f245a963c1cbf3ead291f01fa4c0808832bf6ee01c17d79b526",
@@ -83,9 +84,10 @@
       "client.py": "38e50ba16c8e6dc05ecbedc69a1d3c36fabd9b96738f6f65059c78bcbbd805e6",
       "config.py": "fb84729f03edb99de7d46996aba191f565b90c520f73a5ea37d33527463b129d",
       "connect.py": "ef10da0aa48c3148fd90fe8ebcadf668031310422ed2994505eedd66f9806419",
-      "device_bridge.py": "b0385a92834012605bed890924e78df1930dff5d85855ac76dfe02f79b18814a",
+      "device_bridge.py": "fc26cddf4a40d7e17848aae07ea6654d06ec7a9b88cb3920f96e7797efc68212",
       "device_queue.py": "bf54ac8a203c3d186eb907d9d36b8b752a62e561ff782e740b1a53ef4873dc05",
       "keyring2api.py": "70fd0b5423ea0880694a8b13f8fff269b9504d7c4fa73f8df7e3e53037e81296",
+      "keyring2cli.py": "b56ecbdb2fd3287df46e7de3eb5440b35b32da6e578d54956886ed31cf8682cf",
       "ledger.py": "b6765aae1f93b82fe5465f3a9660d721c7bc550db42afc64e9b427b148b334b9",
       "local_mcp.py": "03d072173a6ea5cb41598e1db47c551db38159c2ec70cbe8271471a16c37fa69",
       "native_input.py": "b20bc5d65b9660836f52fde99981c9d0801e166001d7d6bdf5793e4e296b1d52",
