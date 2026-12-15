@@ -159,7 +159,7 @@ def execute(api, home: Path, user: str, *, preset: str, cmd: str | None = None,
             extra_args: list[str] | None = None, after: int | None = None,
             auto_reply: bool = False, handle_jobs: bool = False, interval: float = 1.0,
             timeout: int = 120, once: bool = False) -> dict | None:
-    require(valid_peer(user), "peer_worker_only", 403)
+    require(valid_peer(user, existing=True), "peer_worker_only", 403)
     require(1 <= timeout <= 3600, "invalid_wait")
     command = resolve_command(preset, cmd, extra_args)
     cursor_path = _cursor_path(home, user)

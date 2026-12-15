@@ -17,11 +17,13 @@ import time
 import urllib.parse
 
 from core import DEVICE_MODELS, GRANTS, HINTS, PRODUCTS, SINGLES, NAMES, ROLES, FINAL, UUID, Hub, Routes, Problem, error_body, require, valid_peer
-from providers import account_configs, valid_account, _read_json, _secret
+from providers import account_configs, fixed_account, valid_account, _read_json, _secret
 from protocol import rpc, check, peer_spec
 from web import Endpoint, LIMIT
+from sources import SourceError
 
 
+OPTIONAL_ROUTES = (*DEVICE_MODELS, "modu")
 DEFAULTS = {
     "duet":{"enabled":True,"port":8087,"key_file":"~/.duetomation/owner.key"},
     "muse":{"enabled":True,"port":8089,"key_file":"~/.musemation/owner.key"},
@@ -31,6 +33,8 @@ DEFAULTS = {
             "dot":"REV","project":"bothub"},
     "gemini":{"enabled":False,"port":8083,"model":"gemini-web",
               "key_file":"~/.bothub/gemini.key","timeout":120},
+    "modu":{"enabled":False,"port":8790,"model":"modu/auto",
+            "key_file":"~/.config/modutomation/owner.key","timeout":120},
     "edges":[], "dispatch_cap_5h":25, "chat_wait":30
 }
 
@@ -55,9 +59,9 @@ def validate(path, directory=False):
 
 
 @contextmanager
-def exclusive(home,code="already_running"):
+def exclusive(home,code="already_running",*,filename="hub.lock"):
     validate(home,True)
-    with os.fdopen(os.open(home/"hub.lock",os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600),"w") as lock:
+    with os.fdopen(os.open(home/filename,os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600),"w") as lock:
         try:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
@@ -81,18 +85,18 @@ def piped(limit):
 
 
 def validate_settings(data: dict) -> None:
-    require((DEFAULTS.keys() - set(DEVICE_MODELS)) <= data.keys() <= DEFAULTS.keys() | {"peers", "routing", "max_hops"},
+    require((DEFAULTS.keys() - set(OPTIONAL_ROUTES)) <= data.keys() <= DEFAULTS.keys() | {"peers", "routing", "max_hops"},
             "config_fields")
     peers=data.get("peers",[])
-    require(isinstance(peers,list) and len(peers)<=32 and all(valid_peer(n) for n in peers)
+    require(isinstance(peers,list) and len(peers)<=32 and all(valid_peer(n, existing=True) for n in peers)
             and len(set(peers))==len(peers),"invalid_peer")
     for target in PRODUCTS:
-        if target in DEVICE_MODELS and target not in data:
+        if target in OPTIONAL_ROUTES and target not in data:
             continue
         obj=data[target]
         require(type(obj) is dict and type(obj.get("enabled")) is bool,"invalid_route")
         extra = {"agents"} if target=="dots" else {"accounts"}
-        if target=="gemini":
+        if target in ("gemini", "modu"):
             extra.add("account")
         require(obj.keys()<=DEFAULTS[target].keys() | extra, "invalid_options")
         try:
@@ -100,6 +104,7 @@ def validate_settings(data: dict) -> None:
         except (ValueError, TypeError, RuntimeError):
             raise Problem(400,"invalid_account_pool") from None
         if obj["enabled"]:
+            require(target not in peers, "peer_identity_used", 409)
             required = {"enabled"} if target=="dots" and pool else DEFAULTS[target].keys()
             require(required<=obj.keys(),"incomplete_config")
     edges=data["edges"]
@@ -121,9 +126,11 @@ def validate_settings(data: dict) -> None:
 
 
 def credential_path(home: Path, name: str) -> Path:
+    if name=="modu" and os.path.lexists(home/"peer-modu.key"):
+        return home/"peer-modu.key"
     if name=="owner" or name in PRODUCTS:
         return home/(name+".key")
-    require(valid_peer(name),"invalid_peer")
+    require(valid_peer(name, existing=True),"invalid_peer")
     return home/("peer-"+name+".key")
 
 
@@ -133,13 +140,16 @@ def load(home, *, connecting=()):
     validate(path)
     data=_read_json(path.read_bytes())
     validate_settings(data)
-    for optional_route in DEVICE_MODELS:
+    for optional_route in OPTIONAL_ROUTES:
         if optional_route not in data:
             data[optional_route]=dict(DEFAULTS[optional_route])
     tokens={}
-    for name in ("owner",*PRODUCTS,*data.get("peers",[])):
+    for name in dict.fromkeys(("owner",*PRODUCTS,*data.get("peers",[]))):
+        if name == "modu" and name not in data.get("peers",[]) and os.path.lexists(home/"peer-modu.key"):
+            require(not data[name]["enabled"], "peer_identity_used", 409)
+            continue
         p=credential_path(home,name)
-        if name in DEVICE_MODELS and not data[name]["enabled"] and not p.exists():
+        if name in OPTIONAL_ROUTES and name not in data.get("peers",[]) and not data[name]["enabled"] and not p.exists():
             continue
         validate(p)
         k=_secret(p)
@@ -185,23 +195,31 @@ def doctor(home,targets=None):
     for name,cfg in hub.routes.settings.items():
         if name not in PRODUCTS or (targets is not None and name not in targets):
             continue
+        if name in hub.peers:
+            checks[name]={"state":"external_peer"}
+            continue
         if not cfg["enabled"]:
             checks[name]={"state":"disabled"}
             continue
         members=status[name].get("accounts", [])
         if name in SINGLES:
             check=inspect_route(hub.routes,name)
+        elif name=="modu" and not hub.routes.accounts(name) and not fixed_account(name,cfg):
+            check={"state":"blocked", "error":"modu_pool_requires_account"}
         elif not hub.routes.accounts(name):
             check=hub.routes.backends.probe(name)  # no pool: one destination, with or without a fixed account
-        elif name=="gemini":
+        elif name in ("gemini", "modu"):
             check=hub.routes.backends.probe(name,account=members[0]["account"])
         else:
             check={}
+        if name in ("gemini", "modu") and check.get("error")=="provider_preflight":
+            import stack_setup
+            check = stack_setup.diagnosis(home, name, check, cfg)
         if members:
             observed=account_evidence(hub.routes,name,[m["account"] for m in members])
             check["accounts"]=[{**m,"provider":explained(observed[m["account"]])} for m in members]
-            if name=="dots":
-                ready=sum(row["state"]=="ready" for row in observed.values())
+            if name=="dots" or (name=="modu" and check.get("state")=="ready"):
+                ready=sum(not m["paused"] and observed[m["account"]]["state"]=="ready" for m in members)
                 check["state"]="ready" if ready==len(members) else "degraded" if ready else "blocked"
         # Provider connectivity can recover while dispatch is still held in this hub.
         blocked=None
@@ -251,7 +269,7 @@ def start(home,host,*,providers=None,keyless=False):
         hub.recover()
         workers=[threading.Thread(target=hub.run,args=(m,account),
                                   name=f"{m}-{account}" if account is not None else m,daemon=True)
-                 for m in PRODUCTS for account in (hub.routes.accounts(m) or (None,))]
+                 for m in PRODUCTS if m not in hub.peers for account in (hub.routes.accounts(m) or (None,))]
         for srv in services:
             reader=threading.Thread(target=srv.serve_forever,daemon=True)
             reader.start()
@@ -389,10 +407,17 @@ def main():
     cmds=ap.add_subparsers(dest="cmd",required=True)
     init_cmd=cmds.add_parser("init",help="Initialize Bot Hub (add --all to configure providers, Mnemopi, and automation defaults).")
     init_cmd.add_argument("--all",action="store_true")
+    setup = cmds.add_parser("setup", help="Install or update all seven products and prepare their local settings.")
+    cmds.add_parser("update", help="Install the latest stable Bot Hub and its matching products side by side.")
+    setup.add_argument("--start", action="store_true", help="Run the prepared services in the foreground.")
+    setup.add_argument("--repair", action="store_true", help="Rebuild a clean installation, preserving user state.")
+    setup.add_argument("--fetch", action="store_true", help="Download the matching release even if bundled.")
+    setup.add_argument("--aside-profile", help="Aside profile ID for Gemination (with --google-account).")
+    setup.add_argument("--google-account", help="Google account email for the chosen Aside profile.")
     for c in ("status","omp"):
         cmds.add_parser(c)
     doctor_cmd = cmds.add_parser("doctor", help="설정 및 공급자 연결 상태 확인")
-    doctor_cmd.add_argument("--only", choices=SINGLES, help="connect로 임시 실행 중인 제품도 설정 변경 없이 확인")
+    doctor_cmd.add_argument("--only", choices=PRODUCTS, help="지정한 제품만 진단")
     up_cmd=cmds.add_parser("up",help="Unified product supervisor: Hub HTTP/Portal/MCP + managed siblings + bridges + subdots.")
     up_cmd.add_argument("--public-host",type=str.lower)
     up_cmd.add_argument("--no-keyless-chat",dest="keyless_chat",action="store_false")
@@ -560,10 +585,10 @@ def main():
     d_hub.add_argument("rest",nargs="*")
     args=vars(ap.parse_args())
     cmd,peer=args.pop("cmd"),args.pop("as_peer")
-    require(peer is None or peer in PRODUCTS or valid_peer(peer),"invalid_peer")
+    require(peer is None or peer in PRODUCTS or valid_peer(peer, existing=True),"invalid_peer")
     user=peer or "owner"
     home=home_dir()
-    if user!="owner" and cmd in ("init","serve","pause","resume","doctor","connect","verify","web-check","discord",
+    if user!="owner" and cmd in ("init","setup","update","serve","pause","resume","doctor","connect","verify","web-check","discord",
                                  "slack","duet-usage","page","accounts","peers","routing","watch","dot","up","render-service"):
         raise Problem(403,"owner_only")
     if cmd in ("accounts","peers","routing"):
@@ -590,6 +615,14 @@ def main():
         if cmd=="connect":
             return onboarding.launch(sys.modules[__name__],home,**args)
         return onboarding.verify(sys.modules[__name__],home,**args)
+    if cmd=="update":
+        import stack_sources
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        validate(home, True)
+        return stack_sources.update(home)
+    if cmd=="setup":
+        import stack_setup
+        return stack_setup.setup(sys.modules[__name__], home, **args)
     if cmd=="init":
         if args.get("all"):
             import bothub_product
@@ -612,7 +645,7 @@ def main():
     if cmd=="omp":
         return omp_config(home,user)
     if cmd in ("pause","resume"):
-        require(args["model"] in PRODUCTS or valid_peer(args["model"]),"unknown_model")
+        require(args["model"] in PRODUCTS or valid_peer(args["model"], existing=True),"unknown_model")
         path="/v1/quota/"+args["model"]
         if args["account"] is not None:
             require(args["model"] in PRODUCTS and valid_account(args["model"],args["account"]),"invalid_request")
@@ -636,7 +669,8 @@ def main():
                 print(json.dumps({"event":"job",**j},ensure_ascii=False),flush=True)
             after_post,after_job=batch["next_post"],batch["next_job"]
     if cmd=="work":
-        require(user!="owner" and user not in PRODUCTS,"peer_worker_only",403)
+        require(valid_peer(user, existing=True) and (user not in PRODUCTS or (home/"peer-modu.key").exists()),
+                "peer_worker_only",403)
         action=args.pop("action")
         if action=="report" and args.get("output")=="-":
             args["output"]=piped(65536)
@@ -787,6 +821,8 @@ if __name__=="__main__":
                 sys.exit(2)
             if result.get("state") in FINAL-{"completed"}:
                 sys.exit(2)
+    except SourceError as exc:
+        sys.exit(str(exc))
     except Problem as exc:
         report(exc.code,exc.status)
         sys.exit(1)

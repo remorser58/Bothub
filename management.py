@@ -14,7 +14,7 @@ from types import ModuleType
 
 from core import ACTIVE, PRODUCTS, ROLES, SINGLES, Hub, Problem, require
 import peer_setup
-from providers import GatewayAuthError, _read_json, gemini_pool
+from providers import GatewayAuthError, _read_json, fixed_account, gemini_pool, modu_pool
 
 
 def arguments(cmds: argparse._SubParsersAction) -> None:
@@ -23,7 +23,7 @@ def arguments(cmds: argparse._SubParsersAction) -> None:
     actions = accounts.add_subparsers(dest="action", required=True)
     actions.add_parser("list").add_argument("model", choices=PRODUCTS, nargs="?")
     actions.add_parser("sync", help="Append registered accounts without sending a job.").add_argument(
-        "model", choices=(*SINGLES, "gemini"))
+        "model", choices=(*SINGLES, "gemini", "modu"))
     add = actions.add_parser("add", description="Dots members require --agent and --dot.")
     for parser in (add, actions.add_parser("remove")):
         parser.add_argument("model", choices=PRODUCTS)
@@ -63,8 +63,12 @@ def _discover(hub: Hub, model: str) -> list[str]:
     try:
         if model == "gemini":
             return list(gemini_pool(hub.routes.settings[model])[1])
+        if model == "modu":
+            return list(modu_pool(hub.routes.settings[model])[1])
         return hub.routes.registered(hub.routes.capabilities(model))
     except GatewayAuthError:
+        if model == "modu":
+            raise Problem(503, "modu_gateway_auth") from None
         raise Problem(503, "gemini_gateway_auth") from None
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
         raise Problem(503, "preflight_unavailable") from None
@@ -78,7 +82,7 @@ def _accounts(hub: Hub, model: str | None) -> dict[str, dict[str, dict]]:
         row = status[name]
         if "agents" in route or "accounts" in route:
             mode = "pool"
-        elif "account" in route or name == "dots":
+        elif name == "dots" or fixed_account(name, route) is not None:
             mode = "fixed"
         else:
             mode = "implicit"
@@ -91,7 +95,7 @@ def _pool_change(hub: Hub, args: argparse.Namespace) -> bool:
     """Preserve order, raw Dots overrides, and bindings for unaffected workers."""
     model = args.model
     cfg = hub.routes.settings[model]
-    require("account" not in cfg, "account_pool_fixed", 409)
+    require(fixed_account(model, cfg) is None, "account_pool_fixed", 409)
     dots = model == "dots"
     field = "agents" if dots else "accounts"
     aliases = hub.routes.accounts(model)

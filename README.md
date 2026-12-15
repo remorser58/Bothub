@@ -4,7 +4,7 @@
 
 # Bot Hub
 
-CLI 오케스트레이터가 Dots, Claude Duet, Meta Muse, Pickle, Keyring, Gemini Web 및 등록된 외부 피어 워커에 직접 작업을 맡기고 결과를 회수하는 개인용 로컬 허브입니다. 이름을 지정한 요청은 해당 서비스에만 전달되며(`auto`를 명시하고 소유자가 `routing`을 설정한 경우에만 역할별 정상 경로 우선순위로 라우팅), 에이전트 간 의뢰도 소유자가 허용한 방향에서만 가능합니다. Python 3.10 이상과 표준 라이브러리를 사용합니다.
+CLI 오케스트레이터가 Dots, Claude Duet, Meta Muse, Pickle, Keyring, Gemini Web, 모듀메이션 및 등록된 외부 피어 워커에 직접 작업을 맡기고 결과를 회수하는 개인용 로컬 허브입니다. 이름을 지정한 요청은 해당 서비스에만 전달되며(`auto`를 명시하고 소유자가 `routing`을 설정한 경우에만 역할별 정상 경로 우선순위로 라우팅), 에이전트 간 의뢰도 소유자가 허용한 방향에서만 가능합니다. Python 3.10 이상과 표준 라이브러리를 사용합니다.
 
 | 호출 이름 | 연결되는 저장소 | 작업 경로 |
 |---|---|---|
@@ -14,8 +14,9 @@ CLI 오케스트레이터가 Dots, Claude Duet, Meta Muse, Pickle, Keyring, Gemi
 | `pickle` | [Picklimation](https://github.com/remorser58/Picklimation) | Pickle 로컬/원격 MCP 커넥터 또는 macOS Accessibility · Android ADB · DroidPod(결제/예약 승인 게이트 포함)를 사용합니다. |
 | `keyring` | [Keyrimation](https://github.com/remorser58/Keyrimation) | Keyring 앱을 Android ADB · DroidPod · macOS Accessibility로 제어하며, 유료 젤리(Jelly) 보호 게이트(`free_quota_only` 기본)를 적용합니다. |
 | `gemini` | [Gemination](https://github.com/remorser58/gemination) | 브라우저 게이트웨이의 Chat Completions 계약을 확인하고 계정 풀에서는 지정한 계정만 씁니다. |
+| `modu` | [모듀메이션](https://github.com/remorser58/Modutomation) | 에이닷올·이음큐브·톡톡박사 중 한 곳을 지정해 로컬 게이트웨이로 전송합니다. |
 
-Bot Hub의 작업과 채팅 모델에 `dots2api`, `Duet2api`, `Muse2api`, `Pickle2api`, `Keyring2api`, `gemini2api`, 긴 이름(`dotomation`, `duetomation`, `musemation`, `picklimation`, `keyrimation`, `gemination`), 스마트 라우팅 `auto`, 또는 등록된 외부 피어 ID(`horon` 등)를 쓸 수 있습니다. Bot Hub에 중앙 추론 모델은 없습니다. 모델 호출, 앱에서 발생하는 사용량, 별도 오케스트레이터의 추론 비용은 해당 서비스에 귀속됩니다.
+Bot Hub의 작업과 채팅 모델에 `dots2api`, `Duet2api`, `Muse2api`, `Pickle2api`, `Keyring2api`, `gemini2api`, `modu2api`, 긴 이름(`dotomation`, `duetomation`, `musemation`, `picklimation`, `keyrimation`, `gemination`, `modutomation`), 스마트 라우팅 `auto`, 또는 등록된 외부 피어 ID(`horon` 등)를 쓸 수 있습니다. Bot Hub에 중앙 추론 모델은 없습니다. 모델 호출, 앱에서 발생하는 사용량, 별도 오케스트레이터의 추론 비용은 해당 서비스에 귀속됩니다.
 
 ## Discord와 Slack에서 시작하기
 
@@ -30,11 +31,23 @@ python3 -B bothub.py slack guide && python3 -B bothub.py slack setup
 
 Discord가 받는 권한은 소유자 한 명의 텍스트 요청으로 제한됩니다. Discord에서 작업 폴더 권한을 추가하거나 Claude 구독 사용을 승인할 수 없습니다. 기본 설정에서 Duet 전달은 차단됩니다. Muse 커넥터 경로에서는 앱이 작업을 가져와야 답변이 생깁니다.
 
-## 설치 파일 선택
+## 일곱 제품을 한 번에 설치하기
 
-[Bot Hub 릴리즈](https://github.com/remorser58/bothub/releases)에서 `bothub-stack-1.6.0.zip`을 받으면 허브와 핔동화·킬동화·뮺동화·듓동화가 함께 들어 있습니다. 압축을 풀고 `bothub` 폴더에서 실행하세요. 뮺동화와 듓동화는 허브와 전송 규격을 맞춘 전용 버전입니다. 기존 독립 CLI 폴더와 분리해서 설치하세요.
+[Bot Hub 릴리즈](https://github.com/remorser58/bothub/releases/latest)에서 `bothub-stack-1.7.0.zip`을 받으세요. 압축을 푼 뒤 `bothub` 폴더에서 실행합니다. macOS 또는 Linux와 Python 3.10 이상이 필요합니다.
 
-허브 단독 ZIP에서는 필요한 공급자가 없을 때만 `connect --fetch`를 사용하세요. 핔동화·킬동화는 Git으로 받습니다. 뮺동화·듓동화는 GitHub CLI(`gh`)와 이 비공개 릴리즈의 읽기 권한이 필요합니다. 허브는 ZIP의 SHA-256과 실행 파일별 해시를 확인하며 기존 폴더를 덮어쓰지 않습니다.
+```sh
+python3 -B bothub.py setup --start
+```
+
+첫 실행은 인터넷 연결이 필요합니다. 일곱 제품의 원본 지문을 확인하고, Bun 의존성을 잠금 파일대로 설치하고, Go로 Gemination 게이트웨이를 빌드합니다. Bun 1.4 이상과 Go 1.23 이상이 PATH에 없으면 macOS·Linux의 arm64와 x86_64에서는 공식 배포본을 받아 SHA-256을 검사합니다. 시스템 전역에는 설치하지 않습니다. 허브 단독 ZIP에서는 같은 명령이 GitHub CLI(`gh`)로 비공개 릴리즈에서 통합본을 받으므로 해당 저장소의 읽기 권한이 필요합니다.
+
+- `setup`은 일곱 경로를 활성화하고 준비한 뒤 종료합니다. 기존 허브를 먼저 중지하세요. 기존 포트, 키, 계정 목록과 대화 기록은 유지합니다. 이전에 꺼 둔 경로도 활성화하므로 일부 제품만 쓰려면 아래의 개별 연결 방식을 이용하세요.
+- 1.6에서 `modu`라는 외부 피어를 등록했다면 기존 홈에서는 그 피어와 기록을 유지합니다. 새 공급자와 같은 이름을 공유할 수 없으므로 일곱 제품을 설치할 때는 별도 `BOTHUB_HOME`을 지정하세요. `modu2api` 또는 `modutomation`이라는 기존 피어도 그대로 유지되며 이 이름보다 직접 지정한 `modu`가 새 공급자 호출에 적합합니다.
+- `setup --start`는 준비 후 로컬 서버를 실행합니다. 메신저는 자동 연결하지 않습니다. 두 번째 터미널에서 `python3 -B bothub.py doctor`로 상태를 확인하세요. 이후에는 `python3 -B bothub.py up --no-bridges`로 다시 기동하면 됩니다. 닷동화의 subdots 데몬은 별도로 유지됩니다. 종료하려면 `python3 -B bothub.py dot subdots hub stop`을 사용하세요.
+- Gemini를 쓰려면 로그인한 Aside 프로필 ID와 Google 계정을 지정해 `python3 -B bothub.py setup --aside-profile PROFILE_ID --google-account EMAIL --start`를 실행하세요. 프로필을 지정하지 않으면 해당 서버만 설정 대기로 남습니다. 이미 별도로 관리하는 게이트웨이는 기존 설정을 사용합니다.
+- 설치는 외부 계정에 로그인하거나 결제·구독 사용을 승인하지 않습니다. 닷동화는 작업자 등록, 듓동화는 승인, 커넥터 방식은 작업자 연결이 필요합니다. 모듀메이션은 계정별 상태를 표시합니다. 로컬 준비가 끝나도 외부 서비스의 가용성은 실제 사용 시 달라질 수 있습니다.
+- `python3 -B bothub.py update`는 GitHub 최신 정식 릴리즈를 검사하고, 새 버전이 있으면 해시를 검증한 후 별도 경로에 설치합니다. 출력된 새 실행 경로를 사용하세요. 제품 파일을 복구하려면 `python3 -B bothub.py setup --repair`를 실행하세요. 통합 원본까지 손상됐다면 `setup --fetch`로 다시 받으세요. 사용자 데이터와 예전 설치 폴더는 자동 삭제하지 않습니다.
+- 뮺동화와 듓동화는 허브와 전송 규격을 맞춘 전용 버전입니다. 기존 독립 CLI 폴더와 분리하세요. 기존 `connect --only all --prepare`는 네 Python 커넥터만 준비하며 전체 설치에는 `setup`을 사용합니다.
 
 ## 피클과 키링 통합 ZIP으로 시작하기
 
@@ -56,7 +69,7 @@ python3 -B bothub.py up --no-bridges --no-subdots
 
 실행한 터미널을 열어 두고 다른 터미널에서 `bothub` 폴더로 이동하세요. `python3 -B bothub.py doctor --only pickle`과 `python3 -B bothub.py doctor --only keyring`으로 계정별 상태를 확인합니다. 커넥터에서 작업자를 연결해야 실제 답변을 받을 수 있습니다. 기존 설정을 유지하면서 하나만 연결하려면 [개별 연결 안내](PROVIDERS.md)를 참고하세요.
 
-## 처음이라면
+## 커넥터만 개별 설치하기
 
 Mac이나 Linux에서 Python 3.10 이상과 GitHub 비공개 저장소를 읽을 수 있는 Git HTTPS 인증이 필요합니다. Bot Hub를 이미 받았다면 저장소 폴더에서 마지막 줄만 실행하세요.
 

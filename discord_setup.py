@@ -15,7 +15,7 @@ from providers import _read_json
 
 
 MODELS = ("dots", "duet", "muse", "gemini")
-ALLOWED_MODELS = (*MODELS, "pickle", "keyring", "auto")
+ALLOWED_MODELS = (*MODELS, "pickle", "keyring", "modu", "auto")
 PORTAL = "https://discord.com/developers/applications"
 PERMISSIONS = (1 << 10) | (1 << 11) | (1 << 16)
 _FIELDS = {"bot_id", "owner_id", "guild_id", "channel_id", "models"}

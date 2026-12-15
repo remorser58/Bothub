@@ -20,6 +20,7 @@ INCLUDE_PATTERNS = (
     "inbox.mjs",
     "lead.mjs",
     "pins.json",
+    "stack.lock.json",
     "peer.openapi.json",
     "README.md",
     "PROVIDERS.md",

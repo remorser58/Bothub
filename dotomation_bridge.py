@@ -266,6 +266,12 @@ def resolve_toolkit_root(home: Path, toolkit_root: Optional[Path] = None, *, fet
     env_root = os.environ.get("BOTHUB_DOTOMATION_ROOT")
     if env_root:
         candidates.append(Path(env_root))
+    if toolkit_root is None:
+        import stack_sources
+        root = stack_sources.active(home)
+        if root:
+            import sources
+            return sources.resolve_toolkit(root)
     candidates.extend([
         Path(home) / "sources" / "dotomation",
         Path(__file__).resolve().parent.parent / "dotomation",

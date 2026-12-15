@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Bot Hub peers",
-    "version": "1.6.0"
+    "version": "1.7.0"
   },
   "servers": [
     {
@@ -30,7 +30,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 64,
-                    "description": "Target model (duet, muse, pickle, keyring, dots, gemini), 'auto', or a registered peer ID."
+                    "description": "Target model (duet, muse, pickle, keyring, dots, gemini, modu), 'auto', or a registered peer ID."
                   },
                   "prompt": {
                     "type": "string",
