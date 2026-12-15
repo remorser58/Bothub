@@ -4,9 +4,11 @@ from contextlib import closing, suppress
 import http.client
 import json
 import math
+import os
 import re
 import ssl
 import threading
+from urllib.parse import urlsplit
 
 from providers import _deadline, unique_fields
 
@@ -43,7 +45,14 @@ def _connect():
             tls.minimum_version = ssl.TLSVersion.TLSv1_2
             tls.load_default_certs()
             tls.set_alpn_protocols(["http/1.1"])
-            conn = http.client.HTTPSConnection("discord.com", timeout=_DIAL_SECONDS, context=tls)
+            proxy = os.environ.get("BOTHUB_HTTPS_PROXY", "").strip()
+            if proxy:
+                parsed = urlsplit(proxy)
+                conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 8080,
+                                                   timeout=_DIAL_SECONDS, context=tls)
+                conn.set_tunnel("discord.com", 443)
+            else:
+                conn = http.client.HTTPSConnection("discord.com", timeout=_DIAL_SECONDS, context=tls)
             conn.connect()
         except Exception:
             if conn is not None:
