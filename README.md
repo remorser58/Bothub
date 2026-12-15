@@ -238,6 +238,7 @@ Bot Hub 1.6부터 카탈리(Cataly)와 SuperAgent는 각자의 대화방에서 �
 1. 허브를 중지하고 Bot Hub 폴더에서 필요한 리드만 설정하세요. 예시는 핔동화와 킬동화를 사용합니다.
    - 통합 ZIP을 처음 설치할 때는 다른 초기화 명령보다 먼저 `python3 -B bothub.py init --all`을 실행하세요. 이어서 `python3 -B bothub.py connect --only pickle --prepare`와 `python3 -B bothub.py connect --only keyring --prepare`로 두 제품을 준비하세요.
    - 기존 설치도 허브를 멈춘 뒤 먼저 `python3 -B bothub.py init --all`을 실행하세요. 이전 설정과 키를 유지하면서 1.4 같은 구버전에 없는 제품 키를 생성합니다. 단독 설치에서는 사용할 제품도 설치하세요.
+   - 1.4 연결 마법사를 사용했다면 `connect --prepare` 전에 `$BOTHUB_HOME/bothub.omp.json`(기본 `~/.bothub/bothub.omp.json`)을 같은 폴더의 사용하지 않는 이름으로 옮겨 보관하세요. 예를 들어 `bothub.omp.json.1.4.bak`을 사용할 수 있습니다. 1.6은 기존 파일의 내용이 다르면 덮어쓰지 않고 중단합니다. 새 파일이 생성되면 필요한 사용자 설정만 비교해 옮기세요. OMP의 원래 `mcp.json`은 그대로 두세요.
    - 기존 `$BOTHUB_HOME/config.json`(기본 `~/.bothub/config.json`)에 `pickle`이나 `keyring` 항목이 없으면 [공급자 설정 예시](PROVIDERS.md)에서 필요한 항목 전체를 추가하세요. 기존 설정을 덮어쓰지 말고 사용할 제품의 `enabled`만 `true`로 바꾼 다음 준비하지 않은 제품만 위의 `connect` 명령으로 설정하세요.
 
 ```sh

@@ -111,12 +111,13 @@ def inspect_route(routes,name):
         if name in DEVICE_MODELS:
             reasons = record["account_state"]
             if kind == "connector":
-                missing = [a for a in configured if reasons.get(a) == "connector_requires_worker"]
-                if missing:
-                    for alias, info in account_evidence(routes, name, missing).items():
-                        if info["state"] == "paused":
-                            reasons[alias] = info.get("reason", "unknown")
-                        elif info["state"] != "registered":
+                # Readiness summarizes the pool. A held account has its own recovery action.
+                unavailable = (configured & registered) - idle
+                if unavailable:
+                    for alias, evidence in account_evidence(routes, name, unavailable).items():
+                        if evidence["state"] == "paused":
+                            reasons[alias] = evidence.get("reason", "unknown")
+                        elif evidence["state"] != "registered" and reasons[alias] == "connector_requires_worker":
                             reasons[alias] = "unknown"
             states = {}
             for alias in sorted(configured):
