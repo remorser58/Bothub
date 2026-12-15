@@ -355,6 +355,7 @@ class Handler(BaseHTTPRequestHandler):
                     "tools":False,"duet":"upstream_attestation_required",
                     "models":{k:v for k,v in PRODUCTS.items() if k not in hub.peers},
                     "responses":True,"routing":"explicit_auto_only","smart_routing_model":"auto",
+                    "auto_fallback":"before_dispatch_or_confirmed_rejection",
                     "idempotency":{"header":"Idempotency-Key","unknown_outcome":"not_resent"},
                     "chat_wait_seconds":self.server.chat_wait,"prompt_bytes":PROMPT_BYTES,
                     "usage":False,"chat_controls_ignored":list(chat.IGNORED),

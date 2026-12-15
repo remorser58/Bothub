@@ -1,4 +1,4 @@
-"""Bot Hub. One explicit destination, one durable request, no inference fallback."""
+"""Bot Hub. Named routes stay pinned. Explicit auto jobs may switch on a confirmed refusal."""
 import argparse
 from contextlib import ExitStack, contextmanager
 import fcntl

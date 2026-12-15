@@ -17,7 +17,7 @@ _MAX_BYTES = 4 * 1024 * 1024
 _DIAL_SECONDS = 8
 _IO_SECONDS = 12
 _DIALS = threading.BoundedSemaphore(4)
-_AGENT = "DiscordBot (https://github.com/remorser58/bothub, 1.0)"
+_AGENT = "DiscordBot (https://github.com/remorser58/Bothub, 1.0)"
 _CODES = {401:"discord_unauthorized", 403:"discord_forbidden", 404:"discord_not_found"}
 
 

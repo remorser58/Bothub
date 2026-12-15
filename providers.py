@@ -287,6 +287,14 @@ def _send_chat(conn, config, token, model, key, instruction, mark_sent, **header
     return _http(conn, config, token, body, key, **headers)
 
 
+def _clear_refusal(data):
+    """An error cannot establish non-delivery if it also carries delivery evidence."""
+    evidence = {"choices", "output", "id", "job_id", "handle", "state", "receipt"}
+    return all(isinstance(part, dict) and not evidence.intersection(part)
+               and part.get("dispatch_started", False) is False and part.get("accepted_at") is None
+               for part in (data, data.get("error", {})))
+
+
 def _chat_output(data, token):
     _require("error" not in data and data.get("object") == "chat.completion")
     choices = data.get("choices")
@@ -343,9 +351,22 @@ def _gemini_request(conn, config, token, pool, check_pool, key, instruction, mar
         _require(pins == [config.get("account")])
     if status != 200:
         code = _obj(data.get("error", {})).get("code")
+        # A known, completed generation (even a failed one) has a receipt.
+        if not _clear_refusal(data):
+            return {"state": "uncertain", "error": "gemini_unknown_delivery"}
+        declined = not receipt and not headers.get_all("X-Gemination-Dispatch", [])
         if status in (401, 403):
             reason = "gemini_browser_login" if code == "browser_login_required" else "gemini_gateway_auth"
+            if declined and code in ("browser_login_required", "invalid_api_key"):
+                return {"state": "login_required", "error": reason, "rejected": True}
             return {"state": "login_required", "error": reason}
+        if declined and status == 429:
+            if code in ("pool_cooldown", "google_sorry_cooldown", "gemini_error_cooldown"):
+                return {"state": "failed", "error": "gemini_cooldown", "rejected": True}
+            if code in ("quota_exhausted", "quota_exceeded", "waiting_for_quota"):
+                return {"state": "quota_exhausted", "error": "gemini_limit", "rejected": True}
+            if code in ("browser_busy", "journal_busy", "pool_unavailable"):
+                return {"state": "failed", "error": "gemini_busy", "rejected": True}
         if code in ("pool_cooldown", "google_sorry_cooldown", "gemini_error_cooldown"):
             return {"state": "failed", "error": "gemini_cooldown"}
         if code in ("quota_exhausted", "quota_exceeded", "waiting_for_quota"):
@@ -405,6 +426,21 @@ def _modu_request(conn, config, token, pool, key, instruction, mark_sent):
     pins = headers.get_all("X-Modutomation-Account", [])
     if pins:
         _require(pins == [account])
+    if status != 200 and (not _clear_refusal(data)
+                          or headers.get_all("X-Modu-Fallback-Used", []) not in ([], ["false"])
+                          or account and (headers.get_all("X-Modu-Provider", []) not in ([], [account])
+                                          or data.get("provider", account) != account)):
+        return {"state": "uncertain", "error": "modu_unknown_delivery"}
+    if status != 200 and account and not receipt:
+        code = _obj(data.get("error", {})).get("code")
+        rejection = {
+            (401, "login_required"): ("login_required", "modu_login_required"),
+            (429, "quota_exhausted"): ("quota_exhausted", "modu_limit"),
+            (429, "provider_cooldown"): ("failed", "modu_cooldown"),
+            (409, "session_busy"): ("failed", "modu_busy"),
+        }.get((status, code))
+        if rejection:
+            return {"state": rejection[0], "error": rejection[1], "rejected": True}
     if status != 200:
         code = _obj(data.get("error", {})).get("code")
         if status in (401, 403):

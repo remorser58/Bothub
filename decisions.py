@@ -392,7 +392,7 @@ class DecisionStore:
                     importance=0.7,
                     author_id=str(actor_id),
                     tags=["decision", result["tier"]],
-                    share_to_shared=True,
+                    share_to_shared=result["platform"] != "discord",
                 )
             except Exception:
                 pass

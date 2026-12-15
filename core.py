@@ -18,7 +18,7 @@ from contextlib import closing, contextmanager, nullcontext
 import conversation
 
 from providers import (ACCOUNT_ID, GatewayAuthError, Providers, account_configs, dots_ready, fixed_account,
-                       gemini_pool, modu_pool, valid_account, _secret, _deadline, _read_json)
+                       gemini_pool, modu_pool, valid_account, _clear_refusal, _secret, _deadline, _read_json)
 
 PRODUCTS = {"duet":"duetomation", "muse":"musemation", "pickle":"picklimation", "keyring":"keyrimation",
             "dots":"dotomation","gemini":"gemination","modu":"modutomation"}
@@ -80,6 +80,14 @@ FAILURE_SECONDS = 60
 AUTO_KEY_SECONDS = 2 * 86400
 # Additive tables. Earlier releases ignore them, so user_version stays 1.
 ADDED_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS auto_routes(job TEXT PRIMARY KEY,remaining TEXT NOT NULL,
+       history TEXT NOT NULL)""",
+    # Only claims displaced by a handoff live here. The current claim stays on the job.
+    """CREATE TABLE IF NOT EXISTS auto_dispatches(job TEXT NOT NULL,model TEXT NOT NULL,
+       account TEXT,sent_at INTEGER NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS auto_limits ON auto_dispatches(model,sent_at)",
+    "CREATE TABLE IF NOT EXISTS discord_jobs(job TEXT PRIMARY KEY)",
+    "CREATE INDEX IF NOT EXISTS auto_sent_accounts ON auto_dispatches(model,account,sent_at)",
     """CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,title TEXT NOT NULL,
        members TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS posts(seq INTEGER PRIMARY KEY AUTOINCREMENT,thread TEXT NOT NULL,
@@ -188,6 +196,7 @@ HINTS = {
     "cancelled": "The job was cancelled. Nothing is sent again on its own.",
     "blocked": "The job was refused before delivery. Nothing was sent.",
     "provider_preflight": "The provider's local service was not ready. Nothing was sent. Check it, then send again.",
+    "connector_requires_worker": "Connect the service worker and run bothub.py doctor before using auto.",
     # Both codes also end a job that was already running at the provider, as uncertain.
     "route_unavailable": "The route could not be checked. A blocked job was never sent. An uncertain job had "
                          "started: check the provider for it before sending again.",
@@ -379,8 +388,10 @@ HINTS = {
     "discord_invalid_id": "Discord ids are numbers of 15 to 20 digits. Copy them with Developer Mode on.",
     "discord_invalid_bot_token": "That does not have the shape of a Discord bot token. Copy it again from "
                                  "the Developer Portal.",
-    "discord_invalid_bot_count": "Answer 1 or 4 in setup. A hand-written discord/config.json may hold one "
-                                 "to four bots.",
+    "discord_invalid_bot_count": "Choose 1, 4 or 7 in setup, or configure one to seven bots in discord/config.json.",
+    "discord_space_scope": "Check the bot, project members, room parent and owner permissions. Use discord spaces for setup.",
+    "discord_space_name": "Use 1–40 letters, digits, underscores or hyphens for project and task names.",
+    "discord_space_pending": "Verify the previous creation in Discord and repeat the original spaces, project or task command.",
     "discord_invalid_config": "A bot entry in discord/config.json has missing or unknown fields. Restore the "
                               "file that setup wrote.",
     "discord_invalid_owner": "The owner id must be your own Discord user, not the bot's id.",
@@ -751,7 +762,12 @@ def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None
     timeout = 6 + wait
     # Only idempotent GET reads may evict and reopen a stale keep-alive socket. POSTs NEVER retry.
     for attempt in range(2 if payload is None else 1):
-        conn = _POOL.acquire(port, timeout)
+        try:
+            conn = _POOL.acquire(port, timeout)
+        except OSError:
+            if payload is not None and path == "/v1/jobs":
+                raise Problem(503, "preflight_unavailable") from None
+            raise
         keep = False
         try:
             with _deadline(conn.sock, 8 + wait):
@@ -1052,7 +1068,12 @@ class Routes:
                 require(cap.get("workspace") in GRANTS[GRANTS.index(ws):],"workspace_disabled",403)
             if account is not None:
                 require(account in self.registered(cap),"unknown_account",409)
-            # Explicit connector jobs may queue before a worker connects. Auto must see a live worker.
+            # Named jobs may wait for their connector. Auto requires evidence since this startup.
+            if require_ready and name in ("muse", "duet") and transport == "connector":
+                info = cap.get("connection")
+                require(isinstance(info, dict) and info.get("transport") == transport
+                        and type(info.get("worker_seen_at")) is int and 0 < info["worker_seen_at"] <= time.time(),
+                        "connector_requires_worker", 409)
             if ":" in transport or (require_ready and name in DEVICE_MODELS):
                 idle,busy = self._availability(name, transport.partition(":")[0], cap, record=record)
                 if record is not None:
@@ -1106,7 +1127,7 @@ class Routes:
         if code not in (200,201):
             error = job.get("error")
             require(isinstance(error, dict) and isinstance(error.get("code"), str) and error["code"]
-                    and not {"id", "state", "output"}.intersection(job) and "job_id" not in error,
+                    and _clear_refusal(job),
                     "invalid_receipt", 502)
             err = error["code"]
             if code == 409 and model != "duet" and err == model + "_transport_changed":
@@ -1120,9 +1141,12 @@ class Routes:
             if err == "idempotency_conflict":
                 raise Problem(502, "invalid_receipt")
             if model in DEVICE_MODELS and code == 503 and error.get("scope") in ("account", "route") and err not in stops:
-                return dict(state="blocked", error="accounts_unavailable")
+                return dict(state="blocked", error="accounts_unavailable", rejected=err in (
+                    "connector_requires_worker", "device_provider_busy", "browser_provider_busy",
+                    "accounts_unavailable", "device_app_not_running", "browser_login_required"))
             if err == "device_account_unsupported" and model in DEVICE_MODELS:
                 err = "unknown_account"
+            rejected = code in (401, 403, 409, 429) and err in ("quota_exhausted", "login_required", "account_dispatch_cap", "accounts_paused")
             if account is not None and err in ("manual","accounts_paused","account_dispatch_cap","unknown_account",*stops):
                 # A sibling names a stop of the route and a stop of one worker account alike, and says
                 # in scope which it is. The member is held here only for its own stop. A stop of the
@@ -1130,18 +1154,21 @@ class Routes:
                 scope = job["error"].get("scope")
                 own = scope=="account" if scope in ("route","account") else self._own_stop(model,account,token)
                 if err=="unknown_account" or own:
-                    return (dict(state=err,error=err) if err in stops else
-                            dict(state="blocked",error="upstream_account_paused"))
+                    return (dict(state=err,error=err,rejected=rejected) if err in stops else
+                            dict(state="blocked",error="upstream_account_paused",rejected=rejected))
                 if err in stops:
-                    return dict(state=err,error=err,route_wide=True)
-                return dict(state="failed",error="upstream_rejected")
+                    return dict(state=err,error=err,route_wide=True,rejected=rejected)
+                return dict(state="failed",error="upstream_rejected",rejected=rejected)
             if err in stops:
-                return dict(state=err,error=err)
+                return dict(state=err,error=err,rejected=rejected)
             if code in (400,401,403,409,413,429):
-                return dict(state="failed",error="upstream_rejected")
+                return dict(state="failed",error="upstream_rejected",rejected=rejected)
             raise ValueError("delivery")
         self._check_receipt(row, job)
-        return single_status(model,job,account=account)
+        result = single_status(model,job,account=account)
+        if job.get("dispatch_started") is False and result["state"] in ("login_required", "quota_exhausted"):
+            result["rejected"] = True
+        return result
 
     @staticmethod
     def _transport(row) -> str:
@@ -1336,6 +1363,9 @@ class Hub:
 
     def _view(self,db,row,sender):
         out=visible(row)
+        route=db.execute("SELECT history FROM auto_routes WHERE job=?", (row["id"],)).fetchone()
+        if route:
+            out.update(requested_model="auto", route_history=json.loads(route[0]))
         if sender=="owner" and row["account"] is not None:
             out["account"] = row["account"]
         link=db.execute("SELECT thread FROM thread_jobs WHERE job=?",(row["id"],)).fetchone()
@@ -1482,8 +1512,10 @@ class Hub:
                                  "('queued','sending','running') GROUP BY account",(model,)))
         # Break ties by oldest assignment, using an indexed lookup per candidate.
         def rank(account):
-            last = db.execute("SELECT max(rowid) FROM jobs WHERE model=? AND account=?",
-                              (model,account)).fetchone()[0]
+            last = db.execute("""SELECT max(position) FROM (
+                SELECT max(rowid) AS position FROM jobs WHERE model=?1 AND account=?2
+                UNION ALL SELECT max(j.rowid) FROM auto_dispatches d JOIN jobs j ON j.id=d.job
+                WHERE d.model=?1 AND d.account=?2)""", (model,account)).fetchone()[0]
             return counts.get(account,0), last or 0
         return min(eligible,key=rank)
 
@@ -1509,49 +1541,84 @@ class Hub:
                            SELECT id FROM jobs WHERE model IN ({marks}) AND state IN ('queued','running'))""", peers)
         return expired
 
-    def _auto_candidates(self, db, sender, role, ws, thread_members, now):
+    def _auto_candidates(self, db, sender, role, ws, thread_members, now, *, remaining=None):
         routing = self.routes.settings.get("routing")
         require(isinstance(routing, dict) and routing, "routing_not_configured", 409)
         configured = routing.get(role) or routing.get("worker")
         require(isinstance(configured, list) and configured, "routing_not_configured", 409)
-        eligible = []
-        held_routes = {r[0] for r in db.execute("SELECT model FROM holds")}
-        for target in configured:
+        # Never expand an existing job's destination set after a restart or policy edit.
+        order = configured if remaining is None else [m for m in remaining if m in configured]
+        choices = []
+        for target in order:
             if target not in PRODUCTS and target not in self.peers:
                 continue
             if sender != "owner" and (sender + ">" + target not in self.edges or sender == target):
                 continue
-            if ws != "none" and (target not in SINGLES or (ws not in ("none", "read") and role != "worker")):
+            if ws != "none" and target not in SINGLES:
                 continue
             if thread_members is not None and target not in thread_members:
                 continue
-            if target in held_routes:
+            try:
+                members = self._eligible(db, target, now)
+                choices.append((target, members, None))
+            except Problem as exc:
+                choices.append((target, {}, exc.code))
+        return choices
+
+    def _eligible(self, db, target, now):
+        require(not db.execute("SELECT 1 FROM holds WHERE model=?", (target,)).fetchone(), "route_paused", 409)
+        queued = db.execute("SELECT count(*) FROM jobs WHERE model=? AND state='queued'", (target,)).fetchone()[0]
+        require(queued < 100, "queue_full", 429)
+        require(self._count(db, target, now) < self.cap, "quota_exhausted", 429)
+        if target in self.peers:
+            return {}
+        cfg = self.routes.settings.get(target, {})
+        require(cfg.get("enabled", True), "not_configured", 503)
+        members = account_configs(target, cfg)
+        fixed = fixed_account(target, cfg)
+        if members:
+            held = {r[0] for r in db.execute("SELECT account FROM account_holds WHERE model=?", (target,))}
+            members = {a: cfg for a, cfg in members.items() if a not in held}
+            require(members, "accounts_paused", 409)
+        elif fixed is not None:
+            require(not db.execute("SELECT 1 FROM account_holds WHERE model=? AND account=?",
+                                   (target, fixed)).fetchone(), "accounts_paused", 409)
+        else:
+            require(not self._unnamed(db, target), "account_hold_unnamed", 409)
+        return members
+
+    def _choose_auto(self, choices, ws, history):
+        # Preflight can perform network I/O. Never run this inside a ledger transaction.
+        for index, (target, members, skipped) in enumerate(choices):
+            if skipped:
+                history.append({"model": target, "reason": skipped})
                 continue
-            if db.execute("SELECT count(*) FROM jobs WHERE model=? AND state='queued'", (target,)).fetchone()[0] >= 100:
-                continue
-            if self._count(db, target, now) >= self.cap:
-                continue
-            if target in self.peers:
-                eligible.append((target, {}))
-                continue
-            cfg = self.routes.settings.get(target, {})
-            if not cfg.get("enabled", True):
-                continue
-            members = account_configs(target, cfg)
-            fixed = fixed_account(target, cfg)
-            if members:
-                acct_holds = {r[0] for r in db.execute("SELECT account FROM account_holds WHERE model=?", (target,))}
-                members = {alias: member for alias, member in members.items() if alias not in acct_holds}
-                if not members:
-                    continue
-            elif fixed is not None:
-                if db.execute("SELECT 1 FROM account_holds WHERE model=? AND account=?", (target, fixed)).fetchone():
-                    continue
-            elif self._unnamed(db, target):
-                continue
-            eligible.append((target, members))
-        require(eligible, "no_healthy_route", 409)
-        return eligible
+            try:
+                if target in self.peers:
+                    binding, groups = digest(["peer", target]), []
+                else:
+                    checks = {"require_ready": True} if target in SINGLES and "key_file" in self.routes.settings[target] else {}
+                    if members:
+                        binding, groups = self.routes.admission(target, ws, members, **checks)
+                    else:
+                        binding, groups = self.routes.precheck(target, ws, **checks), []
+                    # An automatic handoff cannot opt into a paid plan on the user's behalf.
+                    if history and ((target == "duet" and ":claude_plan_opt_in:" in binding) or
+                                    (target == "keyring" and binding.endswith(":jelly_spend_opt_in"))):
+                        history.append({"model": target, "reason": "billing_guard"})
+                        continue
+                remaining = [name for name, _, _ in choices[index + 1:]]
+                return target, members, binding, groups, remaining
+            except Problem as exc:
+                history.append({"model": target, "reason": exc.code})
+        raise Problem(409, "no_healthy_route")
+
+    def _assign(self, db, model, members, binding, groups):
+        account = None
+        if members:
+            account = self._select_account(db, model, groups)
+            binding = self.routes.pin(model, binding, account, members[account])
+        return account, binding
 
     def submit(self,sender,key,data):
         require(isinstance(key,str) and re.fullmatch("[a-zA-Z0-9._:-]{1,96}",key),"invalid_idempotency_key")
@@ -1583,24 +1650,9 @@ class Hub:
                     self._member(db,sender,model,thread)
             candidates_auto = self._auto_candidates(db, sender, role, ws, thread_members, int(time.time())) if model == "auto" else None
         candidates = []
+        history = []
         if model == "auto":
-            selected = None
-            for cand, members in candidates_auto:
-                if cand in self.peers:
-                    selected = (cand, {}, digest(["peer", cand]), [])
-                    break
-                checks = {"require_ready": True} if cand in DEVICE_MODELS else {}
-                try:
-                    if members:
-                        binding, groups = self.routes.admission(cand, ws, members, **checks)
-                    else:
-                        binding, groups = self.routes.precheck(cand, ws, **checks), []
-                    selected = (cand, members, binding, groups)
-                    break
-                except Problem:
-                    continue
-            require(selected is not None, "no_healthy_route", 409)
-            model, members, binding, candidates = selected
+            model, members, binding, candidates, remaining = self._choose_auto(candidates_auto, ws, history)
         elif model in self.peers:
             members = {}
             binding = digest(["peer", model])
@@ -1629,10 +1681,9 @@ class Hub:
                 require(members or fixed is not None or not self._unnamed(db,model),"account_hold_unnamed",409)
             n=db.execute("SELECT count(*) FROM jobs WHERE model=? AND state='queued'",(model,)).fetchone()[0]
             require(n<100,"queue_full",429)
-            account=None
-            if members:
-                account=self._select_account(db,model,candidates)
-                binding=self.routes.pin(model,binding,account,members[account])
+            if candidates_auto is not None:
+                self._eligible(db, model, int(time.time()))
+            account, binding = self._assign(db, model, members, binding, candidates)
             uid,now=str(uuid.uuid4()),int(time.time())
             stored=prompt
             if thread:
@@ -1644,6 +1695,12 @@ class Hub:
             db.execute("""INSERT INTO jobs(id,sender,model,idem,fingerprint,role,workspace,prompt,
                      route,state,created_at,deadline,account) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?)""",
                      (uid,sender,model,idem,request_digest,role,ws,stored,binding,now,now+ttl,account))
+            if sender == "owner" and key.startswith("discord."):
+                # Discord prompts and results must never silently cross rooms via model memory.
+                db.execute("INSERT INTO discord_jobs(job) VALUES(?)", (uid,))
+            if candidates_auto is not None:
+                db.execute("INSERT INTO auto_routes(job,remaining,history) VALUES(?,?,?)",
+                           (uid, json.dumps(remaining), json.dumps(history)))
             out=self._view(db,self._get(db,sender,uid),sender)
         self._wake(model,account)
         self.notify()
@@ -2134,15 +2191,17 @@ class Hub:
                 # The jobs of a route with one fixed account carry no member: count them as its own.
                 active={ (a,s):n for a,s,n in db.execute("SELECT COALESCE(account,?),state,count(*) FROM jobs "
                         "WHERE model=? AND state IN ('queued','sending','running') GROUP BY 1,2",(fixed,model)) }
-                # One range per named account. Historical and removed accounts still count toward
+                # Indexed ranges per named account. Historical and removed accounts still count toward
                 # the route limit but never require sorting the route's entire recent history.
-                placeholders=",".join(["(?)"]*len(members))
+                accounts=(*members,None) if fixed else members
+                placeholders=",".join(["(?)"]*len(accounts))
+                window=(model,now-18000)
                 sent=dict(db.execute(f"""WITH members(name) AS (VALUES {placeholders})
-                    SELECT name,(SELECT count(*) FROM jobs WHERE model=? AND account=name AND sent_at>?)
-                    FROM members""",(*members,model,now-18000)))
+                    SELECT name,(SELECT count(*) FROM jobs WHERE model=? AND account IS name AND sent_at>?)
+                              + (SELECT count(*) FROM auto_dispatches WHERE model=? AND account IS name AND sent_at>?)
+                    FROM members""",(*accounts,*window,*window)))
                 if fixed:
-                    sent[fixed]+=db.execute("SELECT count(*) FROM jobs WHERE model=? AND account IS NULL "
-                                            "AND sent_at>?",(model,now-18000)).fetchone()[0]
+                    sent[fixed]+=sent[None]
                 result[model]["accounts"]=[{"account":a,"paused":holds.get(a),"dispatches_5h":sent.get(a,0),
                                            "queued":active.get((a,"queued"),0),
                                            "in_flight":active.get((a,"sending"),0)+active.get((a,"running"),0)}
@@ -2168,11 +2227,15 @@ class Hub:
         if sender=="owner":
             fields+=("account",)
         with self.tx(write=False) as db:
-            rows=db.execute(f"""SELECT j.rowid AS position,{','.join('j.'+f for f in fields)},t.thread
-                                FROM jobs j LEFT JOIN thread_jobs t ON t.job=j.id WHERE {scope}
+            rows=db.execute(f"""SELECT j.rowid AS position,{','.join('j.'+f for f in fields)},t.thread,a.history
+                                FROM jobs j LEFT JOIN thread_jobs t ON t.job=j.id
+                                LEFT JOIN auto_routes a ON a.job=j.id WHERE {scope}
                                 ORDER BY j.rowid DESC LIMIT ?""",(*values,LIST_JOBS+1)).fetchall()
         shown=rows[:LIST_JOBS]
         items=[{k:row[k] for k in (*fields,"thread") if row[k] is not None} for row in shown]
+        for item, row in zip(items, shown):
+            if row["history"] is not None:
+                item.update(requested_model="auto", route_history=json.loads(row["history"]))
         return {"jobs":items,"next_after":shown[-1]["position"] if shown else after,
                 "more":len(rows)>LIST_JOBS}
 
@@ -2187,14 +2250,21 @@ class Hub:
         # directly, so older history is not read. The plus keeps an agent's query on that index.
         states=(*ACTIVE,*sorted(FINAL))
         targets=(*PRODUCTS,*sorted(self.peers))
-        scope=(f"model IN ({','.join('?'*len(targets))}) AND state IN ({','.join('?'*len(states))}) "
-               "AND created_at>=?"+("" if sender=="owner" else " AND +sender=?"))
+        models=','.join('?'*len(targets))
+        scope="created_at>=?"+("" if sender=="owner" else " AND +sender=?")
+        values=(start,) if sender=="owner" else (start,sender)
         with self.tx(write=False) as db:
+            # Prior attempts add sends on the request's local day, never another job or outcome.
             rows=db.execute(f"""SELECT date(created_at,'unixepoch','localtime') AS day,model,state,
                                 count(*) AS asked,count(sent_at) AS sent,
                                 sum(CASE WHEN state='completed' THEN ended_at-created_at END) AS seconds
-                                FROM jobs WHERE {scope} GROUP BY day,model,state""",
-                            (*targets,*states,start,*(() if sender=="owner" else (sender,)))).fetchall()
+                                FROM jobs WHERE model IN ({models}) AND state IN ({','.join('?'*len(states))})
+                                AND {scope} GROUP BY day,model,state
+                                UNION ALL
+                                SELECT date(created_at,'unixepoch','localtime') AS day,d.model,NULL,0,count(*),NULL
+                                FROM auto_dispatches d JOIN jobs j ON j.id=d.job
+                                WHERE d.model IN ({models}) AND d.sent_at>=? AND {scope} GROUP BY day,d.model""",
+                            (*targets,*states,*values,*targets,start,*values)).fetchall()
         linked_peers = sorted(p for p in self.peers if any(e.endswith(">" + p) for e in self.edges))
         totals={m:{} for m in (*PRODUCTS, *linked_peers) if sender=="owner" or sender+">"+m in self.edges}
         # Noon of each day: an hour moved by daylight saving stays inside the same date.
@@ -2204,8 +2274,9 @@ class Hub:
                            by_day.setdefault(row["day"],{}).setdefault(row["model"],{})):
                 bucket["asked"]=bucket.get("asked",0)+row["asked"]
                 bucket["sent"]=bucket.get("sent",0)+row["sent"]
-                states=bucket.setdefault("states",{})
-                states[row["state"]]=states.get(row["state"],0)+row["asked"]
+                if row["asked"]:
+                    states=bucket.setdefault("states",{})
+                    states[row["state"]]=states.get(row["state"],0)+row["asked"]
                 bucket["seconds"]=bucket.get("seconds",0)+(row["seconds"] or 0)
         def shown(bucket):
             answered=bucket.get("states",{}).get("completed",0)
@@ -2217,7 +2288,9 @@ class Hub:
 
     @staticmethod
     def _count(db,model,now):
-        return db.execute("SELECT count(*) FROM jobs WHERE model=? AND sent_at>?",(model,now-18000)).fetchone()[0]
+        return db.execute("""SELECT (SELECT count(*) FROM jobs WHERE model=?1 AND sent_at>?2)
+                                 + (SELECT count(*) FROM auto_dispatches WHERE model=?1 AND sent_at>?2)""",
+                          (model,now-18000)).fetchone()[0]
 
     def claim(self,model,account=None):
         with self.tx() as db:
@@ -2250,6 +2323,60 @@ class Hub:
                        " ORDER BY j.created_at,j.rowid LIMIT 1",args).fetchone()
         return dict(row) if row else None
 
+    def _advance_auto(self, row, result):
+        """Move only a proven unsent request, atomically, keeping its key, prompt and deadline."""
+        uid, sender, prior = row["id"], row["sender"], row["model"]
+        with self.tx(write=False) as db:
+            saved = db.execute("SELECT remaining,history FROM auto_routes WHERE job=?", (uid,)).fetchone()
+            if not saved or row["deadline"] <= int(time.time()) or row["workspace"] != "none":
+                return False
+            old = self._get(db, sender, uid)
+            if old["state"] != "sending" or old["model"] != prior:
+                return False
+            link = db.execute("SELECT thread FROM thread_jobs WHERE job=?", (uid,)).fetchone()
+            members = set(json.loads(self._thread(db, sender, link[0])["members"])) if link else None
+            choices = self._auto_candidates(db, sender, row["role"], row["workspace"], members,
+                                            int(time.time()), remaining=json.loads(saved["remaining"]))
+        history = json.loads(saved["history"])
+        reason = result.get("error") or result["state"]
+        history.append({"model": prior, "reason": reason})
+        try:
+            dest, pool, binding, groups, rest = self._choose_auto(choices, row["workspace"], history)
+        except Problem as exc:
+            if exc.code != "no_healthy_route":
+                raise
+            result["exhausted_history"] = history
+            return False
+        with self.tx() as db:
+            now = int(time.time())
+            current = self._get(db, sender, uid)
+            if current["state"] != "sending" or current["model"] != prior or current["deadline"] <= now:
+                return False
+            self.access(sender, dest, row["workspace"])
+            if link:
+                self._member(db, sender, dest, link[0])
+            self._eligible(db, dest, now)
+            account, binding = self._assign(db, dest, pool, binding, groups)
+            self._record_hold(db, row, result)
+            db.execute("INSERT INTO auto_dispatches(job,model,account,sent_at) VALUES(?,?,?,?)",
+                       (uid, prior, current["account"], current["sent_at"]))
+            db.execute("""UPDATE jobs SET model=?,route=?,account=?,state='queued',sent_at=NULL,prompt=?
+                          WHERE id=? AND state='sending' AND model=?""",
+                       (dest, binding, account, row["prompt"], uid, prior))
+            db.execute("UPDATE auto_routes SET remaining=?,history=? WHERE job=?",
+                       (json.dumps(rest), json.dumps(history), uid))
+        self._wake(dest, account)
+        self.notify()
+        return True
+
+    def _record_hold(self, db, row, result):
+        model, state = row["model"], result["state"]
+        if state in HOLDS:
+            shared = result.get("route_wide") or result.get("error") in _GATEWAY_AUTH
+            self._hold(db, model, state, None if shared else row["account"])
+        elif row["account"] is not None and result.get("error") in ACCOUNT_HOLDS:
+            self._hold(db, model, result["error"], row["account"])
+
     def step(self,model,account=None):
         row=self.claim(model,account)
         if not row:
@@ -2257,10 +2384,17 @@ class Hub:
         send=row["state"]=="queued"
         expected="sending" if send else "running"
         refused=False
+        can_advance=False
+        with self.tx(write=False) as db:
+            discord = db.execute("SELECT 1 FROM discord_jobs WHERE job=?", (row["id"],)).fetchone() is not None
         sending=row
         try:
             self.access(row["sender"],model,row["workspace"])
             pin={"account":row["account"]} if row["account"] is not None else {}
+            if send and model in SINGLES and "key_file" in self.routes.settings.get(model, {}):
+                with self.tx(write=False) as db:
+                    if db.execute("SELECT 1 FROM auto_routes WHERE job=?", (row["id"],)).fetchone():
+                        pin["require_ready"] = True
             binding=self.routes.precheck(model,row["workspace"],**pin) if send else self.routes.binding(model,**pin)
             if send and model=="gemini" and ":" not in row["route"]:
                 # Release 1.4.0 kept no pool with a job for one fixed account. It is still sent, and
@@ -2270,6 +2404,10 @@ class Hub:
             require(binding==(row["route"] if send else row["route"].split(":")[0]),"route_changed")
         except Exception as exc:
             code=exc.code if isinstance(exc,Problem) else "route_unavailable"
+            can_advance=send and isinstance(exc, Problem) and code in {
+                "preflight_unavailable", "accounts_unavailable", "accounts_paused", "not_configured",
+                "gemini_cooldown", "modu_cooldown", "modu_login_required", "connector_requires_worker", *_GATEWAY_AUTH,
+            }
             if send and (code in _GATEWAY_AUTH or code == "modu_login_required"):
                 # A refused gateway key stops every member. A provider login affects its member only.
                 refused=code in _GATEWAY_AUTH
@@ -2285,7 +2423,7 @@ class Hub:
                     result={"state":"expired" if unsent else "uncertain","error":"deadline"}
                 else:
                     wire_row = sending
-                    if send:
+                    if send and not discord:
                         try:
                             import mnemopi_store
                             wire_row = {**sending, "prompt": mnemopi_store.augment_prompt_for_dispatch(
@@ -2295,18 +2433,30 @@ class Hub:
                     result=self.routes.submit(wire_row) if send else self._read(row)
                     # The gateway can also refuse the key at the check on the send's own connection.
                     refused=send and result.get("unsent") is True and result.get("error") in _GATEWAY_AUTH
+                    can_advance=send and (result.get("unsent") is True or result.get("rejected") is True
+                                          or result.get("error") == "provider_preflight")
                 require(result["state"] in FINAL|{"running"})
                 if result["state"]=="running":
                     valid_text(result["handle"],512)
                 if result["state"]=="completed":
                     valid_text(result["output"],65536)
             except Problem as exc:
-                if send and exc.code=="route_changed":
-                    result={"state":"blocked","error":"route_changed"}
+                if send and exc.code in ("route_changed", "preflight_unavailable"):
+                    can_advance = exc.code == "preflight_unavailable"
+                    result={"state":"blocked","error":exc.code}
                 else:
                     result={"state":"uncertain","error":"delivery_unconfirmed"}
             except Exception:
                 result={"state":"uncertain","error":"delivery_unconfirmed"}
+        if (can_advance and result.get("state") in ("login_required", "quota_exhausted", "failed", "blocked")
+                and result.get("error") not in ("route_changed", "wrong_provider", "peer_denied")
+                and not result.get("handle") and not result.get("output")):
+            try:
+                if self._advance_auto(row, result):
+                    return True
+            except Problem:
+                # No eligible replacement. Record the original refusal and hold normally.
+                pass
         done=self._record(row,expected,result,refused)
         if done is not None:
             return done
@@ -2336,17 +2486,19 @@ class Hub:
             changed=db.execute("""UPDATE jobs SET state=?,handle=COALESCE(?,handle),output=?,error=?,ended_at=?
                         WHERE id=? AND state=?""",(state,result.get("handle"),result.get("output"),
                         result.get("error"),now if state in FINAL else None,row["id"],expected)).rowcount
-            if changed and state in HOLDS:
-                # A refused gateway key and a stop of a whole sibling are common to every member.
-                shared=result.get("route_wide") or result.get("error") in _GATEWAY_AUTH
-                self._hold(db,model,state,None if shared else row["account"])
-            elif changed and row["account"] is not None and result.get("error") in ACCOUNT_HOLDS:
-                self._hold(db,model,result["error"],row["account"])
+            if changed:
+                if "exhausted_history" in result:
+                    db.execute("UPDATE auto_routes SET remaining='[]',history=? WHERE job=?",
+                               (json.dumps(result["exhausted_history"]), row["id"]))
+                self._record_hold(db, row, result)
         if not changed and send and state=="running":
             self._cancel_external({**row,"handle":result["handle"]})
         if changed and (send or state in FINAL):
             self.notify()
         if changed and state == "completed" and result.get("output") and (self.path.parent / "memories").is_dir():
+            with self.tx(write=False) as db:
+                if db.execute("SELECT 1 FROM discord_jobs WHERE job=?", (row["id"],)).fetchone():
+                    return True
             try:
                 import mnemopi_store
                 mnemopi_store.retain(self.path.parent, model,
@@ -2402,8 +2554,9 @@ class Hub:
                     db.execute("SELECT 1 FROM account_holds WHERE model=? AND account=?",(model,held)).fetchone()
                     or account is None and self._unpinned(model) and self._unnamed(db,model)):
                 return max(.05,first-now)
-            last=db.execute("SELECT sent_at FROM jobs WHERE model=? AND sent_at>? "
-                            "ORDER BY sent_at DESC LIMIT 1 OFFSET ?",(model,now-18000,self.cap-1)).fetchone()
+            last=db.execute("""SELECT sent_at FROM jobs WHERE model=?1 AND sent_at>?2
+                               UNION ALL SELECT sent_at FROM auto_dispatches WHERE model=?1 AND sent_at>?2
+                               ORDER BY sent_at DESC LIMIT 1 OFFSET ?3""",(model,now-18000,self.cap-1)).fetchone()
             return max(.05,min(first,last[0]+18000)-now) if last else .05
 
     def run(self,model,account=None):

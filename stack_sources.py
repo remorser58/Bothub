@@ -72,7 +72,7 @@ def _obtain(stage, fetch):
     package = f'bothub-stack-{VERSION}.zip'
     with tempfile.TemporaryDirectory(dir=stage) as area:
         try:
-            subprocess.run(['gh', 'release', 'download', 'v'+VERSION, '-R', 'github.com/remorser58/bothub',
+            subprocess.run(['gh', 'release', 'download', 'v'+VERSION, '-R', 'github.com/remorser58/Bothub',
                             '--pattern', package, '--dir', area], check=True, timeout=150, stdin=subprocess.DEVNULL)
             with zipfile.ZipFile(Path(area) / package) as archive:
                 for entry in archive.infolist():
@@ -165,7 +165,7 @@ def update(home):
     import sys
     try:
         meta = json.loads(subprocess.check_output(
-            ['gh', 'api', 'repos/remorser58/bothub/releases/latest'], timeout=45, stdin=subprocess.DEVNULL))
+            ['gh', 'api', 'repos/remorser58/Bothub/releases/latest'], timeout=45, stdin=subprocess.DEVNULL))
         tag = meta['tag_name']
         if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag) or meta['draft'] or meta['prerelease']:
             raise SourceError('정식 릴리즈 태그를 확인하세요.')
@@ -177,7 +177,7 @@ def update(home):
         if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
             raise SourceError('릴리즈의 SHA-256을 확인하세요.')
         with tempfile.TemporaryDirectory(dir=home) as tmp:
-            subprocess.run(['gh', 'release', 'download', tag, '-R', 'github.com/remorser58/bothub',
+            subprocess.run(['gh', 'release', 'download', tag, '-R', 'github.com/remorser58/Bothub',
                             '--pattern', file, '--dir', tmp], timeout=150, check=True, stdin=subprocess.DEVNULL)
             archive = Path(tmp) / file
             if 'sha256:' + hashlib.sha256(archive.read_bytes()).hexdigest() != digest:

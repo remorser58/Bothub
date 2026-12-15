@@ -142,7 +142,7 @@ def _from_release(stage: Path, pin: dict) -> None:
         raise SourceError("Bot Hub의 pins.json에서 배포 파일 정보를 확인하세요.")
     archive = stage / spec["file"]
     try:
-        subprocess.run(["gh", "release", "download", spec["tag"], "--repo", "github.com/remorser58/bothub",
+        subprocess.run(["gh", "release", "download", spec["tag"], "--repo", "github.com/remorser58/Bothub",
                         "--pattern", archive.name, "--output", str(archive)], cwd=stage, check=True, timeout=90,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=0o077)
         if hashlib.sha256(_read(archive)).hexdigest() != spec["sha256"]:
