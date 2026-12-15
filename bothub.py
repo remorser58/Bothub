@@ -203,6 +203,22 @@ def doctor(home,targets=None):
             if name=="dots":
                 ready=sum(row["state"]=="ready" for row in observed.values())
                 check["state"]="ready" if ready==len(members) else "degraded" if ready else "blocked"
+        # Provider connectivity can recover while dispatch is still held in this hub.
+        blocked=None
+        if status[name]["paused"]:
+            check["hub_paused"]=status[name]["paused"]
+            blocked="route_paused"
+        elif not members and status[name].get("unnamed_holds"):
+            check["unnamed_holds"]=status[name]["unnamed_holds"]
+            blocked="account_hold_unnamed"
+        elif members and any(m["paused"] for m in members):
+            available=check.get("provider_accounts", {})
+            if not any(not m["paused"] and available.get(m["account"], {}).get("state") != "blocked"
+                       for m in members):
+                blocked="accounts_paused"
+        if blocked:
+            check["state"]="blocked"
+            check.setdefault("error",blocked)
         checks[name]=check
     return {name:explained(check) for name,check in checks.items()}
 
