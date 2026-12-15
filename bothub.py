@@ -14,8 +14,9 @@ import stat
 import sys
 import threading
 import time
+import urllib.parse
 
-from core import GRANTS, HINTS, PRODUCTS, NAMES, ROLES, FINAL, Hub, Routes, Problem, error_body, require, valid_peer
+from core import GRANTS, HINTS, PRODUCTS, SINGLES, NAMES, ROLES, FINAL, UUID, Hub, Routes, Problem, error_body, require, valid_peer
 from providers import account_configs, valid_account, _read_json, _secret
 from protocol import rpc, check, peer_spec
 from web import Endpoint, LIMIT
@@ -24,6 +25,8 @@ from web import Endpoint, LIMIT
 DEFAULTS = {
     "duet":{"enabled":True,"port":8087,"key_file":"~/.duetomation/owner.key"},
     "muse":{"enabled":True,"port":8089,"key_file":"~/.musemation/owner.key"},
+    "pickle":{"enabled":False,"port":8085,"key_file":"~/.picklimation/owner.key"},
+    "keyring":{"enabled":False,"port":8093,"key_file":"~/.keyrimation/owner.key"},
     "dots":{"enabled":False,"socket":"~/.subdots/c.sock","agent":"bothub-worker",
             "dot":"REV","project":"bothub"},
     "gemini":{"enabled":False,"port":8083,"model":"gemini-web",
@@ -78,11 +81,14 @@ def piped(limit):
 
 
 def validate_settings(data: dict) -> None:
-    require(DEFAULTS.keys() <= data.keys() <= DEFAULTS.keys() | {"peers"},"config_fields")
+    require((DEFAULTS.keys() - {"pickle", "keyring"}) <= data.keys() <= DEFAULTS.keys() | {"peers", "routing", "max_hops"},
+            "config_fields")
     peers=data.get("peers",[])
     require(isinstance(peers,list) and len(peers)<=32 and all(valid_peer(n) for n in peers)
             and len(set(peers))==len(peers),"invalid_peer")
     for target in PRODUCTS:
+        if target in ("pickle","keyring") and target not in data:
+            continue
         obj=data[target]
         require(type(obj) is dict and type(obj.get("enabled")) is bool,"invalid_route")
         extra = {"agents"} if target=="dots" else {"accounts"}
@@ -97,9 +103,18 @@ def validate_settings(data: dict) -> None:
             required = {"enabled"} if target=="dots" and pool else DEFAULTS[target].keys()
             require(required<=obj.keys(),"incomplete_config")
     edges=data["edges"]
-    allowed={x+">"+y for x in (*PRODUCTS,*peers) for y in PRODUCTS if x!=y}
+    allowed={x+">"+y for x in (*PRODUCTS,*peers) for y in (*PRODUCTS,*peers) if x!=y}
     require(type(edges) is list and all(type(e) is str and e in allowed for e in edges),
             "invalid_peer_route")
+    if "routing" in data:
+        routing=data["routing"]
+        require(type(routing) is dict and routing.keys()<=set(ROLES),"invalid_routing")
+        route_targets=set(PRODUCTS)|set(peers)
+        for targets in routing.values():
+            require(isinstance(targets,list) and 1<=len(targets)<=16 and len(set(targets))==len(targets)
+                    and all(type(t) is str and t in route_targets for t in targets),"invalid_routing")
+    if "max_hops" in data:
+        require(type(data["max_hops"]) is int and 1<=data["max_hops"]<=64,"invalid_max_hops")
     cap,wait=data["dispatch_cap_5h"],data["chat_wait"]
     require(type(cap) is int and 1<=cap<=10000 and type(wait) is int and 0<=wait<=600,
             "invalid_limits")
@@ -118,9 +133,14 @@ def load(home):
     validate(path)
     data=_read_json(path.read_bytes())
     validate_settings(data)
+    for optional_route in ("pickle","keyring"):
+        if optional_route not in data:
+            data[optional_route]=dict(DEFAULTS[optional_route])
     tokens={}
     for name in ("owner",*PRODUCTS,*data.get("peers",[])):
         p=credential_path(home,name)
+        if name in ("pickle","keyring") and not data[name]["enabled"] and not p.exists():
+            continue
         validate(p)
         k=_secret(p)
         require(re.fullmatch(r"[a-zA-Z0-9_-]{43}",k) and k not in tokens.values(),"invalid_key")
@@ -165,7 +185,7 @@ def doctor(home,targets=None):
             checks[name]={"state":"disabled"}
             continue
         members=status[name].get("accounts", [])
-        if name in ("duet","muse"):
+        if name in SINGLES:
             check=inspect_route(hub.routes,name)
         elif not hub.routes.accounts(name):
             check=hub.routes.backends.probe(name)  # no pool: one destination, with or without a fixed account
@@ -263,10 +283,24 @@ def send(home,user,path,body=None,key=None,wait=0):
 
 
 def call(home,user,name,args):
+    if name=="hub_events" and user=="owner":
+        thread_q=f"&thread={urllib.parse.quote(str(args['thread']))}" if args.get("thread") else ""
+        wait_v=int(args.get("wait",0))
+        return send(home,user,f"/v1/events?after_post={int(args.get('after_post',0))}&after_job={int(args.get('after_job',0))}&wait={wait_v}{thread_q}",wait=wait_v)
     check(name,args)
     wait=args.get("wait",0)
     if user!="owner":
         return send(home,user,"/peer/"+name,args,wait=wait)
+    if name=="hub_memory_retain":
+        return send(home,user,"/v1/memories",args)
+    if name=="hub_memory_recall":
+        bot_q=urllib.parse.quote(str(args.get("bot","owner")))
+        q_val=urllib.parse.quote(str(args["query"]))
+        lim_v=int(args.get("limit",8))
+        sh_v=int(bool(args.get("include_shared",True)))
+        return send(home,user,f"/v1/memories?bot={bot_q}&q={q_val}&limit={lim_v}&shared={sh_v}")
+    if name=="hub_memory_edit":
+        return send(home,user,"/v1/memories/edit",args)
     if name=="hub_delegate":
         task=args.copy()
         key=task.pop("key")
@@ -278,21 +312,16 @@ def call(home,user,name,args):
     if name=="hub_usage":
         return send(home,user,f"/v1/usage?days={args.get('days',7)}")
     if name=="hub_thread_open":
-        return send(home,user,"/v1/threads",{"title":args["title"],"members":args["members"]})
-    if name=="hub_thread_post":
-        return send(home,user,"/v1/threads/"+args["thread"]+"/posts",
-                    {k:v for k,v in args.items() if k!="thread"})
-    if name=="hub_thread_delete":
-        return send(home,user,"/v1/threads/"+args["thread"]+"/delete",{})
-    if name=="hub_thread_brief":
-        return send(home,user,"/v1/threads/"+args["thread"]+"/brief",
-                    {"text":args["text"]} if "text" in args else {})
+        return send(home,user,"/v1/threads",args)
+    if name in ("hub_thread_post","hub_thread_delete","hub_thread_brief"):
+        body=args.copy()
+        action="posts" if name=="hub_thread_post" else name.removeprefix("hub_thread_")
+        return send(home,user,f"/v1/threads/{body.pop('thread')}/{action}",body)
     if name=="hub_thread_read":
-        if args.get("inbox"):
-            return send(home,user,f"/v1/inbox?after={args.get('after',0)}&wait={wait}",wait=wait)
-        if "thread" not in args:
+        if not args.get("inbox") and "thread" not in args:
             return send(home,user,f"/v1/threads?after={args.get('after',0)}")
-        return send(home,user,f"/v1/threads/{args['thread']}?after={args.get('after',0)}&wait={wait}",wait=wait)
+        path="inbox" if args.get("inbox") else "threads/"+args["thread"]
+        return send(home,user,f"/v1/{path}?after={args.get('after',0)}&wait={wait}",wait=wait)
     path="/v1/jobs/"+args["id"]
     if name=="hub_cancel":
         return send(home,user,path+"/cancel",{})
@@ -301,7 +330,9 @@ def call(home,user,name,args):
     return send(home,user,path+"?wait="+str(wait),wait=wait)
 
 
-def stdio(home,user):
+def stdio(home,user,room=None):
+    if room is not None:
+        check("hub_thread_read", {"thread":room})
     while raw:=sys.stdin.buffer.readline(LIMIT+1):
         try:
             if len(raw)>LIMIT:
@@ -309,7 +340,7 @@ def stdio(home,user):
                     raw=sys.stdin.buffer.readline(LIMIT+1)
                 raise ValueError
             request=_read_json(raw)
-            answer=rpc(request,lambda name,args:call(home,user,name,args),peer=user!="owner")
+            answer=rpc(request,lambda name,args:call(home,user,name,args),peer=user!="owner",room=room)
         except (ValueError,RecursionError,UnicodeError):
             answer={"jsonrpc":"2.0","id":None,"error":{"code":-32700,"message":"Parse error"}}
         except (OSError,TypeError):
@@ -318,19 +349,47 @@ def stdio(home,user):
             print(json.dumps(answer,ensure_ascii=True,separators=(",",":")),flush=True)
 
 
+def omp_config(home,user,room=None):
+    import mnemopi_store
+    a,b=ports()
+    peer=[] if user=="owner" else ["--as-peer",user]
+    return {
+        "mcpServers":{"bothub":{"command":sys.executable,
+                 "args":["-B",str(Path(__file__).resolve()),*peer,"mcp",*(["--room",room] if room else [])],
+                 "env":{"BOTHUB_HOME":str(home),"BOTHUB_PORT":str(a),"BOTHUB_PEER_PORT":str(b)}}},
+        "ompMemory": mnemopi_store.omp_memory_snippet(home, user),
+    }
+
+
 def main():
     os.umask(0o077)
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--as-peer",help="Use one built-in bot or a registered peer's own credential.")
     cmds=ap.add_subparsers(dest="cmd",required=True)
-    for c in ("init","status","omp","mcp","doctor"):
+    init_cmd=cmds.add_parser("init",help="Initialize Bot Hub (add --all to configure providers, Mnemopi, and automation defaults).")
+    init_cmd.add_argument("--all",action="store_true")
+    for c in ("status","omp","doctor"):
         cmds.add_parser(c)
-    from onboarding import arguments
-    arguments(cmds)
+    up_cmd=cmds.add_parser("up",help="Unified product supervisor: Hub HTTP/Portal/MCP + bridges + subdots.")
+    up_cmd.add_argument("--public-host",type=str.lower)
+    up_cmd.add_argument("--no-keyless-chat",dest="keyless_chat",action="store_false")
+    up_cmd.add_argument("--no-bridges",dest="start_bridges",action="store_false")
+    up_cmd.add_argument("--no-subdots",dest="start_subdots",action="store_false")
+    up_cmd.add_argument("--check",action="store_true")
+    svc_cmd=cmds.add_parser("render-service",help="Render launchd plist or systemd unit for `bothub.py up`.")
+    svc_cmd.add_argument("--target",choices=("launchd","systemd"),required=True)
+    svc_cmd.add_argument("--out")
+    cmds.add_parser("mcp").add_argument("--room", help="Default thread for posting notes.")
+    import onboarding
+    onboarding.arguments(cmds)
     import management
     management.arguments(cmds)
     import discord_bridge
     discord_bridge.register(cmds)
+    import slack_bridge
+    slack_bridge.register(cmds)
+    import peer_wake
+    peer_wake.register(cmds)
     usage=cmds.add_parser("duet-usage",help="Duet의 두 사용량 한도를 로컬에서 확인합니다.")
     usage.add_argument("--record",action="store_true",help="Claude 사용량 화면에서 복사한 두 항목을 표준 입력으로 받습니다.")
     cmds.add_parser("peer-spec").add_argument("host",type=str.lower)
@@ -341,11 +400,11 @@ def main():
                             "Identical requests then join one job or replay its recent answer.")
     for c in ("pause","resume"):
         control=cmds.add_parser(c)
-        control.add_argument("model",choices=PRODUCTS)
+        control.add_argument("model",type=str.lower)
         control.add_argument("--account",help="Apply to one configured pool member.")
     for c in ("submit","ask"):
         sub=cmds.add_parser(c)
-        sub.add_argument("model",choices=NAMES)
+        sub.add_argument("model",type=str.lower)
         sub.add_argument("prompt",help="Use - for stdin")
         sub.add_argument("--key",required=True)
         sub.add_argument("--account",default=argparse.SUPPRESS,help="Owner only. Pin a registered pool member.")
@@ -379,6 +438,12 @@ def main():
     opened=acts.add_parser("open",help="Owner only. Open a thread for the named agents.")
     opened.add_argument("title")
     opened.add_argument("--members",required=True,help="Comma separated, e.g. dots,muse")
+    opened.add_argument("--max-hops",type=int,default=argparse.SUPPRESS,
+                        help="Maximum contiguous bot-to-bot hops (1-64) before requiring owner.")
+    limited=acts.add_parser("limit",help="Owner only. Set or clear max_hops on a thread.")
+    limited.add_argument("thread")
+    limited.add_argument("max_hops",type=int,nargs="?")
+    limited.add_argument("--clear",action="store_true")
     posted=acts.add_parser("post",help="Post a note. Use - for stdin.")
     posted.add_argument("thread")
     posted.add_argument("text")
@@ -387,28 +452,104 @@ def main():
     posted.add_argument("--key",default=argparse.SUPPRESS,help="Stable message key. Required with --to or --reply-to.")
     inbox=cmds.add_parser("inbox",help="Read notes addressed to this identity across threads.")
     inbox.add_argument("--after",type=int,default=0)
+    inbox.add_argument("--follow",action="store_true",help="Stream addressed notes as JSON lines until stopped.")
     inbox.add_argument("--wait",type=int,default=0,help="Wait up to 25 seconds for a new message.")
     acts.add_parser("delete",help="Owner only. Delete an idle thread and its posts.").add_argument("thread")
     pinned=acts.add_parser("brief",help="Owner only. Set or clear the standing summary of a thread.")
     pinned.add_argument("thread")
     pinned.add_argument("text",nargs="?",help="Summary text, or - for stdin. Leave out with --clear.")
     pinned.add_argument("--clear",action="store_true")
-    reading=acts.add_parser("read",help="List threads, or read posts of one thread.")
+    reading=cmds_reading=acts.add_parser("read",help="List threads, or read posts of one thread.")
     reading.add_argument("thread",nargs="?")
     reading.add_argument("--after",type=int,default=0)
     reading.add_argument("--wait",type=int,default=0)
+    watch=cmds.add_parser("watch",help="Owner only. Stream or fetch live thread posts and job events.")
+    watch.add_argument("--thread",help="Filter events to one thread UUID.")
+    watch.add_argument("--after-post",type=int,default=0)
+    watch.add_argument("--after-job",type=int,default=0)
+    watch.add_argument("--wait",type=int,default=25)
+    watch.add_argument("--once",action="store_true")
+    work=cmds.add_parser("work",help="Registered peer worker actions for delegated jobs.")
+    w_acts=work.add_subparsers(dest="action",required=True)
+    w_res=w_acts.add_parser("reserve")
+    w_res.add_argument("--wait",type=int,default=0)
+    w_rec=w_acts.add_parser("receive")
+    w_rec.add_argument("id")
+    w_rec.add_argument("ticket")
+    w_rep=w_acts.add_parser("report")
+    w_rep.add_argument("id")
+    w_rep.add_argument("ticket")
+    w_rep.add_argument("outcome",choices=("completed","failed","uncertain","quota_exhausted","login_required"))
+    w_rep.add_argument("output",nargs="?")
+    mem=cmds.add_parser("memory",help="Per-bot OMP Mnemopi memory store (retain/recall/edit/export/import/path).")
+    m_acts=mem.add_subparsers(dest="action",required=True)
+    m_ret=m_acts.add_parser("retain")
+    m_ret.add_argument("content",help="Memory content, or - for stdin.")
+    m_ret.add_argument("--bot",help="Bot name, peer ID, owner or shared.")
+    m_ret.add_argument("--kind",default="episodic")
+    m_ret.add_argument("--importance",type=float,default=0.65)
+    m_ret.add_argument("--share",action="store_true",help="Also retain into shared Mnemopi store.")
+    m_rec=m_acts.add_parser("recall")
+    m_rec.add_argument("query")
+    m_rec.add_argument("--bot")
+    m_rec.add_argument("--limit",type=int,default=8)
+    m_rec.add_argument("--no-shared",dest="include_shared",action="store_false")
+    m_ed=m_acts.add_parser("edit")
+    m_ed.add_argument("memory_id")
+    m_ed.add_argument("edit_action",choices=("update","delete","deprecate"))
+    m_ed.add_argument("--bot")
+    m_ed.add_argument("--text")
+    m_ed.add_argument("--reason",default="")
+    m_acts.add_parser("path").add_argument("--bot")
+    m_acts.add_parser("export").add_argument("--bot")
+    m_imp=m_acts.add_parser("import")
+    m_imp.add_argument("--bot")
+    dotp=cmds.add_parser("dot",help="Dotomation subdots hub control and per-Dot custom instructions.")
+    d_acts=dotp.add_subparsers(dest="action",required=True)
+    d_acts.add_parser("status").add_argument("--fetch",action="store_true")
+    d_get=d_acts.add_parser("get")
+    d_get.add_argument("alias")
+    d_get.add_argument("--live",action="store_true")
+    d_set=d_acts.add_parser("set")
+    d_set.add_argument("alias")
+    d_set.add_argument("text")
+    d_set.add_argument("--no-preserve-rules",dest="preserve_rules",action="store_false")
+    d_set.add_argument("--no-sync",dest="sync_aside",action="store_false")
+    d_app=d_acts.add_parser("append")
+    d_app.add_argument("alias")
+    d_app.add_argument("text")
+    d_app.add_argument("--no-sync",dest="sync_aside",action="store_false")
+    d_clr=d_acts.add_parser("clear")
+    d_clr.add_argument("alias")
+    d_clr.add_argument("--no-sync",dest="sync_aside",action="store_false")
+    d_syn=d_acts.add_parser("sync-rules")
+    d_syn.add_argument("alias")
+    d_syn.add_argument("--no-sync",dest="sync_aside",action="store_false")
+    d_his=d_acts.add_parser("history")
+    d_his.add_argument("alias")
+    d_rst=d_acts.add_parser("restore")
+    d_rst.add_argument("alias")
+    d_rst.add_argument("backup_id",nargs="?")
+    d_rst.add_argument("--no-sync",dest="sync_aside",action="store_false")
+    d_hub=d_acts.add_parser("subdots")
+    d_hub.add_argument("subcmd",nargs="?",default="status")
+    d_hub.add_argument("rest",nargs="*")
     args=vars(ap.parse_args())
     cmd,peer=args.pop("cmd"),args.pop("as_peer")
     require(peer is None or peer in PRODUCTS or valid_peer(peer),"invalid_peer")
     user=peer or "owner"
     home=home_dir()
     if user!="owner" and cmd in ("init","serve","pause","resume","doctor","connect","verify","web-check","discord",
-                                 "duet-usage","page","accounts","peers"):
+                                 "slack","duet-usage","page","accounts","peers","routing","watch","dot","up","render-service"):
         raise Problem(403,"owner_only")
-    if cmd in ("accounts","peers"):
+    if cmd in ("accounts","peers","routing"):
         return management.execute(sys.modules[__name__],home,cmd,**args)
     if cmd=="discord":
         return discord_bridge.execute(sys.modules[__name__],home,**args)
+    if cmd=="slack":
+        return slack_bridge.execute(sys.modules[__name__],home,**args)
+    if cmd=="wake-run":
+        return peer_wake.execute(sys.modules[__name__],home,user,**args)
     if cmd=="duet-usage":
         import duet_usage
         try:
@@ -420,55 +561,143 @@ def main():
         except duet_usage.UsageError as exc:
             raise Problem(400,str(exc)) from None
     if cmd in ("connect","verify","web-check"):
-        import onboarding
         if cmd=="web-check":
             return onboarding.manual_check(**args)
         if cmd=="connect":
             return onboarding.launch(sys.modules[__name__],home,**args)
         return onboarding.verify(sys.modules[__name__],home,**args)
     if cmd=="init":
+        if args.get("all"):
+            import bothub_product
+            return bothub_product.init_all(home)
         return init(home)
+    if cmd=="up":
+        import bothub_product
+        return bothub_product.up(sys.modules[__name__],home,**args)
+    if cmd=="render-service":
+        import bothub_product
+        return bothub_product.render_service(home,args["target"],out=args.get("out"))
     if cmd=="doctor":
         return doctor(home)
     if cmd=="serve":
         return start(home,args["public_host"],keyless=args["keyless_chat"])
     if cmd=="mcp":
-        return stdio(home,user)
+        return stdio(home,user,args["room"])
     if cmd=="peer-spec":
         return peer_spec(args["host"])
     if cmd=="omp":
-        a,b=ports()
-        return {"mcpServers":{"bothub":{"command":sys.executable,
-                 "args":["-B",str(Path(__file__).resolve())]+
-                  (["--as-peer",user] if user!="owner" else [])+["mcp"],
-                 "env":{"BOTHUB_HOME":str(home),"BOTHUB_PORT":str(a),"BOTHUB_PEER_PORT":str(b)}}}}
+        return omp_config(home,user)
     if cmd in ("pause","resume"):
+        require(args["model"] in PRODUCTS or valid_peer(args["model"]),"unknown_model")
         path="/v1/quota/"+args["model"]
         if args["account"] is not None:
-            require(valid_account(args["model"],args["account"]),"invalid_request")
+            require(args["model"] in PRODUCTS and valid_account(args["model"],args["account"]),"invalid_request")
             path+="/accounts/"+args["account"]
         return send(home,user,path+"/"+cmd,{})
+    if cmd=="watch":
+        require(0<=args["wait"]<=25,"invalid_wait")
+        require(args["after_post"]>=0 and args["after_job"]>=0,"invalid_after")
+        if args["thread"] is not None:
+            require(UUID.fullmatch(args["thread"]),"invalid_thread")
+        after_post,after_job=args["after_post"],args["after_job"]
+        while True:
+            t_q=f"&thread={args['thread']}" if args["thread"] is not None else ""
+            batch=send(home,user,f"/v1/events?after_post={after_post}&after_job={after_job}&wait={args['wait']}{t_q}",
+                       wait=args["wait"])
+            if args["once"]:
+                return batch
+            for p in batch["posts"]:
+                print(json.dumps({"event":"post",**p},ensure_ascii=False),flush=True)
+            for j in batch["jobs"]:
+                print(json.dumps({"event":"job",**j},ensure_ascii=False),flush=True)
+            after_post,after_job=batch["next_post"],batch["next_job"]
+    if cmd=="work":
+        require(user!="owner" and user not in PRODUCTS,"peer_worker_only",403)
+        action=args.pop("action")
+        if action=="report" and args.get("output")=="-":
+            args["output"]=piped(65536)
+        return call(home,user,{"reserve":"hub_work_reserve","receive":"hub_work_receive",
+                               "report":"hub_work_report"}[action],
+                    {k:v for k,v in args.items() if v is not None})
+    if cmd=="memory":
+        import mnemopi_store
+        action=args.pop("action")
+        bot=args.get("bot") or user
+        if user!="owner" and bot not in (user,"shared"):
+            raise Problem(403,"owner_only")
+        if action=="path":
+            return {"bot":bot,"path":str(mnemopi_store.ensure_db(home,bot)),
+                    "omp":mnemopi_store.omp_memory_snippet(home,bot)}
+        if action=="retain":
+            content=piped(16384) if args["content"]=="-" else args["content"]
+            return mnemopi_store.retain(home,bot,content,kind=args["kind"],
+                                        importance=args["importance"],author_id=user,
+                                        share_to_shared=args["share"])
+        if action=="recall":
+            return mnemopi_store.recall(home,bot,args["query"],limit=args["limit"],
+                                        include_shared=args["include_shared"])
+        if action=="edit":
+            return mnemopi_store.memory_edit(home,bot,args["memory_id"],action=args["edit_action"],
+                                             new_content=args.get("text"),reason=args.get("reason",""))
+        if action=="export":
+            return mnemopi_store.export_memories(home,bot)
+        payload=_read_json(sys.stdin.buffer.read(LIMIT+1))
+        items=payload.get("memories",payload) if isinstance(payload,dict) else payload
+        return mnemopi_store.import_memories(home,bot,items)
+    if cmd=="dot":
+        import dotomation_bridge
+        action=args.pop("action")
+        if action=="status":
+            if args.get("fetch"):
+                dotomation_bridge.resolve_toolkit_root(home,fetch=True)
+            return dotomation_bridge.subdots_status(home)
+        if action=="subdots":
+            if args["subcmd"]=="ensure":
+                return dotomation_bridge.ensure_subdots_hub(home)
+            return dotomation_bridge.run_subdots_command(home,args["subcmd"],args["rest"])
+        if action=="get":
+            return dotomation_bridge.get_dot_instructions(home,args["alias"],live=args["live"])
+        if action=="history":
+            return {"alias":dotomation_bridge.valid_dot_alias(args["alias"]),
+                    "backups":dotomation_bridge.list_dot_backups(home,args["alias"])}
+        if action=="restore":
+            return dotomation_bridge.restore_dot_instructions(
+                home,args["alias"],args.get("backup_id"),sync_aside=args["sync_aside"])
+        if action in ("clear","sync-rules"):
+            mode="clear_personal" if action=="clear" else "sync_rules"
+            return dotomation_bridge.update_dot_instructions(home,args["alias"],mode,"",sync_aside=args["sync_aside"])
+        text=piped(8001) if args["text"]=="-" else args["text"]
+        return dotomation_bridge.update_dot_instructions(
+            home,args["alias"],action,text,
+            preserve_rules=args.get("preserve_rules",True),
+            sync_aside=args["sync_aside"])
     if cmd=="inbox":
-        return call(home,user,"hub_thread_read",{"inbox":True,**args})
+        follow=args.pop("follow")
+        args["inbox"]=True
+        if follow and not args["wait"]:
+            args["wait"]=25
+        while True:
+            batch=call(home,user,"hub_thread_read",args)
+            if not follow:
+                return batch
+            for note in batch["posts"]:
+                print(json.dumps(note,ensure_ascii=False),flush=True)
+            args["after"]=batch["next_after"]
     if cmd=="thread":
         action=args.pop("action")
+        if action=="limit":
+            require(user=="owner","owner_only",403)
+            require(UUID.fullmatch(args["thread"]),"invalid_thread")
+            require((args["max_hops"] is None)==args["clear"],"invalid_max_hops")
+            return send(home,user,f"/v1/threads/{args['thread']}/limit",
+                        {} if args["clear"] else {"max_hops":args["max_hops"]})
         if action=="open":
-            members=[m.strip() for m in args["members"].split(",") if m.strip()]
-            return call(home,user,"hub_thread_open",{"title":args["title"],"members":members})
-        if action=="post":
-            if args["text"]=="-":
-                args["text"]=piped(8192)
-            return call(home,user,"hub_thread_post",args)
-        if action=="delete":
-            return call(home,user,"hub_thread_delete",{"thread":args["thread"]})
+            args["members"]=[m.strip() for m in args["members"].split(",") if m.strip()]
         if action=="brief":
-            require((args["text"] is None)==args["clear"],"invalid_brief")
-            if args["clear"]:
-                return call(home,user,"hub_thread_brief",{"thread":args["thread"]})
-            text=piped(4096) if args["text"]=="-" else args["text"]
-            return call(home,user,"hub_thread_brief",{"thread":args["thread"],"text":text})
-        options={k:args[k] for k in ("thread","after","wait") if args[k] is not None}
-        return call(home,user,"hub_thread_read",options)
+            require((args["text"] is None)==args.pop("clear"),"invalid_brief")
+        if args.get("text")=="-":
+            args["text"]=piped(4096 if action=="brief" else 8192)
+        return call(home,user,"hub_thread_"+action,{k:v for k,v in args.items() if v is not None})
     if cmd in ("status","jobs","get","cancel","runs","usage"):
         return call(home,user,{"status":"hub_status","jobs":"hub_jobs","get":"hub_result",
                                "cancel":"hub_cancel","runs":"hub_runs","usage":"hub_usage"}[cmd],args)
@@ -481,14 +710,7 @@ def main():
     if args["thread"] is None:
         del args["thread"]
         require(args.pop("share"),"invalid_share")
-    item=call(home,user,"hub_delegate",args)
-    deadline=time.monotonic()+wait
-    while cmd=="ask" and item["state"] not in FINAL:
-        left=int(deadline-time.monotonic()+.999)
-        if left<=0:
-            break
-        item=call(home,user,"hub_result",{"id":item["id"],"wait":min(left,25)})
-    return item
+    return onboarding.delegate(call,home,user,args,wait)
 
 
 def page(home,days,out):
@@ -533,7 +755,7 @@ if __name__=="__main__":
         result=main()
         if result is not None:
             print(json.dumps(result,ensure_ascii=False,indent=2))
-            if result.get("discord_checks_ok") is False:
+            if result.get("discord_checks_ok") is False or result.get("slack_checks_ok") is False:
                 sys.exit(1)
             if result.get("verification")=="pending":
                 sys.exit(3)

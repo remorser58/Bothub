@@ -1,5 +1,5 @@
 """First start, local connection evidence and an explicit end-to-end challenge."""
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import hashlib
 import http.client
 import json
@@ -16,24 +16,27 @@ import tempfile
 import time
 import webbrowser
 
-from core import PRODUCTS, FINAL, SINGLES, Problem, remote, require
+from core import PRODUCTS, FINAL, SINGLES, Hub, Problem, Routes, remote, require
 
 ROOT = Path(__file__).resolve().parent
-LINKS = {"muse":"https://muse.ai/", "duet":"https://claude.ai/settings/usage"}
+DEFAULT_CONNECT = ("duet", "muse")
+WORKER_PORTS = {"pickle": 8086, "duet": 8088, "muse": 8090, "keyring": 8094}
+LINKS = {"muse":"https://muse.ai/", "duet":"https://claude.ai/settings/usage",
+         "pickle":"https://www.pickle.com/", "keyring":"https://keyringapp.ai/"}
 
 
 def arguments(commands):
-    ap=commands.add_parser("connect",help="Muse와 Duet 첫 연결 · 설정과 로컬 서버 시작")
+    ap=commands.add_parser("connect",help="Muse · Duet · Pickle · Keyring 첫 연결 · 설정과 로컬 서버 시작")
     ap.add_argument("--wizard",action="store_true",help="한국어로 연결 방식을 안내받고 선택")
-    ap.add_argument("--only",choices=SINGLES,help="한 서비스만 준비하고 시작")
-    ap.add_argument("--parent",type=Path,default=ROOT.parent,help="두 저장소가 있는 상위 폴더")
+    ap.add_argument("--only",choices=(*SINGLES,"all"),help="특정 서비스 또는 전체(all) 준비하고 시작")
+    ap.add_argument("--parent",type=Path,default=ROOT.parent,help="저장소들이 있는 상위 폴더")
     ap.add_argument("--fetch",action="store_true",help="없는 저장소만 GitHub에서 고정판으로 받기")
     ap.add_argument("--prepare",action="store_true",help="설정만 준비하고 종료")
     ap.add_argument("--open",action="store_true",help="기본 브라우저에서 로그인과 사용량 화면 열기")
     ap.add_argument("--muse-gadget",metavar="PATH",help="페어링한 Linux 기기에서만 직접 호출")
-    for i,name in enumerate(SINGLES):
+    for name in SINGLES:
         ap.add_argument("--"+name+"-host",metavar="HOST",help="본인 소유 작업자 HTTPS 도메인")
-        ap.add_argument("--"+name+"-worker-port",type=int,default=8088+2*i)
+        ap.add_argument("--"+name+"-worker-port",type=int,default=WORKER_PORTS[name])
     manual=commands.add_parser("web-check",help="임시 상태에서 직접 전달하는 Muse 사이드 채팅 확인")
     manual.add_argument("model",choices=["muse"])
     manual.add_argument("--parent",type=Path,default=ROOT.parent)
@@ -58,22 +61,16 @@ def inspect_route(routes,name):
     model=PRODUCTS[name]
     transport=record["transport"][model]
     kind=transport.partition(":")[0]
-    if kind not in ("connector","gadget","browser"):
-        return {**status,"error":"unknown_transport"}
     status.update(owner_api=True,transport=kind,check="owner_api_only")
     info=record.get("connection")
-    seen=reply=None
     if type(info) is dict and info.get("transport")==transport:
-        seen,reply=(info.get(k) for k in ("worker_seen_at","reply_seen_at"))
-        now=int(time.time())
-        if type(seen) is not int or not 0<seen<=now:
-            seen=None
-        if type(reply) is not int or not seen or not 0<reply<=seen:
-            reply=None
-    if seen:
-        status.update(worker_seen_at=seen,check="worker_seen")
-    if reply:
-        status.update(reply_seen_at=reply,check="reply_seen")
+        latest=int(time.time())  # a worker is seen by now, and its reply no later than the worker
+        for key,check in (("worker_seen_at","worker_seen"),("reply_seen_at","reply_seen")):
+            at=info.get(key)
+            if type(at) is not int or not 0<at<=latest:
+                break
+            status.update({key:at},check=check)
+            latest=at
     if name=="duet":
         policy=record.get("duet_billing")
         status["billing"]=policy if policy in ("blocked","claude_plan_opt_in","duet_credits_only_verified") else "unknown"
@@ -90,44 +87,40 @@ def account_evidence(routes, name, accounts):
     path, kind, field, identity = (("/v1/pool", "gemination.pool", "accounts", "id") if gemini else
                                   ("/v1/accounts", "list", "data", "account"))
     unavailable = {alias: {"state": "unknown", "error": "preflight_unavailable"} for alias in accounts}
+    observed = {}
     try:
         code, body = remote(routes.settings[name], path)
+        require(code == 200 and isinstance(body, dict) and body.get("object") == kind)
+        rows = body.get(field)
+        require(isinstance(rows, list) and len(rows) <= 32)
+        for row in rows:
+            require(isinstance(row, dict) and isinstance(row.get(identity), str))
+            alias = row[identity]
+            if alias not in unavailable:
+                continue
+            require(alias not in observed)
+            if gemini:
+                state = row.get("state")
+                info = {"state": state if state in ("ready", "busy", "egress_busy", "cooldown", "waiting_interval") else "unknown"}
+                delay = row.get("retry_after_seconds")
+                if type(delay) is int and delay >= 0:
+                    info["retry_after_seconds"] = delay
+            else:
+                hold = row.get("paused")
+                active = row.get("in_flight")
+                if hold is not None:
+                    info = {"state": "paused"}
+                    if hold in ("manual", "uncertain", "quota_exhausted", "login_required", "account_dispatch_cap"):
+                        info["reason"] = hold
+                else:
+                    info = {"state": "busy" if type(active) is int and active > 0 else "registered"}
+                for key in ("dispatches_5h", "cap_5h", "queued", "in_flight"):
+                    count = row.get(key)
+                    if type(count) is int and count >= 0:
+                        info[key] = count
+            observed[alias] = info
     except (Problem, OSError, ValueError, http.client.HTTPException):
         return unavailable
-    if code != 200 or not isinstance(body, dict) or body.get("object") != kind:
-        return unavailable
-    rows = body.get(field)
-    if not isinstance(rows, list) or len(rows) > 32:
-        return unavailable
-    observed = {}
-    for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get(identity), str):
-            return unavailable
-        alias = row[identity]
-        if alias not in unavailable:
-            continue
-        if alias in observed:
-            return unavailable
-        if gemini:
-            state = row.get("state")
-            info = {"state": state if state in ("ready", "busy", "egress_busy", "cooldown", "waiting_interval") else "unknown"}
-            delay = row.get("retry_after_seconds")
-            if type(delay) is int and delay >= 0:
-                info["retry_after_seconds"] = delay
-        else:
-            hold = row.get("paused")
-            active = row.get("in_flight")
-            if hold is not None:
-                info = {"state": "paused"}
-                if hold in ("manual", "uncertain", "quota_exhausted", "login_required", "account_dispatch_cap"):
-                    info["reason"] = hold
-            else:
-                info = {"state": "busy" if type(active) is int and active > 0 else "registered"}
-            for key in ("dispatches_5h", "cap_5h", "queued", "in_flight"):
-                count = row.get(key)
-                if type(count) is int and count >= 0:
-                    info[key] = count
-        observed[alias] = info
     return {alias: observed.get(alias, {"state": "unregistered"}) for alias in accounts}
 
 
@@ -142,18 +135,23 @@ def challenge(model,key):
     return prompt,f"BH-{tag}-{a+b}"
 
 
+def delegate(call,home,user,task,wait):
+    item=call(home,user,"hub_delegate",task)
+    deadline=time.monotonic()+wait
+    while wait and item["state"] not in FINAL:
+        left=int(deadline-time.monotonic()+.999)
+        if left<=0:
+            break
+        item=call(home,user,"hub_result",{"id":item["id"],"wait":min(25,left)})
+    return item
+
+
 def verify(api,home,model,key,wait):
     """An explicit job only. Echoed, stale, partial and arbitrary replies cannot pass."""
     require(0<=wait<=600,"invalid_wait")
     prompt,expected=challenge(model,key)
-    item=api.call(home,"owner","hub_delegate",{"key":"verify."+model+"."+key,
-                   "prompt":prompt,"model":model,"workspace":"none","ttl_seconds":900})
-    deadline=time.monotonic()+wait
-    while item["state"] not in FINAL:
-        left=int(deadline-time.monotonic()+.999)
-        if left<=0:
-            break
-        item=api.call(home,"owner","hub_result",{"id":item["id"],"wait":min(25,left)})
+    item=delegate(api.call,home,"owner",{"key":"verify."+model+"."+key,
+                  "prompt":prompt,"model":model,"workspace":"none","ttl_seconds":900},wait)
     require(item["model"]==model and item["sender"]=="owner","verification_route_mismatch")
     if item["state"]=="completed":
         verdict="matched" if item.get("output","").strip()==expected else "mismatch"
@@ -224,23 +222,17 @@ def _plan(api,home,names,options):
             ports.add(n)
         env[PRODUCTS[name].upper()+"_PORT"]=str(port)
         common=["--port",str(port),"--worker-port",str(worker)]
-        host=options[name+"_host"]
-        gadget=options["muse_gadget"] if name=="muse" else None
+        host=options.get(name+"_host")
+        gadget=options.get("muse_gadget") if name=="muse" else None
         extra=["--muse-gadget",gadget] if gadget else []
         result[name]=(env,port,worker,common+extra+(["--host",host] if host else []),
                       common+extra+(["--public-host",host] if host else []))
     return result
 
 
-def fragment(api,home):
-    a,b=api.ports()
-    return {"mcpServers":{"bothub":{"command":sys.executable,
-            "args":["-B",str(ROOT/"bothub.py"),"mcp"],
-            "env":{"BOTHUB_HOME":str(home),"BOTHUB_PORT":str(a),"BOTHUB_PEER_PORT":str(b)}}}}
-
-
 def _write_fragment(api,home):
-    content=(json.dumps(fragment(api,home),ensure_ascii=False,indent=2)+"\n").encode()
+    spec=api.omp_config(home,"owner")
+    content=(json.dumps(spec,ensure_ascii=False,indent=2)+"\n").encode()
     path=home/"bothub.omp.json"
     if path.exists():
         api.validate(path)
@@ -253,22 +245,16 @@ def _write_fragment(api,home):
 
 
 def _choice(question,choices):
-    try:
-        while True:
-            answer=input(question+"  ").strip()
-            if answer in choices:
-                return answer
-            print("표시된 번호를 입력하세요.")
-    except EOFError:
-        raise SystemExit("입력이 종료되어 시작하지 않았습니다.") from None
+    while True:
+        answer=input(question+"  ").strip()
+        if answer in choices:
+            return answer
+        print("표시된 번호를 입력하세요.")
 
 
 def _hostname(label):
     while True:
-        try:
-            value=input(label+" 작업자 HTTPS 도메인  ").strip().lower().removeprefix("https://").rstrip("/")
-        except EOFError:
-            raise SystemExit("입력이 종료되어 시작하지 않았습니다.") from None
+        value=input(label+" 작업자 HTTPS 도메인  ").strip().lower().removeprefix("https://").rstrip("/")
         labels=value.split(".")
         if (len(value)<=253 and len(labels)>=2 and not labels[-1].isdigit()
                 and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",s) for s in labels)):
@@ -280,30 +266,39 @@ def guide(only,options):
     """Collect choices before creating files or starting any service."""
     if not sys.stdin.isatty():
         raise SystemExit("--wizard는 직접 입력 가능한 터미널에서 실행하세요. 자동 실행은 옵션으로 지정하세요.")
-    if any(options[k] is not None for k in ("duet_host","muse_host","muse_gadget")):
+    if any(options.get(k) is not None for k in ("duet_host","muse_host","muse_gadget","pickle_host","keyring_host")):
         raise SystemExit("연결 방법을 옵션으로 지정했다면 --wizard를 빼세요.")
     print("Bot Hub 첫 연결  ·  비밀번호, 토큰, 인증번호는 입력하지 마세요.")
-    if not only:
-        choice=_choice("시작할 앱  [1] Muse와 Duet  [2] Muse  [3] Duet  (기본 1)",("","1","2","3"))
-        only={"2":"muse","3":"duet"}.get(choice)
-    if only!="duet":
-        binary=shutil.which("musegadget") if sys.platform.startswith("linux") else None
-        available=binary and os.path.isabs(binary) and os.path.isfile(binary)
-        if available:
-            print("이미 페어링한 기기에 한해 직접 호출 가능  "+repr(binary))
-        message="Muse  [1] 로컬 준비  [2] 기존 HTTPS 커넥터"
-        mode=_choice(message+("  [3] 위 기기 사용" if available else "")+"  (기본 1)",
-                     ("","1","2","3") if available else ("","1","2"))
-        if mode=="2":
-            options["muse_host"]=_hostname("Muse")
-        elif mode=="3":
-            options["muse_gadget"]=binary
-        else:
-            print("앱에 로그인한 뒤 HTTPS 커넥터 또는 페어링된 Linux 기기를 연결해야 답변을 받습니다.")
-    if only!="muse":
-        print("Duet의 구독 사용 승인 상태는 바꾸지 않습니다. 신규 설정은 전송이 차단됩니다.")
-        if _choice("Duet  [1] 로컬 준비  [2] 기존 HTTPS 커넥터  (기본 1)",("","1","2"))=="2":
-            options["duet_host"]=_hostname("Duet")
+    try:
+        if not only:
+            choice=_choice("시작할 앱  [1] Muse와 Duet  [2] Muse  [3] Duet  [4] Pickle  [5] Keyring  [6] 전체  (기본 1)",
+                           ("","1","2","3","4","5","6"))
+            only={"2":"muse","3":"duet","4":"pickle","5":"keyring","6":"all"}.get(choice)
+        selected = list(SINGLES) if only == "all" else ([only] if only else list(DEFAULT_CONNECT))
+        if "muse" in selected:
+            binary=shutil.which("musegadget") if sys.platform.startswith("linux") else None
+            available=binary and os.path.isabs(binary) and os.path.isfile(binary)
+            if available:
+                print("이미 페어링한 기기에 한해 직접 호출 가능  "+repr(binary))
+            message="Muse  [1] 로컬 준비  [2] 기존 HTTPS 커넥터"
+            mode=_choice(message+("  [3] 위 기기 사용" if available else "")+"  (기본 1)",
+                         ("","1","2","3") if available else ("","1","2"))
+            if mode=="2":
+                options["muse_host"]=_hostname("Muse")
+            elif mode=="3":
+                options["muse_gadget"]=binary
+            else:
+                print("앱에 로그인한 뒤 HTTPS 커넥터 또는 페어링된 Linux 기기를 연결해야 답변을 받습니다.")
+        if "duet" in selected:
+            print("Duet의 구독 사용 승인 상태는 바꾸지 않습니다. 신규 설정은 전송이 차단됩니다.")
+            if _choice("Duet  [1] 로컬 준비  [2] 기존 HTTPS 커넥터  (기본 1)",("","1","2"))=="2":
+                options["duet_host"]=_hostname("Duet")
+        for extra_name, label in (("pickle","Pickle"),("keyring","Keyring")):
+            if extra_name in selected:
+                if _choice(f"{label}  [1] 로컬 준비  [2] 기존 HTTPS 커넥터  (기본 1)",("","1","2"))=="2":
+                    options[extra_name+"_host"]=_hostname(label)
+    except EOFError:
+        raise SystemExit("입력이 종료되어 시작하지 않았습니다.") from None
     return only
 
 
@@ -311,11 +306,11 @@ def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
     from sources import resolve_sources,SourceError
     if wizard:
         only=guide(only,options)
-    names=[only] if only else list(SINGLES)
-    duet,muse=options["duet_host"],options["muse_host"]
-    if ((options["muse_gadget"] and (muse or "muse" not in names)) or
-            (duet and muse and duet.lower()==muse.lower()) or
-            (only and options[("muse" if only=="duet" else "duet")+"_host"])):
+    names=list(SINGLES) if only=="all" else ([only] if only else list(DEFAULT_CONNECT))
+    hosts=[(n,options.get(n+"_host")) for n in SINGLES if options.get(n+"_host")]
+    if ((options.get("muse_gadget") and (options.get("muse_host") or "muse" not in names)) or
+            len({h.lower() for _,h in hosts}) != len(hosts) or
+            any(n not in names for n,_ in hosts)):
         raise SystemExit("서비스마다 다른 도메인을 사용하고 Muse 기기와 커넥터 중 하나만 선택하세요.")
     try:
         paths=resolve_sources(parent.expanduser().absolute(),names,fetch)
@@ -339,10 +334,8 @@ def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
         print("2/3  로컬 설정 완료  ·  계정으로 보낸 작업 없음",flush=True)
         if open:
             for name in names:
-                try:
+                with suppress(OSError,webbrowser.Error):
                     webbrowser.open_new_tab(LINKS[name])
-                except (OSError,webbrowser.Error):
-                    pass
                 print(f"{name}  {LINKS[name]}")
         if prepare:
             return {"prepared":names,"started":False,"account_verified":False}
@@ -356,7 +349,7 @@ def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
                   else "계정 응답 미확인"),flush=True)
         print("3/3  Bot Hub 시작  ·  종료 Ctrl+C  ·  연결 확인은 다른 터미널에서 python3 bothub.py doctor",
               flush=True)
-        if options["muse_host"]:
+        if options.get("muse_host"):
             print("Muse에 등록할 서비스  https://"+options["muse_host"].lower())
             print("커넥터 등록 후 Muse에 요청할 문구")
             print("Musemation에서 reserve를 한 번 호출해. 작업이 없으면 멈춰. 있다면 받은 id와 ticket으로 "
@@ -369,7 +362,6 @@ def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
 
 def manual_check(model,parent,fetch,open):
     """A fresh, disposable loopback bridge. Cannot access the user's live queues."""
-    from core import Hub,Routes,remote
     from sources import resolve_sources,SourceError
     require(model=="muse","manual_muse_only")
     if not sys.stdin.isatty():
@@ -414,10 +406,8 @@ def manual_check(model,parent,fetch,open):
         print("Muse 웹 수동 확인  ·  자동 연결이나 과금 검증으로 기록하지 않습니다.")
         print("1. https://muse.ai/ 에서 새 사이드 채팅을 여세요. 전송하면 Muse 한도가 사용됩니다.")
         if open:
-            try:
+            with suppress(OSError,webbrowser.Error):
                 webbrowser.open_new_tab(LINKS["muse"])
-            except (OSError,webbrowser.Error):
-                pass
         print("2. 아래 한 줄만 대화에 보내세요. 비밀번호와 인증번호를 여기에 입력하지 마세요.")
         print("\n"+task["input"]+"\n")
         print("3. 응답 중 BH-로 시작하는 한 줄을 10분 안에 붙여넣으세요. 취소는 Ctrl+C입니다.",flush=True)

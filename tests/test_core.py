@@ -458,7 +458,7 @@ class CoreTests(unittest.TestCase):
                   and getattr(node.func, "id", None) == "show" and isinstance(node.args[1], ast.Constant)} - {"listening"}
         codes.add("unconfirmed_submitting")  # "unconfirmed_" + the state a restart found the message in
         self.assertLessEqual({"hub_offline", "internal_error", "service_error", "still_running",
-                              "stale_request", "unknown_transport", "discord_already_running", "manual"}, codes)
+                              "stale_request", "wrong_provider", "discord_already_running", "manual"}, codes)
         silent = sorted(code for code in codes if core.error_body(400, code)["error"]["message"] == code)
         self.assertEqual(silent, [])
 
@@ -725,36 +725,34 @@ class PoolLedgerTests(unittest.TestCase):
         self.assertEqual(self.submit("two")[0]["account"],"alpha")
         self.assertFalse(self.posts)
 
+    def paused(self):
+        state=self.hub.status("owner")["muse"]
+        return state["paused"],[row["paused"] for row in state["accounts"]]
+
     def test_a_refusal_for_the_whole_sibling_holds_no_member(self):
-        def paused():
-            state=self.hub.status("owner")["muse"]
-            return state["paused"],[row["paused"] for row in state["accounts"]]
         one,_=self.submit("one")
         self.refusal=(409,"manual")  # the owner paused the sibling's route after admission
         self.hub.step("muse","alpha")
         done=self.hub.get("owner",one["id"])
         self.assertEqual((done["state"],done["error"]),("failed","upstream_rejected"))
-        self.assertEqual(paused(),(None,[None,None]))
+        self.assertEqual(self.paused(),(None,[None,None]))
         # The same answer while the sibling stopped this worker account itself holds that member.
         two,_=self.submit("two")
         self.assertEqual(two["account"],"beta")
         self.stops["beta"]="manual"
         self.hub.step("muse","beta")
         self.assertEqual(self.hub.get("owner",two["id"])["error"],"upstream_account_paused")
-        self.assertEqual(paused(),(None,[None,"upstream_account_paused"]))
+        self.assertEqual(self.paused(),(None,[None,"upstream_account_paused"]))
         # A stop of the whole sibling that needs a check holds the route, as without a pool.
         three,_=self.submit("three")
         self.assertEqual(three["account"],"alpha")
         self.refusal=(409,"uncertain")
         self.hub.step("muse","alpha")
         self.assertEqual(self.hub.get("owner",three["id"])["state"],"uncertain")
-        self.assertEqual(paused(),("uncertain",[None,"upstream_account_paused"]))
+        self.assertEqual(self.paused(),("uncertain",[None,"upstream_account_paused"]))
         self.assertFalse(self.posts)
 
     def test_a_refusal_that_names_its_scope_is_not_judged_by_a_later_look(self):
-        def paused():
-            state=self.hub.status("owner")["muse"]
-            return state["paused"],[row["paused"] for row in state["accounts"]]
         one,_=self.submit("one")
         two,_=self.submit("two")
         looked=self.listings
@@ -764,35 +762,32 @@ class PoolLedgerTests(unittest.TestCase):
         self.hub.step("muse","alpha")
         done=self.hub.get("owner",one["id"])
         self.assertEqual((done["state"],done["error"]),("failed","upstream_rejected"))
-        self.assertEqual(paused(),(None,[None,None]))
+        self.assertEqual(self.paused(),(None,[None,None]))
         # The sibling stopped beta itself. By the time the hub could look, it has resumed beta.
         self.refusal=(429,"quota_exhausted","account")
         self.hub.step("muse","beta")
         self.assertEqual(self.hub.get("owner",two["id"])["state"],"quota_exhausted")
-        self.assertEqual(paused(),(None,[None,"quota_exhausted"]))
+        self.assertEqual(self.paused(),(None,[None,"quota_exhausted"]))
         self.assertEqual(self.listings,looked)
         self.assertFalse(self.posts)
 
     def test_a_pause_never_hides_a_stop_and_a_stop_takes_the_place_of_a_pause(self):
-        def paused():
-            state=self.hub.status("owner")["muse"]
-            return state["paused"],[row["paused"] for row in state["accounts"]]
         self.submit("one")
         self.assertIsNotNone(self.hub.claim("muse","alpha"))
         self.hub.control("muse",True,account="alpha")
-        self.assertEqual(paused(),(None,["manual",None]))
+        self.assertEqual(self.paused(),(None,["manual",None]))
         self.reopen()  # the send was never confirmed: alpha needs a look, which the pause must not cover
-        self.assertEqual(paused(),(None,["uncertain",None]))
+        self.assertEqual(self.paused(),(None,["uncertain",None]))
         self.hub.control("muse",True,account="alpha")
-        self.assertEqual(paused(),(None,["uncertain",None]))
+        self.assertEqual(self.paused(),(None,["uncertain",None]))
         self.submit("two")
         self.refusal=(409,"uncertain","route")
         self.hub.step("muse","beta")
         self.hub.control("muse",True)
-        self.assertEqual(paused(),("uncertain",["uncertain",None]))
+        self.assertEqual(self.paused(),("uncertain",["uncertain",None]))
         self.hub.control("muse",False)
         self.hub.control("muse",False,account="alpha")
-        self.assertEqual(paused(),(None,[None,None]))
+        self.assertEqual(self.paused(),(None,[None,None]))
 
     def test_a_sibling_whose_route_is_stopped_takes_no_new_job(self):
         self.whole="manual"

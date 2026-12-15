@@ -1,6 +1,6 @@
-# Dots와 Gemini 연결
+# Dots, Gemini, Pickle, Keyring 및 외부 피어 연결
 
-두 어댑터 모두 이미 실행 중인 로컬 서비스에만 연결합니다. 실행 파일을 내려받거나 로그인 세션을 시작하지 않습니다. 각 항목은 Bothub 설정의 해당 제공자 위치에 넣습니다. 호스트 파일이나 커넥터에 소유자 키 또는 제어 소켓을 공유하지 마세요.
+내장 어댑터와 외부 피어 워커 연결 방법을 설명합니다. 호스트 파일이나 커넥터에 소유자 키 또는 제어 소켓을 공유하지 마세요.
 
 ```json
 {
@@ -11,17 +11,32 @@
     "dot": "REV",
     "project": "bothub"
   },
+  "pickle": {
+    "enabled": false,
+    "port": 8085,
+    "key_file": "~/.picklimation/owner.key"
+  },
+  "keyring": {
+    "enabled": false,
+    "port": 8093,
+    "key_file": "~/.keyrimation/owner.key"
+  },
   "gemini": {
     "enabled": true,
     "port": 8083,
     "key_file": "~/.bothub/gemini.key",
     "model": "gemini-web",
     "timeout": 120
-  }
+  },
+  "routing": {
+    "worker": ["duet", "muse", "horon"],
+    "reviewer": ["dots", "duet"]
+  },
+  "max_hops": 6
 }
 ```
 
-예시에서 계정과 작업자 이름은 실제 등록값으로 바꿉니다. 사용하지 않는 항목은 해당 항목에 `"enabled": false`를 넣으세요. 요청이 실패해도 다른 서비스에 맡기지 않습니다.
+예시에서 계정과 작업자 이름은 실제 등록값으로 바꿉니다. 사용하지 않는 항목은 `"enabled": false`를 유지하세요. 이름을 지정한 요청이 실패해도 다른 서비스에 자동으로 맡기지 않으며, 명시적으로 `model="auto"`를 호출하고 `routing`이 설정된 경우에만 역할별 정상 경로 우선순위를 사용합니다.
 
 ## 계정 풀
 
@@ -124,6 +139,19 @@ Reverse MCP로 연결된 작업자도 같은 방식으로 응답합니다. 역�
 - 단일 계정 게이트웨이에는 `account`를 생략합니다. 풀 게이트웨이에는 고정 `account` 하나 또는 `accounts` 목록을 지정하세요. 허브는 실제 요청에 배정된 별칭을 보내고 응답에 같은 별칭이 있는지 확인합니다.
 - 실제 등록된 모델의 ID를 사용하세요. `POST /v1/chat/completions`에 작업마다 독립된 user와 Idempotency-Key를 부여합니다. 비스트리밍 텍스트 결과를 한 번 요청합니다. `timeout`은 1~600초이고 기본값은 120초입니다. Bothub의 작업 기한은 이보다 길게 잡으세요.
 - 게이트웨이가 응답 기록을 확인하고 정상 종료한 텍스트만 반환합니다. `gemini_gateway_auth`는 로컬 게이트웨이의 키를, `gemini_browser_login`은 브라우저 프로필의 로그인 상태를 확인하세요. `gemini_cooldown`은 일시적인 대기 상태이며 남은 쿼터를 나타내지 않습니다. 도구 호출이나 부분 결과를 실행하지 않습니다. 브라우저 사용 중과 할당량 소진은 구분합니다. 오류의 의미를 확인할 수 없으면 자동 재시도하지 않습니다.
+
+## Pickle(Picklimation)과 Keyring(Keyrimation) 연결 (`v0.2.0`)
+
+- **Pickle (`Picklimation` v0.2.0)**: 포트 `8085`(소유자) / `8086`(원격 커넥터), 키 파일 `~/.picklimation/owner.key`. 원격 MCP 커넥터 외에도 macOS Accessibility, Android ADB, DroidPod 및 Web Aside/CDP 브라우저 전송을 지원하며 결제·송금·예약 등 고위험 동작에는 소유자 승인 게이트가 적용됩니다.
+- **Keyring (`Keyrimation` v0.2.0)**: 포트 `8093`(소유자) / `8094`(원격 커넥터), 키 파일 `~/.keyrimation/owner.key`. Android ADB, DroidPod, macOS Accessibility, Web Aside/CDP로 Keyring 앱을 제어하며 기본 정책(`free_quota_only`)에서는 유료 젤리(Jelly) 소모 동작을 차단하고 `quota_exhausted`로 보류합니다(`allow-jelly`로 명시 해제 가능).
+- **Dotomation (`dotomation` 툴킷)**: `subdots` 소켓(`~/.subdots/c.sock`)뿐만 아니라 `bothub.py dot ...`, `GET /v1/dots`, `POST /v1/dots/instructions`, Discord/Slack `@Bot dot`으로 `dotomation:assignment-rule` 블록을 보존한 채 Dot 개인 지침 조회·갱신·백업 복원을 수행합니다.
+- 두 경로 모두 `connect --only pickle|keyring --fetch` 또는 `init --all`로 구성합니다.
+
+## 외부 피어 워커(Horon 등)와 스마트 라우팅(`auto`)
+
+- `peers add horon` 또는 `peers connect horon ...`으로 등록한 외부 피어는 `peers link muse horon`처럼 위임 대상이 될 수 있습니다.
+- 피어는 `hub_work_reserve` → `hub_work_receive` → `hub_work_report` (또는 `bothub.py --as-peer horon work ...`)로 작업을 처리하며, `bothub.py --as-peer horon wake-run --preset horon --auto-reply --handle-jobs`로 headless 자동 웨이크를 실행할 수 있습니다.
+- `bothub.py routing set worker duet muse horon`으로 설정한 우선순위는 `model="auto"` 요청에만 적용됩니다.
 
 ## 확인 방법과 한계
 

@@ -54,7 +54,8 @@ td.when{white-space:nowrap}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}
 footer{margin-top:36px}
 """
-NAMES = {"dots": "Dots", "gemini": "Gemini", "duet": "Duet", "muse": "Muse"}
+NAMES = {"dots": "Dots", "gemini": "Gemini", "duet": "Duet", "muse": "Muse",
+         "pickle": "Pickle", "keyring": "Keyring"}
 # A state that ended without an answer, and one that is still open.
 LOST = FINAL - {"completed"}
 

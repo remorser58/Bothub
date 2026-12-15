@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import bothub
 import core
 import onboarding
 
@@ -25,9 +24,9 @@ class Probes(unittest.TestCase):
         self.routes=core.Routes({k:{"enabled":True,"port":12121,"key_file":"/unused"}
                                  for k in ("duet","muse")})
         self.cap={"fallback":False,"transport":{"musemation":"connector"}}
-        self.auth=patch("core._secret",return_value="fixture")
-        self.auth.start()
-        self.addCleanup(self.auth.stop)
+        auth=patch("core._secret",return_value="fixture")
+        auth.start()
+        self.addCleanup(auth.stop)
 
     def test_guide_collects_only_domains_and_normalizes(self):
         opts=dict(duet_host=None,muse_host=None,muse_gadget=None)

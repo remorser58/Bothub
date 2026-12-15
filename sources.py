@@ -16,9 +16,12 @@ import stat
 import subprocess
 from tempfile import TemporaryDirectory
 
+from providers import unique_fields
+
 
 PINS = Path(__file__).with_name("pins.json")
-REPOS = {"duet": "Duetomation", "muse": "Musemation"}
+REPOS = {"duet": "Duetomation", "muse": "Musemation", "pickle": "Picklimation", "keyring": "Keyrimation"}
+TOOLKIT_REPOS = {"dots": "dotomation"}
 
 
 class SourceError(RuntimeError):
@@ -74,15 +77,9 @@ def _read(path):
         return data
 
 
-def _unique(pairs):
-    if len(dict(pairs)) != len(pairs):
-        raise ValueError
-    return dict(pairs)
-
-
 def _pins(providers):
     try:
-        pins = json.loads(_read(PINS), object_pairs_hook=_unique)
+        pins = json.loads(_read(PINS), object_pairs_hook=unique_fields)
         for name in providers:
             pin = pins[name]
             files = pin["files"]
@@ -97,6 +94,19 @@ def _pins(providers):
         raise SourceError("Bot Hub의 신뢰할 수 있는 버전에서 pins.json을 복구하세요.") from None
 
 
+def _verify_docs(root, folder):
+    _trusted(folder.lstat(), folder, directory=True)
+    for entry in folder.iterdir():
+        if entry.is_symlink():
+            raise SourceError(f"{root.name}에 예상하지 않은 모듈 또는 링크가 있습니다. 깨끗한 사본을 사용하세요.")
+        if entry.is_dir():
+            _verify_docs(root, entry)
+        else:
+            _trusted(entry.lstat(), entry)
+            if entry.name.lower().endswith((".py", ".pyw", ".pyc", ".pyo", ".pyd", ".so", ".mjs")):
+                raise SourceError(f"{root.name}에 예상하지 않은 모듈 또는 링크가 있습니다. 깨끗한 사본을 사용하세요.")
+
+
 def _verify(root, pin):
     _trusted(root.lstat(), root, directory=True)
     files = pin["files"]
@@ -105,6 +115,9 @@ def _verify(root, pin):
             _trusted(path.lstat(), path, directory=True)
             if all(entry.name == "build_release.py" for entry in path.iterdir()):
                 continue
+        if path.name == "docs" and path.is_dir() and not path.is_symlink():
+            _verify_docs(root, path)
+            continue
         if (path.is_symlink() or path.is_dir() and path.name not in
                 {".git", ".github", ".venv", "tests", "__pycache__"}
                 or path.name not in files and path.name.lower().endswith(
@@ -148,7 +161,7 @@ def resolve_sources(parent: Path, providers: list[str], fetch: bool = False) -> 
     """Check every existing sibling before any optional fetch. Never update in place."""
     if (type(fetch) is not bool or not isinstance(providers, (list, tuple)) or not providers or
             any(not isinstance(n, str) or n not in REPOS for n in providers)):
-        raise SourceError("duet 또는 muse를 선택하고 다운로드는 --fetch로 지정하세요.")
+        raise SourceError("duet, muse, pickle 또는 keyring을 선택하고 다운로드는 --fetch로 지정하세요.")
     _alone.cache_clear()  # who is in a group is read once per resolution, never kept from an earlier one
     pins = _pins(providers)
     try:
@@ -177,6 +190,80 @@ def resolve_sources(parent: Path, providers: list[str], fetch: bool = False) -> 
                         raise SourceError("받는 중 대상 경로가 생성되었습니다. 소스 폴더를 다시 확인하세요.")
                     (stage / REPOS[name]).rename(targets[name])
         return targets
+    except SourceError:
+        raise
+    except (OSError, ValueError, TypeError, RuntimeError):
+        raise SourceError("소스 폴더와 접근 권한을 확인하세요. 사본이 없으면 --fetch를 지정하세요.") from None
+
+
+def _toolkit_pins(toolkits):
+    try:
+        pins = json.loads(_read(PINS), object_pairs_hook=unique_fields)
+        for name in toolkits:
+            pin = pins[name]
+            files = pin["files"]
+            if (pin["repo"] != TOOLKIT_REPOS[name] or not re.fullmatch("[0-9a-f]{40}", pin["commit"])
+                    or not isinstance(files, dict) or not files
+                    or not all(re.fullmatch(r"(?:tools/)?[A-Za-z_]\w*\.py", f, re.ASCII)
+                               and re.fullmatch("[0-9a-f]{64}", h) for f, h in files.items())):
+                raise ValueError
+        return pins
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        raise SourceError("Bot Hub의 신뢰할 수 있는 버전에서 pins.json을 복구하세요.") from None
+
+
+def _verify_toolkit(root, pin):
+    _trusted(root.lstat(), root, directory=True)
+    files = pin["files"]
+    for path in root.iterdir():
+        if path.is_symlink():
+            raise SourceError(f"{root.name}에 예상하지 않은 모듈 또는 링크가 있습니다. 깨끗한 사본을 사용하세요.")
+        if path.name == "docs" and path.is_dir():
+            _verify_docs(root, path)
+            continue
+        if path.name == "tools" and path.is_dir():
+            _trusted(path.lstat(), path, directory=True)
+            for entry in path.iterdir():
+                rel = f"tools/{entry.name}"
+                if entry.is_symlink() or (rel not in files and entry.name.lower().endswith(
+                        (".py", ".pyw", ".pyc", ".pyo", ".pyd", ".so", ".mjs"))):
+                    raise SourceError(f"{root.name}에 예상하지 않은 모듈 또는 링크가 있습니다. 깨끗한 사본을 사용하세요.")
+            continue
+        if (path.is_dir() and path.name not in {".git", ".github", ".venv", ".agents", "examples", "modes", "profiles", "protocol", "workflows", "tests", "__pycache__"}
+                or path.name not in files and path.name.lower().endswith((".py", ".pyw", ".pyc", ".pyo", ".pyd", ".so", ".mjs"))):
+            raise SourceError(f"{root.name}에 예상하지 않은 모듈 또는 링크가 있습니다. 깨끗한 사본을 사용하세요.")
+    for filename, digest in files.items():
+        path = root / filename
+        if not path.exists() or hashlib.sha256(_read(path)).hexdigest() != digest:
+            raise SourceError(f"{root.name}/{filename} 불일치. {pin['commit']} 버전을 별도 폴더에 준비하세요.")
+
+
+def resolve_toolkit(parent: Path, name: str = "dots", fetch: bool = False) -> Path:
+    """Resolve and verify a pinned external toolkit (such as dotomation)."""
+    if type(fetch) is not bool or not isinstance(name, str) or name not in TOOLKIT_REPOS:
+        raise SourceError("지원하지 않는 툴킷입니다.")
+    _alone.cache_clear()
+    pins = _toolkit_pins([name])
+    try:
+        parent = Path(parent).expanduser().absolute()
+        if fetch:
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _trusted(parent.lstat(), parent, directory=True)
+        parent = parent.resolve(strict=True)
+        target = parent / TOOLKIT_REPOS[name]
+        if os.path.lexists(target):
+            _verify_toolkit(target, pins[name])
+        elif fetch:
+            with TemporaryDirectory(prefix=".bothub-", dir=parent) as tmp:
+                stage = Path(tmp)
+                _clone(stage, pins[name])
+                _verify_toolkit(stage / TOOLKIT_REPOS[name], pins[name])
+                if os.path.lexists(target):
+                    raise SourceError("받는 중 대상 경로가 생성되었습니다. 소스 폴더를 다시 확인하세요.")
+                (stage / TOOLKIT_REPOS[name]).rename(target)
+        else:
+            raise SourceError(f"{target.name} {pins[name]['commit']} 사본을 준비하거나 --fetch를 지정하세요.")
+        return target
     except SourceError:
         raise
     except (OSError, ValueError, TypeError, RuntimeError):

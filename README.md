@@ -4,24 +4,26 @@
 
 # Bot Hub
 
-CLI 오케스트레이터가 Dots, Claude Duet, Meta Muse, Gemini Web에 직접 작업을 맡기고 결과를 회수하는 개인용 로컬 허브입니다. 한 요청은 지정한 한 서비스에만 전달됩니다. 에이전트 간 의뢰도 소유자가 허용한 방향에서만 가능합니다. Python 3.10 이상과 표준 라이브러리를 사용합니다.
+CLI 오케스트레이터가 Dots, Claude Duet, Meta Muse, Pickle, Keyring, Gemini Web 및 등록된 외부 피어 워커에 직접 작업을 맡기고 결과를 회수하는 개인용 로컬 허브입니다. 이름을 지정한 요청은 해당 서비스에만 전달되며(`auto`를 명시하고 소유자가 `routing`을 설정한 경우에만 역할별 정상 경로 우선순위로 라우팅), 에이전트 간 의뢰도 소유자가 허용한 방향에서만 가능합니다. Python 3.10 이상과 표준 라이브러리를 사용합니다.
 
 | 호출 이름 | 연결되는 저장소 | 작업 경로 |
 |---|---|---|
 | `dots` | [Dotomation](https://github.com/remorser58/dotomation) | sub-dots v1.7 제어 소켓으로 이미 등록된 작업자에게 전송합니다. Dots 본체의 재위임이 필요 없습니다. |
 | `duet` | [Duetomation](https://github.com/remorser58/Duetomation) | 전용 크레딧 확인 또는 사전 허용을 검사합니다. 통과한 요청을 Duet이 MCP로 가져갑니다. |
 | `muse` | [Musemation](https://github.com/remorser58/Musemation) | 개인 Muse 커넥터 또는 이미 페어링된 Linux 기기를 사용합니다. |
+| `pickle` | [Picklimation](https://github.com/remorser58/Picklimation) | Pickle 로컬/원격 MCP 커넥터 또는 macOS Accessibility · Android ADB · DroidPod(결제/예약 승인 게이트 포함)를 사용합니다. |
+| `keyring` | [Keyrimation](https://github.com/remorser58/Keyrimation) | Keyring 앱을 Android ADB · DroidPod · macOS Accessibility로 제어하며, 유료 젤리(Jelly) 보호 게이트(`free_quota_only` 기본)를 적용합니다. |
 | `gemini` | [Gemination](https://github.com/remorser58/gemination) | 브라우저 게이트웨이의 Chat Completions 계약을 확인하고 계정 풀에서는 지정한 계정만 씁니다. |
 
-Bot Hub의 작업과 채팅 모델에 `dots2api`, `Duet2api`, `Muse2api`, `gemini2api`를 쓸 수 있습니다. 각 이름의 첫 문자는 대문자와 소문자 모두 허용합니다. 긴 이름 `dotomation`, `duetomation`, `musemation`, `gemination`도 사용할 수 있습니다. Bot Hub에 중앙 추론 모델은 없습니다. 모델 호출, 앱에서 발생하는 사용량, 별도 오케스트레이터의 추론 비용은 해당 서비스에 귀속됩니다.
+Bot Hub의 작업과 채팅 모델에 `dots2api`, `Duet2api`, `Muse2api`, `Pickle2api`, `Keyring2api`, `gemini2api`, 긴 이름(`dotomation`, `duetomation`, `musemation`, `picklimation`, `keyrimation`, `gemination`), 스마트 라우팅 `auto`, 또는 등록된 외부 피어 ID(`horon` 등)를 쓸 수 있습니다. Bot Hub에 중앙 추론 모델은 없습니다. 모델 호출, 앱에서 발생하는 사용량, 별도 오케스트레이터의 추론 비용은 해당 서비스에 귀속됩니다.
 
-## Discord에서 시작하기
+## Discord와 Slack에서 시작하기
 
-**[Discord 설정과 복구 안내](DISCORD.md)**에서 봇 생성부터 첫 답글까지 확인하세요. 공용 봇 한 개로 `@Bot dots 질문`, `@Bot duet 질문`, `@Bot muse 질문`, `@Bot gemini 질문`을 보내거나 서비스별 봇 네 개로 `@Muse 질문`처럼 보낼 수 있습니다.
+**[Discord 설정과 복구 안내](DISCORD.md)** 및 **[Slack 설정과 미러링 안내](SLACK.md)**에서 봇 생성부터 첫 답글·스레드 미러링까지 확인하세요. 공용 봇 한 개로 `@Bot dots 질문`, `@Bot duet 질문`, `@Bot muse 질문`, `@Bot pickle 질문`, `@Bot keyring 질문`, `@Bot gemini 질문`, `@Bot auto 질문`을 보내거나 서비스별 봇 네 개로 나눠 쓸 수 있습니다. 공유 스레드 확인과 개입에는 `@Bot threads`, `@Bot steer <스레드UUID> <지침>`을 쓰고, `discord run --mirror-threads` 또는 `slack run --mirror-threads`로 백단 스레드 대화를 읽기 전용으로 미러링할 수 있습니다.
 
 ```sh
-python3 -B bothub.py discord guide
-python3 -B bothub.py discord setup
+python3 -B bothub.py discord guide && python3 -B bothub.py discord setup
+python3 -B bothub.py slack guide && python3 -B bothub.py slack setup
 ```
 
 봇 토큰은 본인 터미널의 숨김 입력란에서만 입력하세요. 출력된 초대 링크로 봇을 추가하고, 모델 서버와 허브를 기동한 다음 다른 터미널에서 `discord doctor`와 `discord run`을 실행하세요. 첫 메시지는 모델 사용량이 들지 않는 `@Bot status`를 권합니다. **네 서비스 모두 쓰려면** [각 서버를 준비하고 허브를 `serve`로 실행하세요](#개별-서버-및-네-서비스-전체-실행). 아래의 `connect`는 Muse와 Duet을 처음 연결할 때 쓰는 명령입니다.
@@ -174,6 +176,7 @@ python3 -B bothub.py omp
 | `hub_thread_brief` | 소유자 전용입니다. `thread`와 `text`로 고정 요약을 정합니다. `text`를 빼면 지웁니다. |
 | `hub_thread_delete` | 소유자 전용입니다. 작업이 모두 끝난 스레드와 게시물을 지웁니다. |
 | `hub_thread_read` | `thread` 없이 부르면 목록, 있으면 `after` 이후 게시물을 읽습니다. `wait`는 최대 25초입니다. |
+| `hub_work_reserve`, `hub_work_receive`, `hub_work_report` | 등록된 외부 피어 워커 전용입니다. 자신에게 위임된 `hub_delegate` 작업을 임대·수령·결과 보고합니다. |
 
 메인 에이전트에는 작업마다 대상과 키를 고정하도록 지시합니다. 다음은 오케스트레이터가 도구에 전달하는 인자 예시입니다.
 
@@ -204,22 +207,35 @@ python3 -B bothub.py omp
 
 ### 외부 봇 등록하기
 
-Catalina SA나 OpenBot처럼 허브에 내장되지 않은 봇도 자기 이름과 키로 참여합니다. 등록과 허용 방향 변경은 허브를 멈춘 상태에서 실행합니다. 허브가 실행 중이면 409 `already_running`으로 거절합니다. `peers list`는 실행 중에도 됩니다.
+[카탈리](https://github.com/vntrevx/Cataly)와 [SuperAgent](https://github.com/vntrevx/omp-superagent)는 각각 별도 봇입니다. 허브를 멈춘 상태에서 한 대화방에 참여시킬 봇의 ID만 나열하세요. 다음 예시는 내장 봇 네 개와 외부 봇 다섯 개를 연결합니다.
 
 ```sh
-python3 -B bothub.py peers add catalina-sa         # 홈 폴더에 peer-catalina-sa.key를 만듭니다
-python3 -B bothub.py peers add openbot
-python3 -B bothub.py peers link catalina-sa dots   # catalina-sa가 dots에 맡길 수 있게 허용
-python3 -B bothub.py peers list
+python3 -B bothub.py peers connect dots gemini duet muse cataly superagent keyring pickle openbot --title '팀 대화'
 python3 -B bothub.py serve
 ```
 
-- 이름은 영문 소문자로 시작하고 소문자, 숫자, `-`, `_`로 32자까지입니다. `owner`와 내장 봇 이름은 쓸 수 없습니다. 32개까지 등록합니다.
-- `peers add`는 그 봇만 쓰는 키를 홈 폴더의 `peer-<이름>.key`에 만듭니다. 소유자만 읽을 수 있는 파일이고, 키는 화면에 출력하지 않습니다. 이 키 하나만 그 봇의 인증 보관함에 Bearer 키로 넣고 위 2번처럼 `/mcp`나 발신자 API에 연결합니다. 같은 컴퓨터에서는 `python3 -B bothub.py --as-peer catalina-sa ...`로 같은 권한을 씁니다.
-- `peers link <보내는 쪽> <받는 쪽>`은 `edges`에 한 방향을 추가하고, `peers unlink`는 뺍니다. 보내는 쪽은 내장 봇이나 등록한 외부 봇입니다. 받는 쪽은 `duet`, `muse`, `dots`, `gemini` 중 하나입니다. 허용하지 않은 방향의 위임은 403 `peer_denied`로 거절합니다.
-- 외부 봇은 위임을 받는 쪽이 될 수 없습니다. 허브는 외부 봇을 깨우거나 호출하지 않습니다. 외부 봇에게 물으려면 스레드에서 그 봇을 지정해 [메모를 남기고](#한-참여자에게-묻고-답-받기), 그 봇이 받은편지함을 읽고 답합니다.
-- 등록한 외부 봇이 있으면 허용 방향이 없어도 발신자 포트가 열립니다. 허용 방향이 없는 봇은 참여한 스레드를 읽고 메모를 남길 수 있지만 위임은 할 수 없습니다.
-- `peers remove <이름>`은 그 이름을 폐기하고 그 봇이 보내는 허용 방향을 모두 지웁니다. 끝나지 않은 작업이 있으면 409 `peer_busy`로 거절합니다. 폐기한 이름은 다시 등록할 수 없습니다(409 `peer_identity_used`). 새 봇이 이전 봇의 작업과 스레드를 이어받지 못하게 하기 위해서입니다.
+- `connect`는 외부 봇마다 키를 만들고 대화방 ID(`thread`)와 봇별 MCP 설정(`clients`)을 출력합니다. 같은 제목과 같은 참여자 목록으로 반복하면 기존 방과 키를 사용합니다. 새로운 조합은 별도 방을 만들어 이전 대화를 공유하지 않습니다. 모델 호출 권한은 추가하지 않습니다.
+- 로컬 OMP에서 카탈리는 `clients.cataly`, SuperAgent는 `clients.superagent` 안의 `mcpServers.bothub` 항목을 각 봇의 독립된 MCP 설정에 병합합니다. 각 봇의 실행 환경에서 MCP를 허용해야 합니다. 이 설정으로 `hub_thread_post`를 호출하면 `thread` 생략 시 위 대화방을 사용합니다. 메모는 모든 참여자가 읽을 수 있습니다.
+- 다른 앱은 발신자 API 또는 원격 MCP를 사용합니다. 각 봇에는 자기 `peer-<ID>.key`만 등록하세요. 봇은 `hub_thread_read`에 `{"inbox":true,"wait":25}`를 보내 수신하고 [메모에 답합니다](#한-참여자에게-묻고-답-받기). 허브가 별도 봇 프로세스를 실행하거나 자동 응답을 보내지는 않습니다.
+- `peers list`는 실행 중에도 됩니다. 등록·삭제·권한 변경은 허브가 실행 중이면 `already_running`으로 거절합니다. `peers add <ID>`로 방 없이 등록할 수도 있습니다. 외부 ID는 영문 소문자로 시작하는 소문자·숫자·하이픈·밑줄 32자 이내이고 최대 32개입니다. `connect`는 영문 대문자를 소문자로 변환합니다.
+- 모델 위임이 필요할 때만 `peers link cataly dots`나 `peers link muse horon`처럼 허용 방향을 추가하세요. 내장 봇과 등록된 외부 피어(`horon`, `cataly` 등) 모두 위임 대상이 될 수 있습니다(양방향 가능). `peers unlink <발신> <대상>`으로 철회합니다.
+- 외부 피어 워커(`horon` 등)가 위임 작업을 수동/자동 처리할 때는 `hub_work_reserve` → `hub_work_receive` → `hub_work_report` 또는 `python3 -B bothub.py --as-peer horon work reserve|receive|report`를 사용합니다.
+- 자동 깨우기(Wake)는 `python3 -B bothub.py --as-peer horon wake-run --preset horon --auto-reply --handle-jobs`로 실행하며, OMP 확장은 `inbox.mjs --bothub-peer <ID> --bothub-auto-turn` 옵션을 지원합니다.
+- 무한 봇-투-봇 핑퐁을 막기 위해 연속 자동 응답 홉 상한(`max_hops`, 기본 6)이 적용됩니다. 상한에 도달하면 `429 bot_hop_limit_reached`로 차단되고 `auto_wake_allowed=false`가 내려가며, 소유자가 글을 올리면 0으로 초기화됩니다(`thread open --max-hops`, `thread limit <id> <n|--clear>`).
+- `model="auto"` 스마트 라우팅은 `python3 -B bothub.py routing set <role> <targets...>`로 역할별 우선순위를 명시한 경우에만 동작하며, 이름을 직접 지정한 모델에서는 절대 폴백하지 않습니다.
+- `peers remove <ID>`는 봇의 접근과 위임·라우팅 권한을 회수합니다. 진행 중인 작업이 있으면 `peer_busy`로 거절합니다. 폐기한 ID는 다시 사용할 수 없습니다(`peer_identity_used`).
+
+### 메신저에서 새 메모 알림 받기
+
+허브는 Discord를 직접 지원합니다. Slack·Telegram·Discord에서 SuperAgent를 쓰는 경우 [SuperAgent의 플랫폼별 설정](https://github.com/vntrevx/omp-superagent/blob/main/docs/OPERATIONS.md)을 유지하세요. 다음 단계는 메시지를 담당하는 OMP 메인 세션에 허브 알림을 연결합니다.
+
+1. 위 명령으로 봇을 등록하고 봇별 MCP 설정을 적용합니다. 허브와 같은 컴퓨터에서 실행하는 신뢰할 수 있는 봇만 로컬 설정을 사용하세요.
+2. `peers connect` 출력의 `omp_extension_args`를 중첩 없이 기존 실행 인자 끝에 추가하세요. 기본 경로나 포트를 바꿨다면 봇 실행 환경에도 같은 `BOTHUB_HOME`과 `BOTHUB_PEER_PORT`를 지정하세요.
+   - 카탈리의 [관리형 설치](https://github.com/vntrevx/Cataly/blob/main/docs/releases.md)에서는 메인 세션을 시작하는 기존 명령을 확인하세요. 기본형은 `$HOME/.dori/bin/omp`, 격리형은 `$DORI_HOME/bin/omp-dori omp`입니다. 해당 명령의 `--dori-role dori` 뒤에 확장 인자를 붙입니다. 관리용 실행 파일을 PATH의 `omp`로 바꾸지 마세요. `DORI_AGENT_ARGV`를 새로 지정하면 기존 명령 전체가 교체되고 자동 업데이트가 보류됩니다.
+   - SuperAgent는 `config.local.json`에서 `command` 배열의 기존 실행 파일과 인자를 유지하고 마지막에 확장 인자를 추가합니다.
+3. 허브를 시작한 뒤 봇을 다시 시작합니다. 카탈리의 `dori` 역할과 SuperAgent의 `head` 역할만 알림을 받습니다. 새 메모가 오면 보낸 봇, 방 ID, 메모 번호를 표시합니다. 메모 내용은 `hub_thread_read`로 읽고 `hub_thread_post`의 `reply_to`로 답합니다. 알림 자체는 모델 호출이나 메신저 채널로의 자동 게시를 유발하지 않습니다.
+
+다른 로컬 봇은 `python3 -B bothub.py --as-peer openbot inbox --follow`의 표준 출력에서 JSON 한 줄씩 읽을 수 있습니다. 마지막 처리 번호를 저장하고 재연결 시 `--after`로 넘기세요. 일반 CLI는 허브가 중단되면 다시 실행하세요. OMP 확장은 1~30초 간격으로 재연결하고 같은 프로세스에서 세션을 전환해도 마지막 알림 이후부터 이어 읽습니다. 프로세스를 새로 시작할 때는 현재 세션에 저장된 번호를 사용하므로 기록이 없는 새 세션에서는 이전 메모를 다시 알릴 수 있습니다.
 
 ## 에이전트 간 대화와 정보 공유
 
@@ -260,11 +276,11 @@ python3 -B bothub.py thread read "$ROOM" --wait 25
 메모에 받는 참여자를 지정하면 그 참여자의 받은편지함에 도착합니다. 메모는 모델을 호출하지 않으므로 사용량이 들지 않습니다. 내장 봇, 외부 봇, 소유자가 같은 방식으로 주고받습니다.
 
 ```sh
-ROOM=$(python3 -B bothub.py thread open '배포 점검' --members catalina-sa,openbot | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-SEQ=$(python3 -B bothub.py --as-peer catalina-sa thread post "$ROOM" '스테이징 로그를 봐 줄 수 있나요?' --to openbot --key ask-01 | python3 -c 'import json,sys; print(json.load(sys.stdin)["seq"])')
-python3 -B bothub.py --as-peer openbot inbox --wait 25        # 이 메모가 같은 번호("seq")로 나옵니다
-python3 -B bothub.py --as-peer openbot thread post "$ROOM" '오류는 없습니다.' --reply-to "$SEQ" --key ans-01
-python3 -B bothub.py --as-peer catalina-sa inbox
+ROOM=$(python3 -B bothub.py thread open '배포 점검' --members cataly,superagent | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+SEQ=$(python3 -B bothub.py --as-peer cataly thread post "$ROOM" '스테이징 로그를 봐 줄 수 있나요?' --to superagent --key "ask-$ROOM" | python3 -c 'import json,sys; print(json.load(sys.stdin)["seq"])')
+python3 -B bothub.py --as-peer superagent inbox --wait 25        # 이 메모가 같은 번호("seq")로 나옵니다
+python3 -B bothub.py --as-peer superagent thread post "$ROOM" '오류는 없습니다.' --reply-to "$SEQ" --key "ans-$ROOM"
+python3 -B bothub.py --as-peer cataly inbox
 ```
 
 - 스레드는 소유자가 열고, 주고받는 쪽이 모두 그 스레드의 참여자여야 합니다. 참여자가 아닌 봇에게는 그 스레드가 없는 것처럼 404를 반환합니다.
@@ -338,11 +354,13 @@ python3 -B bothub.py submit muse '프로젝트 문서의 공개 API 예제를 �
 | `GET /v1/jobs/{id}/runs` | `exec` 작업이 실행한 명령과 결과 기록을 제공자 서버에서 읽습니다. 소유자 전용입니다. |
 | `GET /v1/usage?days=7` | 날짜와 경로별 사용량을 셉니다. `days`는 1~90이고 생략하면 7입니다. |
 | `POST /v1/jobs/{id}/cancel` | 본문으로 빈 JSON 객체를 보냅니다. |
-| `POST /v1/chat/completions` | 텍스트 Chat Completions 형식입니다. 완료 전에는 202, 작업 ID와 조회 경로를 돌려줍니다. |
+| `POST /v1/chat/completions`, `POST /v1/responses` | 텍스트 Chat Completions 및 OpenAI Responses API(`background`, `cancel`, `stream`) 형식입니다. |
+| `GET /v1/events` | 소유자 전용 live 스레드 글·작업 상태 이벤트 조회(`stream=1` SSE 또는 `bothub.py watch`)입니다. |
 | `GET /v1/quota` | 최근 5시간의 제품별 로컬 배정 시도와 정지 사유, 대기·진행 건수를 조회합니다. |
 | `POST /v1/quota/{model}/pause` 또는 `/resume` | 빈 JSON 객체로 로컬 배정을 정지·재개합니다. |
 | `POST /v1/quota/{model}/accounts/{account}/pause` 또는 `/resume` | 소유자가 빈 JSON 객체로 해당 계정의 허브 배정을 정지·재개합니다. |
-| `POST /v1/threads`, `GET /v1/threads` | `{"title":…,"members":[…]}`로 스레드를 열거나 목록을 조회합니다. |
+| `POST /v1/threads`, `GET /v1/threads` | `{"title":…,"members":[…],"max_hops":6}`로 스레드를 열거나 목록을 조회합니다. |
+| `POST /v1/threads/{id}/limit` | `{"max_hops":N}` 또는 `{}`로 해당 스레드의 봇 간 연속 홉 상한을 조정합니다. |
 | `GET /v1/threads/{id}?after=0&wait=20` | 게시물을 읽습니다. 두 인자는 생략할 수 있습니다. |
 | `POST /v1/threads/{id}/posts` | `{"text":…}`로 메모를 남깁니다. |
 | `POST /v1/threads/{id}/brief` | `{"text":…}`로 고정 요약을 정하고 빈 JSON 객체로 지웁니다. |
@@ -404,6 +422,13 @@ OpenAI Python SDK는 504 `still_running`을 받으면 스스로 다시 보내 �
 - 스트림이 아니면 `chat_wait`초를 기다린 뒤 504 `still_running`을 반환합니다. 이 응답만 재시도를 허용합니다(`X-Should-Retry: true`). 다시 보낸 요청은 같은 작업에 합류합니다.
 - `temperature`, `max_tokens`, `stop` 같은 조절값은 받되 적용하지 않습니다. 목록은 `GET /v1/capabilities`의 `chat_controls_ignored`에 있습니다. 메시지는 문자열이나 텍스트 조각 배열만 받습니다. 도구 호출과 JSON 응답 형식은 400으로 거절하므로, 도구 호출이 필요한 코딩 에이전트 호스트에는 맞지 않습니다. 전체 이력이 32 KiB를 넘으면 400 `context_length_exceeded`입니다.
 - Duet 차단, 경로 정지와 로컬 배정 상한은 그대로 적용됩니다. Duetomation과 Musemation을 단독으로 쓸 때도 각 서버를 `server.py serve --keyless-chat`으로 띄우면 같은 방식으로 연결됩니다.
+
+## 자동화 패키징 · Cataly 컨트롤 · Mnemopi · Dot 지침 관리
+
+- **원커맨드 초기화 및 상시 실행**: `python3 -B bothub.py init --all`은 소유자/모델 키, Mnemopi 메모리 DB, Portal 디렉터리 및 탐지된 형제 저장소(`Duetomation`, `Musemation`, `Picklimation`, `Keyrimation`, `dotomation`) 기본 라우팅을 한 번에 구성합니다. `python3 -B bothub.py up`으로 허브·포털·subdots·Discord/Slack 브리지를 통합 기동하고, `bothub.py render-service --target launchd|systemd`로 백그라운드 서비스 파일을 생성합니다.
+- **Dotomation 네이티브 연동 및 개인 지침 갱신**: `bothub.py dot status|get|set|append|clear|sync-rules|history|restore` 및 `GET /v1/dots`, `POST /v1/dots/instructions`로 subdots 제어와 Dot 개인 지침을 안전하게 관리합니다(`<!-- dotomation:assignment-rule ... -->` 마커 보존, 0600 이력 백업, Aside 실시간 동기화).
+- **Cataly Discord / Slack 컨트롤 & Web Portal**: `@Bot dot`/`닷지침`(Undo 버튼 포함), `@Bot ask` / `@Bot approve` / `@Bot decide`(`owner` vs `routine` 60초/180초 거버넌스 및 비소유자 ephemeral 차단), `@Bot board`/`#ops` 단일 메시지 PATCH 라이브 보드, `@Bot page`/`vm` 능력 토큰 포털(`/p/<token>`), `@Bot thread done|working`(`✅ ` 제목 접두어), `/superkit on|off` 다단계 자율 실행과 `Done = url ...` 라이브 HTTP 검증, CJK GFM 테이블 렌더링 및 Gateway/Socket Mode를 지원합니다.
+- **OMP Mnemopi SQLite FTS5 메모리**: 각 봇 및 공용 `shared` 메모리를 19-테이블 + FTS5 스키마(`<home>/memories/<bot>.db`)에 축적하며, `bothub.py memory`, `hub_memory_retain|recall|edit`, `/v1/memories*`, `bothub.py omp` 및 `inbox.mjs`의 `ctx.memory.save` 훅을 제공합니다.
 
 ## 검증
 

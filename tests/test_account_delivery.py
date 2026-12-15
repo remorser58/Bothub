@@ -276,18 +276,18 @@ class DurableSessionTests(unittest.TestCase):
     def test_external_peer_delegation_requires_a_grant_and_posts_the_outcome(self) -> None:
         with TemporaryDirectory() as root:
             path = Path(root) / "hub.db"
-            hub = core.Hub(path, core.Routes({"peers": ["catalina-sa", "openbot"],
+            hub = core.Hub(path, core.Routes({"peers": ["cataly", "openbot"],
                                              "dots": {"enabled": True}}), edges=["openbot>dots"], create=True)
-            room = hub.open_thread("owner", "coordination", ["dots", "catalina-sa", "openbot"])["id"]
-            hub.post("catalina-sa", room, "context", to="openbot", key="request")
+            room = hub.open_thread("owner", "coordination", ["dots", "cataly", "openbot"])["id"]
+            hub.post("cataly", room, "context", to="openbot", key="request")
             data = {"thread": room, "prompt": "review", "model": "dots"}
             with self.assertRaisesRegex(core.Problem, "peer_denied"):
-                hub.submit("catalina-sa", "work", data)
+                hub.submit("cataly", "work", data)
             task, _ = hub.submit("openbot", "work", data)
             with hub.tx(write=False) as db:
                 prompt = db.execute("SELECT prompt FROM jobs WHERE id=?", (task["id"],)).fetchone()[0]
             self.assertEqual([json.loads(s) for s in prompt.splitlines() if s.startswith("{")], [
-                {"seq": 1, "from": "catalina-sa", "to": "openbot", "kind": "note", "text": "context"}])
-            self.assertEqual(hub.read("catalina-sa", room)["waiting"][0]["from"], "openbot")
+                {"seq": 1, "from": "cataly", "to": "openbot", "kind": "note", "text": "context"}])
+            self.assertEqual(hub.read("cataly", room)["waiting"][0]["from"], "openbot")
             hub.cancel("openbot", task["id"])
-            self.assertEqual(hub.read("catalina-sa", room)["posts"][-1]["text"], "cancelled")
+            self.assertEqual(hub.read("cataly", room)["posts"][-1]["text"], "cancelled")

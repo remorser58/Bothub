@@ -3,13 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import http.client
 import json
-import os
-from pathlib import Path
 import socket
 import sqlite3
-import subprocess
-import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -19,27 +14,10 @@ import bothub
 import chat
 import core
 import web
+from tests.loopback import ForegroundHub, Recorder, private_home
 
-ROOT = Path(__file__).resolve().parents[1]
 PATH = "/v1/chat/completions"
 INTRO = chat.INTRO
-
-
-class Routes:
-    def __init__(self):
-        self.settings = {m: {"enabled": True} for m in core.PRODUCTS}
-        self.prompts = []
-        self.reply = lambda row: {"state": "completed", "output": "answer from " + row["model"]}
-
-    def binding(self, model):
-        return core.digest(model)
-
-    def precheck(self, model, ws):
-        return self.binding(model)
-
-    def submit(self, row):
-        self.prompts.append(row["prompt"])
-        return self.reply(row)
 
 
 class ParseTests(unittest.TestCase):
@@ -87,16 +65,9 @@ class ParseTests(unittest.TestCase):
 
 class KeylessChat(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        home = Path(temp.name)
-        mode = os.umask(0o077)
-        try:
-            bothub.init(home)
-        finally:
-            os.umask(mode)
+        home = private_home(self)
         self.hub, self.auth, _ = bothub.load(home)
-        self.hub.routes = Routes()
+        self.hub.routes = Recorder()
         self.srv = web.Endpoint(0, self.hub, {"owner": self.auth["owner"]}, True, chat_wait=0, keyless=True)
         self.srv.keepalive = .05
         threading.Thread(target=self.srv.serve_forever, args=(.01,), daemon=True).start()
@@ -104,13 +75,16 @@ class KeylessChat(unittest.TestCase):
         self.addCleanup(self.srv.shutdown)
         self.chat = {"model": "muse", "messages": [{"role": "user", "content": "질문"}]}
 
-    def open(self, body, **headers):
-        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
+    def request(self, body, timeout=10, **headers):
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=timeout)
         self.addCleanup(conn.close)
         conn.request("POST", PATH, json.dumps(body).encode(),
                      {"Authorization": "Bearer " + self.auth["owner"],
                       "Content-Type": "application/json", **headers})
-        return conn.getresponse()
+        return conn
+
+    def open(self, body, **headers):
+        return self.request(body, **headers).getresponse()
 
     def post(self, body, status, **headers):
         response = self.open(body, **headers)
@@ -297,10 +271,7 @@ class KeylessChat(unittest.TestCase):
     def test_a_stream_client_that_closed_before_the_failure_starts_no_window(self):
         self.hub.routes.reply = lambda row: {"state": "failed", "error": "upstream_rejected"}
         self.srv.holds = threading.BoundedSemaphore(1)
-        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
-        self.addCleanup(conn.close)
-        conn.request("POST", PATH, json.dumps({**self.chat, "stream": True}).encode(),
-                     {"Authorization": "Bearer " + self.auth["owner"], "Content-Type": "application/json"})
+        conn = self.request({**self.chat, "stream": True})
         response = conn.getresponse()
         self.assertEqual(response.fp.readline(), b": waiting\n")
         job = response.getheader("X-Job-Id")
@@ -318,10 +289,7 @@ class KeylessChat(unittest.TestCase):
     def test_a_client_that_closed_its_side_before_the_failure_reply_starts_no_window(self):
         self.hub.routes.reply = lambda row: {"state": "failed", "error": "upstream_rejected"}
         self.srv.chat_wait = 10
-        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
-        self.addCleanup(conn.close)
-        conn.request("POST", PATH, json.dumps(self.chat).encode(),
-                     {"Authorization": "Bearer " + self.auth["owner"], "Content-Type": "application/json"})
+        conn = self.request(self.chat)
         for _ in range(500):
             with self.hub.tx(write=False) as db:
                 if db.execute("SELECT 1 FROM jobs WHERE state='queued'").fetchone():
@@ -457,10 +425,7 @@ class KeylessChat(unittest.TestCase):
                 return got
 
         self.srv.holds, self.srv.chat_wait = Taken(), 10
-        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=15)
-        self.addCleanup(conn.close)
-        conn.request("POST", PATH, json.dumps({**self.chat, "stream": True}).encode(),
-                     {"Authorization": "Bearer " + self.auth["owner"], "Content-Type": "application/json"})
+        conn = self.request({**self.chat, "stream": True}, timeout=15)
         # The request was refused a hold while its job was unfinished. Only then does the job end.
         self.assertTrue(self.srv.holds.asked.wait(10))
         self.hub.step("muse")
@@ -498,38 +463,19 @@ class KeylessChat(unittest.TestCase):
         self.assertEqual(info["keyless_chat"]["failure_seconds"], core.FAILURE_SECONDS)
 
 
-class ServedFlag(unittest.TestCase):
+class ServedFlag(ForegroundHub):
     def test_serve_flag_turns_keyless_chat_on(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        home = Path(temp.name)
-        mode = os.umask(0o077)
-        try:
-            bothub.init(home)
-        finally:
-            os.umask(mode)
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        env = {"HOME": str(home), "BOTHUB_HOME": str(home), "LC_ALL": "C.UTF-8", "BOTHUB_PORT": str(port)}
-        proc = subprocess.Popen([sys.executable, "-B", str(ROOT / "bothub.py"), "serve", "--keyless-chat"],
-                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            self.assertIn(str(port).encode(), proc.stdout.readline())
-            token = (home / "owner.key").read_text().strip()
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            self.addCleanup(conn.close)
-            body = {"model": "dots2api", "messages": [{"role": "user", "content": "x"}]}
-            conn.request("POST", PATH, json.dumps(body).encode(),
-                         {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-            response = conn.getresponse()
-            # Dots is off in a fresh configuration. Reaching that check proves no key was demanded.
-            self.assertEqual((response.status, json.loads(response.read())["error"]["code"]),
-                             (503, "not_configured"))
-        finally:
-            proc.terminate()
-            _, err = proc.communicate(timeout=6)
-            self.assertEqual(err, b"")
+        self.serve("--keyless-chat")
+        token = (self.home / "owner.key").read_text().strip()
+        conn = http.client.HTTPConnection("127.0.0.1", self.owner, timeout=5)
+        self.addCleanup(conn.close)
+        body = {"model": "dots2api", "messages": [{"role": "user", "content": "x"}]}
+        conn.request("POST", PATH, json.dumps(body).encode(),
+                     {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        response = conn.getresponse()
+        # Dots is off in a fresh configuration. Reaching that check proves no key was demanded.
+        self.assertEqual((response.status, json.loads(response.read())["error"]["code"]),
+                         (503, "not_configured"))
 
 
 if __name__ == "__main__":

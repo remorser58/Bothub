@@ -31,10 +31,9 @@ class Sources(unittest.TestCase):
         manifest = patch.object(sources, "PINS", self.manifest)
         manifest.start()
         self.addCleanup(manifest.stop)
-        runner = patch.object(subprocess, "run")
+        runner = patch.object(subprocess, "run", side_effect=self.mock_git)
         self.git = runner.start()
         self.addCleanup(runner.stop)
-        self.git.side_effect = self.mock_git
 
     def make(self, repo, parent=None):
         dest = (parent or self.root) / repo

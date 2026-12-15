@@ -17,7 +17,7 @@ import providers
 SOURCE=Path(os.environ.get("BOTHUB_TEST_SUBDOTS") or
             Path(__file__).resolve().parents[2]/"dotomation/tools/subdots.py")
 # tools/subdots.py as Git stores it, at the versions this hub was checked against.
-PINS={"79dd05bfd6b190d62fc890f59d538dcfc6ab6ec6":"1.7.0","36977f4bfab04a89b31425c391983cadd0ceb25a":"1.7.1"}
+PINS={"79dd05bfd6b190d62fc890f59d538dcfc6ab6ec6":"1.7.0","36977f4bfab04a89b31425c391983cadd0ceb25a":"1.7.1","fc656c5652f93268ef56f57f5f769b8f78455ccb":"1.7.1"}
 
 
 @unittest.skipUnless(SOURCE.is_file(),"Optional Dotomation checkout absent")

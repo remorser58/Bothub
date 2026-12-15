@@ -19,6 +19,7 @@ OWNER, GUILD, CHANNEL = (str(111111111111111110 + i) for i in range(3))
 BOTS = [str(222222222222222220 + i) for i in range(4)]
 TOKENS = [f"fake.{i}." + ("x"*52) for i in range(4)]
 ONE = ["1", OWNER, GUILD, BOTS[0], CHANNEL, "SAVE"]
+FOUR = ["4", OWNER, GUILD, BOTS[0], CHANNEL, BOTS[1], "", BOTS[2], "", BOTS[3], "", "SAVE"]
 
 
 class Terminal(io.StringIO):
@@ -75,8 +76,7 @@ class DiscordSetupTests(unittest.TestCase):
             "permissions":["68608"],"disable_guild_select":["true"]})
 
     def test_four_bot_binding_and_reused_channel(self):
-        answers = ["4", OWNER, GUILD, BOTS[0], CHANNEL, BOTS[1], "", BOTS[2], "", BOTS[3], "", "SAVE"]
-        with prompts(answers) as (stream, ask):
+        with prompts(FOUR) as (stream, ask):
             summary = ds.setup(self.home)
         self.assertEqual(ask.call_count, 4)
         self.assertEqual(summary["configured"], 4)
@@ -139,8 +139,7 @@ class DiscordSetupTests(unittest.TestCase):
                 ds.setup(self.home)
             self.assertNotIn(TOKENS[0], str(caught.exception))
             self.assertFalse(self.home.exists())
-        answers = ["4", OWNER, GUILD, BOTS[0], CHANNEL, BOTS[1], "", BOTS[2], "", BOTS[3], "", "SAVE"]
-        for ids, tokens in ((answers,[TOKENS[0]]*4),(answers[:5]+[BOTS[0]]+answers[6:],TOKENS)):
+        for ids, tokens in ((FOUR,[TOKENS[0]]*4),(FOUR[:5]+[BOTS[0]]+FOUR[6:],TOKENS)):
             with prompts(ids, tokens), self.assertRaisesRegex(Problem, "discord_duplicate"):
                 ds.setup(self.home)
             self.assertFalse(self.home.exists())

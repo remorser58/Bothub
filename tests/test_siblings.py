@@ -6,7 +6,6 @@ API endpoint, deployment path, device, proxy, account key or CLI profile is used
 from contextlib import contextmanager
 from pathlib import Path
 import select
-import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -14,11 +13,14 @@ import unittest
 from unittest.mock import patch
 
 import core
+from tests.loopback import local_ports
 
 
 ROOT = Path(__file__).resolve().parents[2]
 DUET = ROOT / "Duetomation"
 MUSE = ROOT / "Musemation"
+PICKLE = ROOT / "Picklimation"
+KEYRING = ROOT / "Keyrimation"
 
 
 def confined():
@@ -29,13 +31,6 @@ def confined():
             capture_output=True, timeout=20).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
-
-
-def local_ports():
-    with socket.socket() as owner, socket.socket() as worker:
-        owner.bind(("127.0.0.1", 0))
-        worker.bind(("127.0.0.1", 0))
-        return owner.getsockname()[1], worker.getsockname()[1]
 
 
 class SiblingTests(unittest.TestCase):
@@ -62,7 +57,7 @@ class SiblingTests(unittest.TestCase):
                            capture_output=True, check=True, timeout=10)
         owner, worker = local_ports()
         args = ["serve", "--port", str(owner), "--worker-port", str(worker)]
-        if repo == MUSE:
+        if repo in (MUSE, PICKLE):
             args += ["--workspace", str(self.project), "--allow-write"] + ["--allow-exec"] * self.commands
         proc = subprocess.Popen(cmd + args, cwd=self.root, env=self.env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -288,6 +283,34 @@ class SiblingTests(unittest.TestCase):
             with self.assertRaisesRegex(core.Problem, "owner_only"):
                 hub.runs("dots", job["id"])
 
+    @unittest.skipUnless((PICKLE / "server.py").is_file(), "requires sibling Picklimation")
+    def test_pickle_roundtrip_and_approval_contract(self):
+        with self.service(PICKLE) as (owner, agent):
+            hub = core.Hub(self.root / "hub.sqlite3", core.Routes({"pickle": owner}), create=True)
+            job, _ = hub.submit("owner", "p1", {"model": "pickle", "prompt": "주문 메뉴를 확인해 줘."})
+            hub.step("pickle")
+            ticket = self.command(agent, "reserve")
+            proof = {k: ticket[k] for k in ("id", "ticket")}
+            self.assertEqual(self.command(agent, "receive", proof)["input"], "주문 메뉴를 확인해 줘.")
+            self.command(agent, "report", {**proof, "outcome": "completed", "output": "확인 완료"})
+            hub.step("pickle")
+            done = hub.get("owner", job["id"])
+            self.assertEqual((done["state"], done["output"]), ("completed", "확인 완료"))
+
+    @unittest.skipUnless((KEYRING / "server.py").is_file(), "requires sibling Keyrimation")
+    def test_keyring_roundtrip_connector_contract(self):
+        with self.service(KEYRING) as (owner, agent):
+            hub = core.Hub(self.root / "hub.sqlite3", core.Routes({"keyring": owner}), create=True)
+            job, _ = hub.submit("owner", "k1", {"model": "keyring", "prompt": "오늘 할 일 확인해 줘."})
+            hub.step("keyring")
+            ticket = self.command(agent, "reserve")
+            proof = {k: ticket[k] for k in ("id", "ticket")}
+            self.assertEqual(self.command(agent, "receive", proof)["input"], "오늘 할 일 확인해 줘.")
+            self.command(agent, "report", {**proof, "outcome": "completed", "output": "키링 확인"})
+            hub.step("keyring")
+            done = hub.get("owner", job["id"])
+            self.assertEqual((done["state"], done["output"]), ("completed", "키링 확인"))
+
 
 class SharedParser(unittest.TestCase):
     @unittest.skipUnless((DUET / "chat.py").is_file() and (MUSE / "chat.py").is_file(),
@@ -297,5 +320,6 @@ class SharedParser(unittest.TestCase):
         hub = (Path(__file__).resolve().parents[1] / "chat.py").read_text()
         self.assertEqual(hub.count(ours), 1)
         shared = hub.replace(ours, "from ledger import PROMPT_BYTES, require, valid_text\n")
-        for repo in (DUET, MUSE):
-            self.assertEqual((repo / "chat.py").read_text(), shared, repo.name)
+        for repo in (DUET, MUSE, PICKLE, KEYRING):
+            if repo in (DUET, MUSE) or (repo / "chat.py").is_file():
+                self.assertEqual((repo / "chat.py").read_text(), shared, repo.name)

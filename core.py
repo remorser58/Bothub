@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import stat
 import threading
@@ -17,17 +18,24 @@ import conversation
 from providers import (ACCOUNT_ID, GatewayAuthError, Providers, account_configs, dots_ready, fixed_account,
                        gemini_pool, valid_account, _secret, _deadline, _read_json)
 
-PRODUCTS = {"duet":"duetomation", "muse":"musemation", "dots":"dotomation","gemini":"gemination"}
-NAMES = {v:k for k,v in PRODUCTS.items()} | {k:k for k in PRODUCTS}
+PRODUCTS = {"duet":"duetomation", "muse":"musemation", "pickle":"picklimation", "keyring":"keyrimation",
+            "dots":"dotomation","gemini":"gemination"}
+NAMES = {v:k for k,v in PRODUCTS.items()} | {k:k for k in PRODUCTS} | {"auto":"auto"}
 NAMES.update({alias: name for name in PRODUCTS for alias in (name+"2api", name.title()+"2api")})
-SINGLES = ("duet", "muse")
+SINGLES = ("duet", "muse", "pickle", "keyring")
 BROWSER = re.compile(r"browser:[0-9a-f]{64}")
+DEVICE = re.compile(r"(?:macos|droid|aside|cdp):[0-9a-f]{64}")
 # A browser pool sends through its own profiles, or through a browser its owner already signed in to.
 BROWSER_SESSIONS = ("dedicated_profile","existing_profile")
 # A browser profile in one of these states is not free now and still takes a job, which waits for
 # it. Its runner shows the turn it has just answered for a moment, or its window shows nowhere:
 # the product puts that window in sight when a job arrives, and sends nothing until it shows.
 BROWSER_LATER = ("provider_busy","browser_window_hidden")
+DEVICE_LATER = ("device_provider_busy", "browser_provider_busy")
+DEFAULT_MAX_HOPS = 6
+PEER_LEASE = 120
+PEER_OFFER = 30
+EVENTS_PAGE = 50
 # What a job may do in a provider's project folder. Each grant includes those before it.
 GRANTS = ("none","read","write","exec")
 ROLES = ("worker", "reviewer", "researcher")
@@ -90,6 +98,8 @@ ADDED_SCHEMA = (
        WHERE state IN ('queued','sending','running')""",
     """CREATE INDEX IF NOT EXISTS sent_accounts ON jobs(model,account,sent_at)
        WHERE sent_at IS NOT NULL""",
+    """CREATE TABLE IF NOT EXISTS peer_leases(job TEXT PRIMARY KEY,peer TEXT NOT NULL,
+       ticket TEXT NOT NULL,accept_by INTEGER,leased_at INTEGER NOT NULL)""",
 )
 
 
@@ -127,7 +137,8 @@ HINTS = {
     "unauthorized": "Use the Bearer key issued for this listener.",
     "invalid_idempotency_key": "Send Idempotency-Key with 1 to 96 characters from a-z, A-Z, 0-9 and ._:-.",
     "idempotency_conflict": "This key already holds a different request. Use a new key for a new request.",
-    "unknown_model": "Use dots, duet, muse or gemini, or an alias listed by GET /v1/models.",
+    "unknown_model": "Use dots, duet, muse, pickle, keyring, gemini, auto, a registered peer worker, "
+                     "or an alias listed by GET /v1/models.",
     "route_paused": "Check the job and account at the provider, then resume the route.",
     "accounts_paused": "Check the pool members in owner status. Resume a member after resolving its hold.",
     "account_hold_unnamed": "This route no longer names an account that is still held here, and its provider "
@@ -181,6 +192,11 @@ HINTS = {
                           "--workspace for read, --allow-write for write, --allow-exec for exec.",
     "duet_consent_unbound": "Duetomation named no billing approval. Nothing was sent.",
     "muse_transport_changed": "Musemation now uses another transport than the job pinned. Nothing was sent. Send it again.",
+    "pickle_transport_changed": "Picklimation now uses another transport than the job pinned. Nothing was sent. Send it again.",
+    "keyring_transport_changed": "Keyrimation now uses another transport than the job pinned. Nothing was sent. Send it again.",
+    "invalid_device_transport": "The stored route of this job names an unknown Pickle or Keyring device transport.",
+    "invalid_pickle_transport": "The stored route of this job names an unknown Picklimation transport.",
+    "invalid_keyring_transport": "The stored route of this job names an unknown Keyrimation transport.",
     "late_receipt": "The reply came after the deadline and was not used. Check the provider for that job, "
                     "then resume the held account or route.",
     "restart_without_receipt": "The hub stopped between sending and the receipt. Check the provider for that "
@@ -202,7 +218,7 @@ HINTS = {
     "gemini_busy": "The gateway refused the request because its browser was busy. Send it again later.",
     "gemini_rejected": "The gateway rejected the request as invalid. Change it before sending again.",
     "shared_context_workspace_denied": "Thread posts never reach a job with file access. Send share=false.",
-    "workspace_unsupported": "Only Duet and Muse support workspace access.",
+    "workspace_unsupported": "Only Duet, Muse, Pickle and Keyring connectors support workspace access.",
     "write_scope_denied": "Write and exec access require role=worker.",
     "invalid_days": "days must be a whole number from 1 to 90.",
     "manual": "The owner paused this destination. Resume the named route or account after checking it.",
@@ -211,11 +227,8 @@ HINTS = {
                               "is running and is the pinned version, then read again.",
     "invalid_run_record": "The provider's server returned a record of commands this hub does not "
                           "recognize. Check that its checkout matches pins.json.",
-    "connection_or_reply_unconfirmed": "The hub did not answer on its local port, or its reply could not be "
-                                       "read. Start it with python3 -B bothub.py serve if it is not running. "
-                                       "The agents' port answers only while edges in config.json is not empty. "
-                                       "If a request was being sent, read its state with the same key before "
-                                       "sending again.",
+    "connection_or_reply_unconfirmed": "Check that the hub is running. The peer port needs a registered bot or "
+                                       "delegation grant. Check the same key before resending.",
     # Requests: a field, a header or the transport.
     "invalid_request": "A field is missing, unknown, of the wrong type or out of range. Compare the request "
                        "with the README example for this path or tool.",
@@ -284,15 +297,14 @@ HINTS = {
                                "with no access for others: chmod 700 the folder, chmod 600 its files. "
                                "A file must have one link.",
     "already_running": "Another hub process already owns this home folder. Use that one, or stop it first.",
-    "config_fields": "config.json must hold exactly duet, muse, dots, gemini, edges, dispatch_cap_5h and chat_wait.",
-    "invalid_route": "Each of duet, muse, dots and gemini in config.json must be an object whose enabled is "
-                     "true or false.",
+    "config_fields": "Keep the fields created by init. Only peers is optional.",
+    "invalid_route": "Set enabled to true or false in each product's config.json entry.",
     "invalid_options": "Use the fields init wrote for the route. Dots accepts agents, and the other routes "
                        "accept accounts. Gemini also accepts a single account.",
     "incomplete_config": "An enabled route in config.json lacks one of the fields init wrote for it. "
                          "Restore them, or set enabled to false.",
-    "invalid_peer_route": "edges in config.json must be a list of directions such as dots>muse between two "
-                          "different products.",
+    "invalid_peer_route": "Link a registered bot or built-in product to another distinct built-in product or "
+                          "registered bot, e.g. cataly>dots or muse>horon.",
     "invalid_limits": "dispatch_cap_5h must be a whole number from 1 to 10000 and chat_wait from 0 to 600.",
     "invalid_key": "A key file in the hub's home is malformed or repeats another key. Restore it from a backup.",
     "unsafe_token": "The key file for this caller is malformed. Restore it from a backup.",
@@ -313,17 +325,27 @@ HINTS = {
     # connect, verify and web-check.
     "duet_disabled": "Duet is disabled in config.json. Enable it before connect.",
     "muse_disabled": "Muse is disabled in config.json. Enable it before connect.",
+    "pickle_disabled": "Pickle is disabled in config.json. Enable it in config.json before connect.",
+    "keyring_disabled": "Keyring is disabled in config.json. Enable it in config.json before connect.",
     "duet_local_check_failed": "Duetomation's local server did not pass the check. Read its output, then run "
                                "connect again.",
     "muse_local_check_failed": "Musemation's local server did not pass the check. Read its output, then run "
                                "connect again.",
+    "pickle_local_check_failed": "Picklimation's local server did not pass the check. Read its output, then run "
+                                 "connect again.",
+    "keyring_local_check_failed": "Keyrimation's local server did not pass the check. Read its output, then run "
+                                  "connect again.",
     "duet_server_stopped": "The Duetomation server that connect started has exited. Read its output, then "
                            "run connect again.",
     "muse_server_stopped": "The Musemation server that connect started has exited. Read its output, then "
                            "run connect again.",
+    "pickle_server_stopped": "The Picklimation server that connect started has exited. Read its output, then "
+                             "run connect again.",
+    "keyring_server_stopped": "The Keyrimation server that connect started has exited. Read its output, then "
+                              "run connect again.",
     "connect_requires_owner_key_path": "For connect, key_file of that route in config.json must be the "
                                        "absolute path of the provider's own owner.key.",
-    "overlapping_private_storage": "Duet, Muse and the hub must each keep their keys in a different folder.",
+    "overlapping_private_storage": "Providers and the hub must each keep their keys in a different folder.",
     "connect_port_collision": "The ports of the hub and of the providers must all differ and lie between 1 "
                               "and 65535.",
     "invalid_verification_key": "Pass duet or muse and a key of 1 to 72 characters from a-z, A-Z, 0-9 and ._:-.",
@@ -345,8 +367,8 @@ HINTS = {
     "discord_invalid_config": "A bot entry in discord/config.json has missing or unknown fields. Restore the "
                               "file that setup wrote.",
     "discord_invalid_owner": "The owner id must be your own Discord user, not the bot's id.",
-    "discord_invalid_models": "Each bot needs a list of one or more different products out of dots, duet, "
-                              "muse and gemini.",
+    "discord_invalid_models": "Each bot needs one or more distinct targets out of dots, duet, muse, pickle, "
+                              "keyring, gemini or auto.",
     "discord_duplicate_bot": "Each bot may be configured once.",
     "discord_duplicate_token": "Two bots share one token. Each bot needs its own.",
     "discord_unsafe_directory": "The hub's home and its discord folder must be yours, with mode 700.",
@@ -410,8 +432,6 @@ HINTS = {
                      "Ask again in Discord.",
     "reply_no_longer_visible": "The posted answer can no longer be read in the channel, so it stays "
                                "unconfirmed. Nothing is posted again.",
-    "unknown_transport": "The provider's server reports a transport this hub does not know. Check that its "
-                         "checkout matches pins.json.",
     # Events of the Discord run log that are not raised codes.
     "hub_offline": "The hub did not answer on its local port. The bridge tries again after the delay. "
                    "Start python3 -B bothub.py serve if it is not running.",
@@ -436,6 +456,116 @@ HINTS = {
                        "posted is held for reconcile.",
     "discord_protocol": "Discord's reply could not be read safely. An answer that may have been posted is "
                         "held for reconcile.",
+    # Peer workers, hop guard, smart routing, /v1/responses, and wake runner.
+    "peer_worker_only": "Only a registered external peer may reserve, receive or report peer-worker jobs.",
+    "peer_lease_stale": "This peer lease expired, belongs to another peer or was already replaced. Call hub_work_reserve again.",
+    "peer_not_running": "Call hub_work_receive before reporting a reserved peer job.",
+    "invalid_outcome": "outcome must be completed, failed, uncertain, quota_exhausted or login_required.",
+    "invalid_output": "A completed report requires non-empty text output of at most 65536 UTF-8 bytes.",
+    "output_not_allowed": "Send output only when outcome is completed.",
+    "bot_hop_limit_reached": "Contiguous bot-to-bot reply hop limit reached in this thread. Escalate to owner or wait for an owner message to reset the chain.",
+    "invalid_max_hops": "max_hops must be a whole number between 1 and 64.",
+    "routing_not_configured": "No routing policy is configured for this role. Configure routing in config.json or bothub.py routing set.",
+    "no_healthy_route": "No healthy route is currently available in the routing policy for this role.",
+    "invalid_routing": "routing must map roles (worker, reviewer, researcher) to 1 to 16 distinct configured products or peers.",
+    "wake_invalid_command": "Specify --preset horon|claude|codex or --cmd <executable> pointing to a valid executable.",
+    "wake_unsafe_state": "Ensure the wake cursor file in BOTHUB_HOME belongs to you with permissions 0600.",
+    "steer_invalid_thread": "Usage: @Bot steer <thread_id> <text> inside an existing thread you belong to.",
+    "unsupported_responses_fields": "This Responses endpoint accepts model, input, instructions, stream, "
+                                    "background, store=true and metadata. Remove unsupported controls.",
+    "responses_history_unsupported": "Send the full text transcript in input. previous_response_id and "
+                                     "conversation continuation are not supported.",
+    "responses_store_required": "Bot Hub keeps durable jobs and results. Omit store or set it to true; "
+                                "store=false is not supported.",
+    "responses_text_only": "Use text messages with input_text content, or previous assistant output_text. "
+                           "Images, files, tool calls, annotations and reasoning items are not supported.",
+    "responses_format_unsupported": "Use text.format.type=text. Structured output and verbosity controls "
+                                    "are not supported.",
+    "responses_include_unsupported": "Omit include or send an empty list. Additional provider data is unavailable.",
+    "responses_truncation_unsupported": "Use truncation=disabled. Shorten the supplied transcript yourself.",
+    "invalid_response_metadata": "metadata must be an object of at most 16 string pairs; keys are at most "
+                                 "64 characters and values at most 512 characters, without NUL characters.",
+    "response_not_found": "Use the resp_ id returned by POST /v1/responses on this hub.",
+    "response_metadata_conflict": "This idempotency key already has different Responses settings. "
+                                  "Use its original settings or a new key for a new request.",
+    "response_not_background": "Only responses created with background=true can use the cancellation endpoint.",
+    "responses_query_unsupported": "Retrieve a response by its exact /v1/responses/resp_... path. "
+                                   "Streaming retrieval and starting_after are not supported.",
+    "responses_method_not_allowed": "Use GET to retrieve a response and POST to create or cancel one.",
+    # Slack setup and outbound bridge.
+    "slack_invalid_id": "Use valid Slack IDs (user/bot U..., channel C.../G...).",
+    "slack_invalid_bot_token": "Use a valid Slack Bot User OAuth token starting with xoxb-.",
+    "slack_invalid_bot_count": "Configure 1 to 4 Slack bots in slack/config.json.",
+    "slack_invalid_config": "A bot entry in slack/config.json has missing or unknown fields. Restore the file setup wrote.",
+    "slack_invalid_owner": "owner_id must be your own Slack user ID, not the bot user ID.",
+    "slack_invalid_models": "Each bot needs one or more distinct targets out of dots, duet, muse, pickle, keyring, gemini or auto.",
+    "slack_duplicate_bot": "Each Slack bot user ID may be configured once.",
+    "slack_duplicate_token": "Two Slack bots share one token. Each bot needs its own.",
+    "slack_unsafe_directory": "The hub's home and its slack folder must be yours, with mode 700.",
+    "slack_unsafe_file": "A file in the slack folder must be a non-empty regular file of yours with mode 600 and one link.",
+    "slack_file_changed": "A file in the slack folder changed while it was read. Run the command again.",
+    "slack_config_unavailable": "The Slack setup could not be read. Run python3 -B bothub.py slack setup first.",
+    "slack_setup_cancelled": "Nothing was saved. Run setup again and type SAVE to store the mapping.",
+    "slack_interactive_terminal_required": "Run this in an interactive terminal. Tokens are never read from a pipe.",
+    "slack_setup_exists": "This home already has a Slack setup, and it is never overwritten. Move the slack folder away to start over.",
+    "slack_setup_changed": "The saved Slack setup did not read back as entered. Move the slack folder away and run setup again.",
+    "slack_setup_failed": "Slack setup could not write its files. Check permissions and free space, then run it again.",
+    "invalid_slack_output": "The answer does not fit into 40 Slack messages. Read it with python3 -B bothub.py get and the job id.",
+    "slack_wrong_bot": "The token belongs to another Slack bot user ID than configured.",
+    "slack_wrong_channel": "The configured Slack channel is not a channel the bot can read.",
+    "slack_unsafe_database": "The Slack journal must be a regular file of yours with mode 600 and one link.",
+    "slack_invalid_cursor": "The Slack journal has no valid starting message ts. Nothing was read.",
+    "slack_not_initialized": "The Slack journal has no starting message ts yet. Nothing was read.",
+    "slack_stale_event": "Another process changed this Slack event record first. Run only one slack run per home.",
+    "slack_bad_page": "Slack returned messages from another channel or with malformed timestamps. Nothing was processed.",
+    "slack_empty_result": "There was no text to post.",
+    "slack_wrong_model": "This Slack bot may not reach that target. Mention it with one of its configured targets.",
+    "slack_job_mismatch": "The hub's job does not match the Slack message it was recorded for. Nothing was posted.",
+    "slack_missing_receipt": "No Slack message ts is recorded for that answer. Pass the ts of the posted answer to reconcile.",
+    "slack_receipt_mismatch": "That Slack message is not this bot's answer to the original message in the configured channel.",
+    "slack_not_an_uncertain_submission": "recover applies only to a Slack message held because hub hand-over could not be confirmed.",
+    "slack_no_matching_job": "The hub holds no job for that Slack message. Check provider history before asking again.",
+    "slack_not_an_uncertain_post": "reconcile applies only to a Slack message held because posting its answer could not be confirmed.",
+    "slack_unknown_bot": "No configured Slack bot has that user ID.",
+    "slack_listeners_stopped": "Every Slack listener stopped. Read the output above, then start python3 -B bothub.py slack run again.",
+    "slack_already_running": "Another slack command holds this setup. Stop slack run first.",
+    "slack_validation_failed": "The Slack message or its answer failed a local check and was set aside.",
+    "slack_invalid_request": "The Slack bridge built a request it refuses to send. Check slack/config.json.",
+    "slack_invalid_token": "The stored Slack bot token is malformed. Reconfigure slack/ with a valid xoxb- token.",
+    "slack_unauthorized": "Slack refused the bot token. Check or rotate the xoxb- token and reconfigure.",
+    "slack_forbidden": "The Slack bot lacks required scopes in that channel. Check SLACK.md.",
+    "slack_not_found": "Slack could not find that channel or message. Check the channel ID and bot membership.",
+    "slack_rejected": "Slack rejected the API call. Check scopes, channel ID and payload.",
+    "slack_rate_limited": "Slack asked the bot to slow down. slack run backs off automatically.",
+    "slack_unavailable": "Slack returned a server error. An answer that may have been posted is held for reconcile.",
+    "slack_network": "Slack could not be reached. An answer that may have been posted is held for reconcile.",
+    "slack_protocol": "Slack's reply could not be read safely. An answer that may have been posted is held for reconcile.",
+    # Mnemopi memory, Dotomation bridge, Cataly decisions/portal, WebSocket Gateway & product packaging.
+    "invalid_memory_bot": "Specify a valid built-in bot, registered peer ID, owner or shared for Mnemopi memory.",
+    "invalid_memory_id": "Pass a valid 16-to-64 lowercase hex Mnemopi memory id.",
+    "invalid_memory_action": "Memory edit action must be update, delete or deprecate.",
+    "memory_not_found": "No Mnemopi memory record exists with that id for the specified bot.",
+    "invalid_memory_content": "Memory content/query must be non-empty text without NUL bytes.",
+    "unsafe_memory_path": "Ensure <home>/memories and its mnemopi.db belong to you with 0700/0600 permissions.",
+    "invalid_dot_alias": "Specify a valid Dot alias configured in config.json.",
+    "invalid_dot_instructions": "Dot custom instructions must be text of at most 32768 bytes without NUL characters.",
+    "dot_backup_not_found": "No saved Dot custom instruction backup exists for that alias/version.",
+    "dot_aside_unavailable": "Aside Browser MCP is unavailable or disconnected; personal instructions remain staged locally.",
+    "dotomation_not_configured": "Dotomation toolkit or Dots route is not configured. Run bothub.py init --all or configure dots.",
+    "invalid_decision_id": "Specify a valid decision id returned by /v1/decisions or card interaction.",
+    "decision_not_found": "No pending or recorded decision exists with that id.",
+    "decision_already_settled": "This decision has already been settled and cannot be answered twice.",
+    "decision_invalid_answer": "The submitted decision response did not match the expected options or schema.",
+    "decision_owner_only": "Only the owner or authorized Discord/Slack owner ID may approve this decision.",
+    "portal_token_not_found": "This Web Portal token is missing, invalid or expired.",
+    "portal_csrf_invalid": "Reload the Portal form page and submit using a valid single-use CSRF token.",
+    "portal_invalid_payload": "Submit valid URL-encoded or JSON fields inside the Web Portal size limit.",
+    "ws_connection_failed": "Could not connect to the TLS WebSocket endpoint.",
+    "ws_protocol_error": "Received an invalid RFC 6455 WebSocket frame from the gateway.",
+    "voice_unsupported_format": "Only OGG, MP3, WAV, M4A/MP4, WEBM or FLAC voice attachments are accepted.",
+    "voice_too_large": "Voice attachment exceeds the 25 MiB local processing limit.",
+    "invalid_service_target": "Specify --target launchd or systemd when rendering a user service unit.",
+    "toolkit_sync_failed": "Could not verify or resolve the pinned toolkit checkout.",
 }
 ERROR_TYPES = {401:"authentication_error", 403:"permission_error", 429:"rate_limit_error"}
 
@@ -454,23 +584,26 @@ def valid_peer(name: str) -> bool:
             and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}",name) is not None)
 
 
-def normalize(request):
-    require(isinstance(request,dict) and request.keys() <=
-            {"model","role","prompt","ttl_seconds","workspace","thread","share","account"})
+def normalize(request, peers=()):
+    require(isinstance(request, dict) and request.keys() <=
+            {"model", "role", "prompt", "ttl_seconds", "workspace", "thread", "share", "account"})
     name = request.get("model")
-    require(isinstance(name,str) and name in NAMES, "unknown_model")
-    model = NAMES[name]
-    prompt = valid_text(request.get("prompt"),PROMPT_BYTES)
-    role = request.get("role","worker")
-    ttl = request.get("ttl_seconds",3600)
-    ws = request.get("workspace","none")
+    if isinstance(name, str) and name in peers:
+        model = name
+    else:
+        require(isinstance(name, str) and name in NAMES, "unknown_model")
+        model = NAMES[name]
+    prompt = valid_text(request.get("prompt"), PROMPT_BYTES)
+    role = request.get("role", "worker")
+    ttl = request.get("ttl_seconds", 3600)
+    ws = request.get("workspace", "none")
     require(type(ttl) is int and 10 <= ttl <= 86400, "invalid_ttl")
     require(role in ROLES and ws in GRANTS)
-    require(ws == "none" or model in SINGLES, "workspace_unsupported")
-    require(ws in ("none","read") or role == "worker", "write_scope_denied",403)
+    require(ws == "none" or model in SINGLES or model == "auto", "workspace_unsupported")
+    require(ws in ("none", "read") or role == "worker", "write_scope_denied", 403)
     fields = model, prompt, role, ttl, ws
     if "account" in request:
-        require(valid_account(model, request["account"]),"unknown_account")
+        require(model in PRODUCTS and valid_account(model, request["account"]), "unknown_account")
         return (*fields, request["account"])
     return fields
 
@@ -487,12 +620,14 @@ def sharing(request):
     return thread, share
 
 
-def fingerprint(request):
+def fingerprint(request, peers=()):
     """The idempotency digest. Unthreaded requests keep the 1.0 value that the Discord
     journal stores and later matches against the jobs table."""
-    norm = normalize(request)
-    thread, share = sharing(request)
-    return digest(norm) if thread is None else digest([*norm, thread, share])
+    return _fingerprint(normalize(request, peers), *sharing(request))
+
+
+def _fingerprint(fields, thread, share):
+    return digest(fields) if thread is None else digest([*fields, thread, share])
 
 
 def clip(text, limit):
@@ -520,34 +655,86 @@ def visible(row):
     return {k:row[k] for k in fields if row[k] is not None}
 
 
-def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None, wait=0, token=None):
+class _HTTPPool:
+    """Thread-safe loopback HTTP/1.1 connection pool for sibling gateways."""
+
+    def __init__(self, max_per_key=8):
+        self._max = max_per_key
+        self._lock = threading.Lock()
+        self._idle = {}
+
+    def acquire(self, port, timeout):
+        with self._lock:
+            bucket = self._idle.get(port)
+            while bucket:
+                conn = bucket.pop()
+                if conn.sock is not None:
+                    conn.timeout = timeout
+                    return conn
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        conn.connect()
+        return conn
+
+    def release(self, port, conn, keep):
+        if not keep or conn.sock is None:
+            conn.close()
+            return
+        with self._lock:
+            bucket = self._idle.setdefault(port, [])
+            if len(bucket) < self._max:
+                bucket.append(conn)
+                return
+        conn.close()
+
+
+_POOL = _HTTPPool()
+
+
+def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None, device_transport=None,
+           wait=0, token=None):
     port = cfg["port"]
     if token is None:
         token = _secret(cfg["key_file"])
     require(type(port) is int and 1 <= port <= 65535, "invalid_port")
     headers = {"Authorization":"Bearer "+token,"Content-Type":"application/json",
-               "Host":f"127.0.0.1:{port}"}
+               "Host":f"127.0.0.1:{port}", "Connection": "keep-alive"}
     if epoch is not None:
         headers["X-Duet-Consent"] = epoch
     if muse_transport is not None:
         require(muse_transport in ("connector","gadget") or isinstance(muse_transport,str)
                 and BROWSER.fullmatch(muse_transport),"invalid_muse_transport")
         headers["X-Muse-Transport"] = muse_transport
+    if device_transport is not None:
+        dev_model, transport_val = device_transport
+        require(dev_model in ("pickle", "keyring") and (transport_val == "connector"
+                or isinstance(transport_val, str) and DEVICE.fullmatch(transport_val)),
+                "invalid_device_transport")
+        headers["X-Pickle-Transport" if dev_model == "pickle" else "X-Keyring-Transport"] = transport_val
     if key:
         headers["Idempotency-Key"] = key
-    conn = http.client.HTTPConnection("127.0.0.1",port,timeout=6+wait)
-    try:
-        conn.connect()
-        with _deadline(conn.sock,8+wait):
-            conn.request("GET" if payload is None else "POST", path,
-                         None if payload is None else json.dumps(payload).encode(), headers)
-            res = conn.getresponse()
-            require(res.headers.get_content_type()=="application/json", "upstream_protocol",502)
-            data = _read_json(res.read(1024*1024+1))
-            require(token not in json.dumps(data), "upstream_secret",502)
-            return res.status, data
-    finally:
-        conn.close()
+    timeout = 6 + wait
+    # Only idempotent GET reads may evict and reopen a stale keep-alive socket. POSTs NEVER retry.
+    for attempt in range(2 if payload is None else 1):
+        conn = _POOL.acquire(port, timeout)
+        keep = False
+        try:
+            with _deadline(conn.sock, 8 + wait):
+                conn.request("GET" if payload is None else "POST", path,
+                             None if payload is None else json.dumps(payload).encode(), headers)
+                res = conn.getresponse()
+                require(res.headers.get_content_type()=="application/json", "upstream_protocol",502)
+                data = _read_json(res.read(1024*1024+1))
+                require(token not in json.dumps(data), "upstream_secret",502)
+                conn_hdr = (res.getheader("Connection") or "").lower()
+                keep = not res.will_close and conn_hdr != "close" and res.status < 400
+                return res.status, data
+        except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+            if payload is None and attempt == 0:
+                conn.close()
+                continue
+            raise
+        finally:
+            _POOL.release(port, conn, keep)
 
 
 def single_status(model, job, handle=None, account=None):
@@ -606,6 +793,10 @@ class Routes:
                 if record["transport"][PRODUCTS[name]].startswith("browser:"):
                     idle,busy = record["browser_availability"]
                     # An idle profile is preferred to one that has just answered.
+                    ready = [a for a in known if a in idle]
+                    later = [a for a in known if a in busy]
+                elif DEVICE.fullmatch(record["transport"][PRODUCTS[name]]):
+                    idle,busy = record["device_availability"]
                     ready = [a for a in known if a in idle]
                     later = [a for a in known if a in busy]
                 else:
@@ -693,13 +884,44 @@ class Routes:
         transport = routes[PRODUCTS[name]]
         if transport not in valid:
             api = cap.get("api_product")
-            require(isinstance(transport,str) and BROWSER.fullmatch(transport)
-                    and isinstance(api,dict) and api.get("name")==name.title()+"2api"
-                    and api.get("browser_session") in BROWSER_SESSIONS
-                    and api.get("backend")=="browser" and api.get("fallback") is False
-                    and api.get("browser_binding")==transport.partition(":")[2]
-                    and api.get("browser_accounts")==self.registered(cap),"wrong_provider",503)
+            if name in ("duet", "muse"):
+                require(isinstance(transport,str) and BROWSER.fullmatch(transport)
+                        and isinstance(api,dict) and api.get("name")==name.title()+"2api"
+                        and api.get("browser_session") in BROWSER_SESSIONS
+                        and api.get("backend")=="browser" and api.get("fallback") is False
+                        and api.get("browser_binding")==transport.partition(":")[2]
+                        and api.get("browser_accounts")==self.registered(cap),"wrong_provider",503)
+            else:
+                kind = transport.partition(":")[0] if isinstance(transport, str) else ""
+                product_name = "Pickle2api" if name == "pickle" else "Keyring2api"
+                require(isinstance(transport, str) and DEVICE.fullmatch(transport), "wrong_provider", 503)
+                if api is not None:
+                    require(isinstance(api, dict) and api.get("name") == product_name
+                            and api.get("backend") == kind and api.get("fallback") is False
+                            and api.get("device_binding") == transport.partition(":")[2]
+                            and api.get("device_accounts") == self.registered(cap), "wrong_provider", 503)
+                else:
+                    require(cap.get("object") == PRODUCTS[name] + ".capabilities" and self.registered(cap),
+                            "wrong_provider", 503)
         return cap
+
+    def _device_availability(self, name: str, kind: str, accounts: list[str]) -> tuple[set[str], set[str]]:
+        code, info = remote(self.settings[name], "/v1/readiness")
+        profiles = info.get("device_accounts")
+        expected_obj = ("pickle2api.readiness" if name == "pickle" else "keyring2api.readiness")
+        require(code in (200, 503) and info.get("object") in (name + "2api.readiness", expected_obj)
+                and info.get("transport") == kind and info.get("provider") == PRODUCTS[name]
+                and isinstance(profiles, dict) and profiles.keys() == set(accounts),
+                "preflight_unavailable", 503)
+        idle, busy = set(), set()
+        for alias, state in profiles.items():
+            require(isinstance(state, dict) and state.get("transport") == kind
+                    and state.get("provider") == PRODUCTS[name], "preflight_unavailable", 503)
+            if code == 200 and info.get("ready") is True and state.get("ready") is True and state.get("code") == "ready":
+                idle.add(alias)
+            elif state.get("ready") is False and state.get("code") in DEVICE_LATER:
+                busy.add(alias)
+        return idle, busy
 
     def _browser_availability(self, name: str, accounts: list[str]) -> tuple[set[str],set[str]]:
         # The product combines login, account holds and route limits in each profile's status.
@@ -741,7 +963,7 @@ class Routes:
             if record is not None:
                 record.update(cap)
             transport = cap["transport"][PRODUCTS[name]]
-            if transport.startswith("browser:"):
+            if transport.startswith("browser:") or DEVICE.fullmatch(transport):
                 require(ws=="none","workspace_disabled",403)
                 identity += ":" + transport
             if name == "duet":
@@ -751,7 +973,7 @@ class Routes:
                 require(isinstance(epoch,str) and re.fullmatch("[0-9a-f]{32}",epoch),
                         "duet_consent_unbound",403)
                 identity += ":" + cap["duet_billing"] + ":" + epoch
-            elif not transport.startswith("browser:"):
+            elif not (transport.startswith("browser:") or DEVICE.fullmatch(transport)):
                 identity += ":" + transport
             if ws != "none":
                 # The server must allow at least the grant this job asks for.
@@ -764,6 +986,12 @@ class Routes:
                         "accounts_unavailable",409)
                 if record is not None:
                     record["browser_availability"]=idle,busy
+            elif DEVICE.fullmatch(transport):
+                idle,busy = self._device_availability(name,transport.partition(":")[0],cap["worker_accounts"])
+                require((idle or busy) and (account is None or account in idle or account in busy),
+                        "accounts_unavailable",409)
+                if record is not None:
+                    record["device_availability"]=idle,busy
             return identity
         except Problem:
             raise
@@ -799,15 +1027,16 @@ class Routes:
         body["ttl_seconds"] = remaining
         epoch=row["route"].rsplit(":",1)[-1] if model=="duet" else None
         transport=row["route"].partition(":")[2] if model=="muse" else None
+        dev_transport=(model,row["route"].partition(":")[2]) if model in ("pickle","keyring") and ":" in row["route"] else None
         if model=="duet":
             # A verified Duet route without a browser binding is a connector. Pin it too.
             body["expected_transport"]=self._browser_transport(row) or "connector"
         code, job = remote(self.settings[model],"/v1/jobs",body,"bothub-"+row["id"],epoch,
-                           muse_transport=transport,token=token)
-        if code==409 and job.get("error",{}).get("code")=="muse_transport_changed":
-            return dict(state="blocked",error="muse_transport_changed")
+                           muse_transport=transport,device_transport=dev_transport,token=token)
+        err = job.get("error",{}).get("code") if isinstance(job, dict) else None
+        if code==409 and err in ("muse_transport_changed","pickle_transport_changed","keyring_transport_changed"):
+            return dict(state="blocked",error=err)
         if code not in (200,201):
-            err = job.get("error",{}).get("code")
             if err == "duet_consent_changed" or (code==409 and err=="duet_transport_changed"):
                 return dict(state="blocked",error="route_changed")
             if err == "duet_credit_source_unverified":
@@ -836,8 +1065,9 @@ class Routes:
 
     @staticmethod
     def _browser_transport(row) -> str | None:
-        # A Duet browser route retains the billing policy and consent epoch after the binding.
-        binding = BROWSER.match(row["route"].partition(":")[2])
+        # A Duet browser route or bound device route retains its transport binding at the start.
+        tail = row["route"].partition(":")[2]
+        binding = BROWSER.match(tail) or DEVICE.match(tail)
         return binding.group() if binding else None
 
     def _check_transport(self, row, job) -> None:
@@ -846,7 +1076,7 @@ class Routes:
         if binding:
             require(actual==binding,"invalid_receipt",502)
         elif isinstance(actual,str):
-            require(not actual.startswith("browser:"),"invalid_receipt",502)
+            require(not actual.startswith(("browser:","macos:","droid:","aside:","cdp:")),"invalid_receipt",502)
 
     def runs(self, row, after=0):
         """One page of the provider's record of the commands this job ran. Nothing is sent to a model."""
@@ -890,6 +1120,8 @@ class Hub:
         self.path = Path(path).absolute()
         self.routes, self.edges, self.cap = routes, set(edges), cap
         self.peers = frozenset(routes.settings.get("peers",()))
+        hops = routes.settings.get("max_hops", DEFAULT_MAX_HOPS)
+        self.default_max_hops = hops if type(hops) is int and 1 <= hops <= 64 else DEFAULT_MAX_HOPS
         self.stop = threading.Event()
         self.wake={m:threading.Event() for m in PRODUCTS}
         for m in PRODUCTS:
@@ -907,6 +1139,9 @@ class Hub:
         require(stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid() and
                 not st.st_mode & 0o077 and st.st_nlink==1,"unsafe_database")
         self.inode = (st.st_dev,st.st_ino)
+        with closing(sqlite3.connect(self.path.as_uri()+"?mode=rw",uri=True,isolation_level=None,timeout=5)) as wal:
+            wal.execute("PRAGMA journal_mode=WAL")
+            wal.execute("PRAGMA synchronous=NORMAL")
         with self.tx(initial=create) as db:
             if create:
                 db.execute("PRAGMA user_version=1")
@@ -937,6 +1172,8 @@ class Hub:
             return
         with closing(sqlite3.connect(self.path.as_uri()+"?mode=rw",uri=True,isolation_level=None,timeout=4)) as db:
             db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout=5000")
+            db.execute("PRAGMA temp_store=MEMORY")
             yield db
 
     @contextmanager
@@ -1084,6 +1321,12 @@ class Hub:
             db.execute(verb+" INTO account_holds VALUES(?,?,?)",(model,account,why))
 
     def _wake(self,model,account=None):
+        if model in self.peers:
+            with self.inboxes[model]:
+                self.inboxes[model].notify_all()
+            return
+        if model not in self.wake:
+            return
         self.wake[model].set()
         if account is None:
             for key, event in self.wake.items():
@@ -1097,6 +1340,7 @@ class Hub:
         members={m:set(account_configs(m,self.routes.settings.get(m,{}))) for m in PRODUCTS}
         with self.tx() as db:
             now=int(time.time())
+            self._expire_peers(db, now)
             for model,account in db.execute("SELECT DISTINCT model,account FROM jobs WHERE state='sending'"):
                 self._hold(db,model,"uncertain",account)
             db.execute("""UPDATE jobs SET state='uncertain',error='restart_without_receipt',
@@ -1156,15 +1400,80 @@ class Hub:
             return counts.get(account,0), last or 0
         return min(eligible,key=rank)
 
+    def _expire_peers(self, db, now):
+        if not self.peers:
+            return 0
+        marks = ",".join("?" * len(self.peers))
+        peers = tuple(self.peers)
+        # Reclaim unaccepted peer offers whose short accept lease elapsed.
+        db.execute("DELETE FROM peer_leases WHERE accept_by IS NOT NULL AND accept_by<=?", (now,))
+        expired = db.execute(f"""UPDATE jobs SET state='expired',ended_at=?,prompt=NULL
+                                 WHERE model IN ({marks}) AND state='queued' AND deadline<=?""",
+                             (now, *peers, now)).rowcount
+        overdue = db.execute(f"""SELECT id,model FROM jobs WHERE model IN ({marks})
+                                 AND state='running' AND deadline<=?""", (*peers, now)).fetchall()
+        for row in overdue:
+            self._hold(db, row["model"], "uncertain")
+            db.execute("DELETE FROM peer_leases WHERE job=?", (row["id"],))
+        db.execute(f"""UPDATE jobs SET state='uncertain',error='deadline',ended_at=?,prompt=NULL
+                       WHERE model IN ({marks}) AND state='running' AND deadline<=?""",
+                   (now, *peers, now))
+        db.execute(f"""DELETE FROM peer_leases WHERE job NOT IN (
+                           SELECT id FROM jobs WHERE model IN ({marks}) AND state IN ('queued','running'))""", peers)
+        return expired
+
+    def _auto_candidates(self, db, sender, role, ws, thread_members, now):
+        routing = self.routes.settings.get("routing")
+        require(isinstance(routing, dict) and routing, "routing_not_configured", 409)
+        configured = routing.get(role) or routing.get("worker")
+        require(isinstance(configured, list) and configured, "routing_not_configured", 409)
+        eligible = []
+        held_routes = {r[0] for r in db.execute("SELECT model FROM holds")}
+        for target in configured:
+            if target not in PRODUCTS and target not in self.peers:
+                continue
+            if sender != "owner" and (sender + ">" + target not in self.edges or sender == target):
+                continue
+            if ws != "none" and (target not in SINGLES or (ws not in ("none", "read") and role != "worker")):
+                continue
+            if thread_members is not None and target not in thread_members:
+                continue
+            if target in held_routes:
+                continue
+            if db.execute("SELECT count(*) FROM jobs WHERE model=? AND state='queued'", (target,)).fetchone()[0] >= 100:
+                continue
+            if self._count(db, target, now) >= self.cap:
+                continue
+            if target in self.peers:
+                eligible.append(target)
+                continue
+            members = account_configs(target, self.routes.settings.get(target, {}))
+            fixed = fixed_account(target, self.routes.settings.get(target, {}))
+            if members:
+                acct_holds = {r[0] for r in db.execute("SELECT account FROM account_holds WHERE model=?", (target,))}
+                if all(a in acct_holds for a in members):
+                    continue
+            elif fixed is not None:
+                if db.execute("SELECT 1 FROM account_holds WHERE model=? AND account=?", (target, fixed)).fetchone():
+                    continue
+            elif self._unnamed(db, target):
+                continue
+            eligible.append(target)
+        require(eligible, "no_healthy_route", 409)
+        return eligible
+
     def submit(self,sender,key,data):
         require(isinstance(key,str) and re.fullmatch("[a-zA-Z0-9._:-]{1,96}",key),"invalid_idempotency_key")
-        fields = normalize(data)
+        fields = normalize(data, self.peers)
         model,prompt,role,ttl,ws = fields[:5]
         requested = data.get("account")
         require(requested is None or sender=="owner","owner_only",403)
         thread,share = sharing(data)
-        self.access(sender,model,ws)
-        request_digest,idem = fingerprint(data),digest(key)
+        if model != "auto":
+            self.access(sender,model,ws)
+        elif sender != "owner" and ws != "none":
+            raise Problem(403, "peer_denied")
+        request_digest,idem = _fingerprint(fields,thread,share),digest(key)
         def previous(db):
             row=db.execute("SELECT * FROM jobs WHERE sender=? AND idem=?",(sender,idem)).fetchone()
             if row:
@@ -1174,29 +1483,59 @@ class Hub:
             old=previous(db)
             if old:
                 return old,False
+            thread_members = None
             if thread:
-                self._member(db,sender,model,thread)
-        members=account_configs(model,self.routes.settings.get(model,{}))
-        if requested is not None:
-            if members:
-                require(requested in members,"unknown_account",409)
-                members={requested:members[requested]}
-            else:
-                require(requested==fixed_account(model,self.routes.settings.get(model,{})),"unknown_account",409)
-        if members:
-            binding,candidates=self.routes.admission(model,ws,members)
+                if model == "auto":
+                    info = self._thread(db, sender, thread)
+                    thread_members = set(json.loads(info["members"]))
+                else:
+                    self._member(db,sender,model,thread)
+            candidates_auto = self._auto_candidates(db, sender, role, ws, thread_members, int(time.time())) if model == "auto" else None
+        candidates = []
+        if model == "auto":
+            selected = None
+            for cand in candidates_auto:
+                if cand in self.peers:
+                    selected = (cand, {}, digest(["peer", cand]), [])
+                    break
+                members = account_configs(cand, self.routes.settings.get(cand, {}))
+                try:
+                    if members:
+                        binding, groups = self.routes.admission(cand, ws, members)
+                    else:
+                        binding, groups = self.routes.precheck(cand, ws), []
+                    selected = (cand, members, binding, groups)
+                    break
+                except Problem:
+                    continue
+            require(selected is not None, "no_healthy_route", 409)
+            model, members, binding, candidates = selected
+        elif model in self.peers:
+            members = {}
+            binding = digest(["peer", model])
         else:
-            binding=self.routes.precheck(model,ws)
+            members=account_configs(model,self.routes.settings.get(model,{}))
+            if requested is not None:
+                if members:
+                    require(requested in members,"unknown_account",409)
+                    members={requested:members[requested]}
+                else:
+                    require(requested==fixed_account(model,self.routes.settings.get(model,{})),"unknown_account",409)
+            if members:
+                binding,candidates=self.routes.admission(model,ws,members)
+            else:
+                binding=self.routes.precheck(model,ws)
         with self.tx() as db:
             old=previous(db)
             if old:
                 return old,False
             require(not db.execute("SELECT 1 FROM holds WHERE model=?",(model,)).fetchone(),
                     "route_paused",409)
-            fixed=fixed_account(model,self.routes.settings.get(model,{}))
-            require(not db.execute("SELECT 1 FROM account_holds WHERE model=? AND account=?",
-                                   (model,fixed)).fetchone(),"accounts_paused",409)
-            require(members or fixed is not None or not self._unnamed(db,model),"account_hold_unnamed",409)
+            if model in PRODUCTS:
+                fixed=fixed_account(model,self.routes.settings.get(model,{}))
+                require(not db.execute("SELECT 1 FROM account_holds WHERE model=? AND account=?",
+                                       (model,fixed)).fetchone(),"accounts_paused",409)
+                require(members or fixed is not None or not self._unnamed(db,model),"account_hold_unnamed",409)
             n=db.execute("SELECT count(*) FROM jobs WHERE model=? AND state='queued'",(model,)).fetchone()[0]
             require(n<100,"queue_full",429)
             account=None
@@ -1258,6 +1597,7 @@ class Hub:
                 return self._view(db,row,sender)
             if row["state"]!="queued":
                 self._hold(db,row["model"],"uncertain",row["account"])
+            db.execute("DELETE FROM peer_leases WHERE job=?", (uid,))
             db.execute("UPDATE jobs SET state='cancelled',ended_at=?,prompt=NULL WHERE id=?",
                        (int(time.time()),uid))
         self._wake(row["model"],row["account"])
@@ -1265,6 +1605,106 @@ class Hub:
         if row["state"]=="running":
             self._cancel_external(row)
         return self.get(sender,uid)
+
+    def peer_reserve(self, peer, wait=0):
+        require(peer in self.peers, "peer_worker_only", 403)
+        require(type(wait) is int and 0 <= wait <= 25, "invalid_wait")
+        until = time.monotonic() + wait
+        condition = self.inboxes[peer]
+        with condition:
+            while True:
+                expired = False
+                with self.tx() as db:
+                    now = int(time.time())
+                    expired = bool(self._expire_peers(db, now))
+                    if db.execute("SELECT 1 FROM holds WHERE model=?", (peer,)).fetchone():
+                        outcome = {"available": False, "reason": "paused"}
+                    elif db.execute("SELECT 1 FROM jobs WHERE model=? AND state='running'", (peer,)).fetchone():
+                        outcome = {"available": False, "reason": "busy"}
+                    else:
+                        row = db.execute("""SELECT j.* FROM jobs j WHERE j.model=? AND j.state='queued'
+                                            AND NOT EXISTS (SELECT 1 FROM peer_leases l WHERE l.job=j.id)
+                                            ORDER BY j.created_at,j.rowid LIMIT 1""", (peer,)).fetchone()
+                        if row:
+                            ticket = secrets.token_urlsafe(24)
+                            accept_by = min(row["deadline"], now + PEER_OFFER)
+                            db.execute("""INSERT INTO peer_leases(job,peer,ticket,accept_by,leased_at)
+                                          VALUES(?,?,?,?,?)""", (row["id"], peer, digest(ticket), accept_by, now))
+                            outcome = {"available": True, "id": row["id"], "ticket": ticket,
+                                       "role": row["role"], "sender": row["sender"], "accept_by": accept_by}
+                        else:
+                            outcome = {"available": False, "reason": "empty"}
+                if expired:
+                    self.notify()
+                if outcome["available"] or outcome["reason"] in ("paused", "busy") or wait == 0:
+                    return outcome
+                left = until - time.monotonic()
+                if left <= 0 or self.stop.is_set():
+                    return outcome
+                condition.wait(left)
+
+    def peer_receive(self, peer, uid, ticket):
+        require(peer in self.peers, "peer_worker_only", 403)
+        require(isinstance(uid, str) and re.fullmatch("[a-f0-9-]{36}", uid), "invalid_id")
+        require(isinstance(ticket, str) and ticket, "peer_lease_stale", 409)
+        import secrets as _sec
+        with self.tx() as db:
+            now = int(time.time())
+            self._expire_peers(db, now)
+            lease = db.execute("SELECT * FROM peer_leases WHERE job=? AND peer=?", (uid, peer)).fetchone()
+            require(lease is not None and _sec.compare_digest(lease["ticket"], digest(ticket)),
+                    "peer_lease_stale", 409)
+            row = db.execute("SELECT * FROM jobs WHERE id=? AND model=?", (uid, peer)).fetchone()
+            require(row is not None and row["state"] == "queued" and row["deadline"] > now,
+                    "peer_lease_stale", 409)
+            db.execute("UPDATE peer_leases SET accept_by=NULL WHERE job=?", (uid,))
+            db.execute("UPDATE jobs SET state='running',sent_at=? WHERE id=? AND state='queued'", (now, uid))
+            link = db.execute("SELECT thread FROM thread_jobs WHERE job=?", (uid,)).fetchone()
+            out = {"id": uid, "role": row["role"], "sender": row["sender"], "deadline": row["deadline"],
+                   "workspace": "none", "input": row["prompt"]}
+            if link:
+                out["thread"] = link[0]
+        self.notify()
+        return out
+
+    def peer_report(self, peer, uid, ticket, outcome, output=None):
+        require(peer in self.peers, "peer_worker_only", 403)
+        require(isinstance(uid, str) and re.fullmatch("[a-f0-9-]{36}", uid), "invalid_id")
+        require(isinstance(ticket, str) and ticket, "peer_lease_stale", 409)
+        require(outcome in ("completed", "failed", "uncertain", "quota_exhausted", "login_required"),
+                "invalid_outcome")
+        if outcome == "completed":
+            valid_text(output, 65536, "invalid_output")
+        else:
+            require(output is None, "output_not_allowed")
+        import secrets as _sec
+        with self.tx() as db:
+            now = int(time.time())
+            self._expire_peers(db, now)
+            lease = db.execute("SELECT * FROM peer_leases WHERE job=? AND peer=?", (uid, peer)).fetchone()
+            require(lease is not None and _sec.compare_digest(lease["ticket"], digest(ticket)),
+                    "peer_lease_stale", 409)
+            row = db.execute("SELECT * FROM jobs WHERE id=? AND model=?", (uid, peer)).fetchone()
+            require(row is not None and row["state"] == "running", "peer_not_running", 409)
+            err = None if outcome == "completed" else outcome
+            db.execute("UPDATE jobs SET state=?,output=?,error=?,ended_at=?,prompt=NULL WHERE id=?",
+                       (outcome, output, err, now, uid))
+            db.execute("DELETE FROM peer_leases WHERE job=?", (uid,))
+            if outcome in HOLDS:
+                state = outcome
+                self._hold(db, peer, state)
+        if outcome == "completed" and output and (self.path.parent / "memories").is_dir():
+            try:
+                import mnemopi_store
+                mnemopi_store.retain(self.path.parent, peer, f"[{row['role']}] {output}",
+                                     kind="episodic", importance=0.65,
+                                     tags=("peer_job", row["role"]), metadata={"job_id": uid})
+            except Exception:
+                pass
+        self.notify()
+        with self.inboxes[peer]:
+            self.inboxes[peer].notify_all()
+        return {"id": uid, "state": outcome}
 
     def _cancel_external(self,row):
         try:
@@ -1276,12 +1716,15 @@ class Hub:
         except Exception:
             pass  # local tombstone + route hold remain authoritative
 
-    def open_thread(self,sender,title,members):
+    def open_thread(self,sender,title,members,max_hops=None):
         """Only the lead session decides who takes part in a conversation."""
         require(sender=="owner","owner_only",403)
         valid_text(title,720,"invalid_title")
+        if max_hops is not None:
+            require(type(max_hops) is int and 1<=max_hops<=64,"invalid_max_hops")
         require(isinstance(members,list) and 1<=len(members)<=len(PRODUCTS)+len(self.peers)
-                and all(isinstance(m,str) and (m in NAMES or m in self.peers) for m in members),"invalid_members")
+                and all(isinstance(m,str) and (m in NAMES or m in self.peers) and m != "auto" for m in members),
+                "invalid_members")
         names=sorted({NAMES.get(m,m) for m in members})
         require(len(names)==len(members),"invalid_members")
         with self.tx() as db:
@@ -1289,7 +1732,21 @@ class Hub:
             uid,now=str(uuid.uuid4()),int(time.time())
             db.execute("INSERT INTO threads(id,title,members,created_at,updated_at) VALUES(?,?,?,?,?)",
                        (uid,title.strip(),json.dumps(names),now,now))
+            if max_hops is not None:
+                db.execute("INSERT INTO thread_limits(thread,max_hops) VALUES(?,?)", (uid, max_hops))
             return conversation.summary(self._thread(db,sender,uid))
+
+    def thread_limit(self, sender, thread, max_hops=None):
+        require(sender=="owner","owner_only",403)
+        if max_hops is not None:
+            require(type(max_hops) is int and 1<=max_hops<=64,"invalid_max_hops")
+        with self.tx() as db:
+            self._thread(db, sender, thread)
+            if max_hops is None:
+                db.execute("DELETE FROM thread_limits WHERE thread=?", (thread,))
+            else:
+                db.execute("INSERT OR REPLACE INTO thread_limits(thread,max_hops) VALUES(?,?)", (thread, max_hops))
+            return conversation.summary(self._thread(db, sender, thread))
 
     def post(self,sender,thread,text,*,to=None,reply_to=None,key=None):
         """An address notifies one member. Its note is visible to the whole room."""
@@ -1299,35 +1756,53 @@ class Hub:
                     "invalid_idempotency_key")
         with self.tx() as db:
             room=self._thread(db,sender,thread)
+            prior_hops = 0
             if reply_to is not None:
                 require(type(reply_to) is int and 0<reply_to<2**62,"invalid_reply")
-                prior=db.execute("""SELECT p.author FROM posts p JOIN addresses a ON a.seq=p.seq
+                prior=db.execute("""SELECT p.author, coalesce(h.hops,0) AS hops
+                                    FROM posts p JOIN addresses a ON a.seq=p.seq
+                                    LEFT JOIN address_hops h ON h.seq=p.seq
                                     WHERE p.thread=? AND p.seq=? AND a.recipient=?""",
                                  (thread,reply_to,sender)).fetchone()
                 require(prior is not None,"invalid_reply",404)
-                require(to is None or to==prior[0],"invalid_recipient")
-                to=prior[0]
+                require(to is None or to==prior["author"],"invalid_recipient")
+                to=prior["author"]
+                prior_hops = 0 if prior["author"] == "owner" else (prior["hops"] or 1)
             if to is not None:
                 require(isinstance(to,str) and to!=sender and (to=="owner" or
                         to in json.loads(room["members"]) and (to in PRODUCTS or to in self.peers)),
                         "invalid_recipient")
             if key is not None:
                 idem=digest(key)
-                old=db.execute("""SELECT p.seq,p.thread,p.body,a.recipient,a.reply_to FROM addresses a
-                                  JOIN posts p ON a.seq=p.seq WHERE a.author=? AND a.idem=?""",
+                old=db.execute("""SELECT p.seq,p.thread,p.body,a.recipient,a.reply_to,coalesce(h.hops,0) AS hops
+                                  FROM addresses a JOIN posts p ON a.seq=p.seq
+                                  LEFT JOIN address_hops h ON h.seq=p.seq
+                                  WHERE a.author=? AND a.idem=?""",
                                (sender,idem)).fetchone()
                 if old:
-                    require(tuple(old)[1:]==(thread,text,to,reply_to),"idempotency_conflict",409)
-                    return {"thread":thread,"seq":old[0]}
+                    require(tuple(old)[1:5]==(thread,text,to,reply_to),"idempotency_conflict",409)
+                    replay = {"thread":thread,"seq":old[0]}
+                    if to is not None or reply_to is not None:
+                        replay["hops"] = old["hops"]
+                    return replay
+            hops = 0 if sender == "owner" else (prior_hops + 1 if reply_to is not None else (1 if to is not None else 0))
+            limit = room["max_hops"] if room["max_hops"] is not None else self.default_max_hops
+            if sender != "owner" and to is not None and to != "owner":
+                require(hops <= limit, "bot_hop_limit_reached", 429)
             seq=self._append(db,thread,sender,"note",None,None,text,int(time.time()))
             if key is not None:
                 db.execute("INSERT INTO addresses(seq,recipient,reply_to,author,idem) VALUES(?,?,?,?,?)",
                            (seq,to,reply_to,sender,idem))
+                if to is not None or reply_to is not None:
+                    db.execute("INSERT INTO address_hops(seq,hops) VALUES(?,?)", (seq, hops))
         self.notify()
         if to is not None:
             with self.inboxes[to]:
                 self.inboxes[to].notify_all()
-        return {"thread":thread,"seq":seq}
+        result = {"thread":thread,"seq":seq}
+        if to is not None or reply_to is not None:
+            result["hops"] = hops
+        return result
 
     def brief(self,sender,thread,text=None):
         """Owner only. The lead's standing summary. Every shared request starts with it, so
@@ -1358,7 +1833,7 @@ class Hub:
         request is a new one, also for a client that never got the first answer: only a key
         the client sends itself covers that. Looking a key up starts no window: the server
         calls told() when it returns the failure."""
-        base=digest([sender,fingerprint(request)])
+        base=digest([sender,fingerprint(request, self.peers)])
         marks=",".join("?"*len(ACTIVE))
         with self.tx() as db:
             now=int(time.time())
@@ -1437,15 +1912,67 @@ class Hub:
                 if rows or left<=0 or self.stop.is_set():
                     break
                 condition.wait(left)
-        page=conversation.page(rows,after,inbox=inbox)
+        page=conversation.page(rows,after,inbox=inbox,max_hops=self.default_max_hops)
         if not inbox:
             page.update(thread=info,waiting=waiting)
         return page
 
+    def events(self, sender, after_post=0, after_job=0, thread=None, wait=0):
+        require(sender == "owner", "owner_only", 403)
+        require(type(after_post) is int and 0 <= after_post < 2**62
+                and type(after_job) is int and 0 <= after_job < 2**62, "invalid_after")
+        require(type(wait) is int and 0 <= wait <= 25, "invalid_wait")
+        if thread is not None:
+            require(isinstance(thread, str) and UUID.fullmatch(thread), "invalid_thread")
+        until = time.monotonic() + wait
+        with self.cond if wait else nullcontext():
+            while True:
+                with self.tx(write=False) as db:
+                    if thread is not None:
+                        self._thread(db, sender, thread)
+                        p_rows = db.execute(conversation.POSTS + "WHERE p.thread=? AND p.seq>? ORDER BY p.seq LIMIT ?",
+                                            (thread, after_post, EVENTS_PAGE)).fetchall()
+                    else:
+                        p_rows = db.execute(conversation.POSTS + "WHERE p.seq>? ORDER BY p.seq LIMIT ?",
+                                            (after_post, EVENTS_PAGE)).fetchall()
+                    j_rows = db.execute("""SELECT j.rowid AS position, j.id, j.sender, j.model, j.account, j.role,
+                                                  j.workspace, j.state, j.error, j.created_at, j.sent_at, j.ended_at,
+                                                  t.thread
+                                           FROM jobs j LEFT JOIN thread_jobs t ON t.job=j.id
+                                           WHERE (j.rowid>? OR (j.ended_at IS NOT NULL AND j.rowid>?))
+                                           AND (? IS NULL OR t.thread=?)
+                                           ORDER BY j.rowid ASC LIMIT ?""",
+                                        (after_job, 0 if after_job == 0 else after_job, thread, thread, EVENTS_PAGE)).fetchall()
+                    max_post = p_rows[-1]["seq"] if p_rows else after_post
+                    max_job = j_rows[-1]["position"] if j_rows else after_job
+                if p_rows or j_rows or wait == 0 or self.stop.is_set():
+                    break
+                left = until - time.monotonic()
+                if left <= 0:
+                    break
+                self.cond.wait(left)
+        posts = []
+        for row in p_rows:
+            item = {"seq": row["seq"], "thread": row["thread"], "author": row["author"], "kind": row["kind"],
+                    "text": clip(row["body"], CONTEXT_POST_BYTES), "at": row["created_at"]}
+            for k in ("model", "job", "reply_to"):
+                if row[k] is not None:
+                    item[k] = row[k]
+            if row["recipient"] is not None:
+                item["to"] = row["recipient"]
+            if row["recipient"] is not None or row["reply_to"] is not None:
+                item["hops"] = row["hops"]
+            posts.append(item)
+        jobs = [{k: row[k] for k in ("position", "id", "sender", "model", "account", "role",
+                                      "workspace", "state", "error", "created_at", "sent_at", "ended_at", "thread")
+                 if row[k] is not None} for row in j_rows]
+        return {"posts": posts, "jobs": jobs, "next_post": max_post, "next_job": max_job}
+
     def control(self,model,pause,account=None):
-        require(model in PRODUCTS)
+        require(model in PRODUCTS or model in self.peers, "unknown_model")
         with self.tx() as db:
             if account is not None:
+                require(model in PRODUCTS, "unknown_account", 404)
                 settings=self.routes.settings.get(model,{})
                 # A hold left on an account the route no longer names can be lifted, never placed.
                 require(isinstance(account,str) and (account in account_configs(model,settings)
@@ -1459,18 +1986,17 @@ class Hub:
                 db.execute("DELETE FROM holds WHERE model=?",(model,))
         self._wake(model,account)
         self.notify()
-        return self.status("owner")[model]
+        return self.status("owner", include=(model,))[model]
 
-    @staticmethod
-    def _unfinished(sender,alias=""):
+    def _unfinished(self,sender,alias=""):
         """WHERE clause and values for the unfinished jobs this sender may see. Naming the routes
         lets the index of unfinished work answer without reading finished jobs."""
-        # The plus keeps SQLite on that index for an agent too, instead of reading the agent's whole history.
-        return (f"{alias}model IN ({','.join('?'*len(PRODUCTS))}) AND {alias}state IN "
+        targets = (*PRODUCTS, *sorted(self.peers))
+        return (f"{alias}model IN ({','.join('?'*len(targets))}) AND {alias}state IN "
                 f"({','.join('?'*len(ACTIVE))})"+("" if sender=="owner" else f" AND +{alias}sender=?"),
-                [*PRODUCTS,*ACTIVE,*(() if sender=="owner" else (sender,))])
+                [*targets,*ACTIVE,*(() if sender=="owner" else (sender,))])
 
-    def status(self,sender):
+    def status(self, sender, *, include=()):
         scope,values=self._unfinished(sender)
         def named(m):
             # The members of a pool, or the one account a route without a pool names.
@@ -1484,13 +2010,27 @@ class Hub:
             # The owner counts every sender's unfinished jobs on a route, an agent its own.
             unfinished={(row[0],row[1]):row[2] for row in db.execute(
                 f"SELECT model,state,count(*) FROM jobs WHERE {scope} GROUP BY model,state",values)}
-            result={m:{"configured":bool(self.routes.settings.get(m,{}).get("enabled",False)),
+            routed_peers = {t for targets in (self.routes.settings.get("routing") or {}).values()
+                            if isinstance(targets, list) for t in targets}
+            active_peers = sorted(
+                p for p in self.peers
+                if p in include
+                or p in held
+                or p in routed_peers
+                or any(e.endswith(">" + p) for e in self.edges)
+                or unfinished.get((p, "queued"), 0) + unfinished.get((p, "sending"), 0) + unfinished.get((p, "running"), 0) > 0
+            )
+            visible_targets = [m for m in PRODUCTS if sender=="owner" or sender+">"+m in self.edges] + [
+                p for p in active_peers if sender=="owner" or sender+">"+p in self.edges
+            ]
+            result={m:{"configured":True if m in self.peers else bool(self.routes.settings.get(m,{}).get("enabled",False)),
                        "paused":held.get(m),"remote_remaining":None,
                        "dispatch_cap_5h":self.cap,
                        "dispatches_5h":self._count(db,m,now),
                        "queued":unfinished.get((m,"queued"),0),
-                       "in_flight":unfinished.get((m,"sending"),0)+unfinished.get((m,"running"),0)}
-                    for m in PRODUCTS if sender=="owner" or sender+">"+m in self.edges}
+                       "in_flight":unfinished.get((m,"sending"),0)+unfinished.get((m,"running"),0),
+                       **({"peer":True} if m in self.peers else {})}
+                    for m in visible_targets}
             for model,(members,fixed) in pools.items():
                 unnamed=self._unnamed(db,model)
                 if unnamed:
@@ -1553,15 +2093,17 @@ class Hub:
         # Naming every route and state lets the index by route, state and time reach these days
         # directly, so older history is not read. The plus keeps an agent's query on that index.
         states=(*ACTIVE,*sorted(FINAL))
-        scope=(f"model IN ({','.join('?'*len(PRODUCTS))}) AND state IN ({','.join('?'*len(states))}) "
+        targets=(*PRODUCTS,*sorted(self.peers))
+        scope=(f"model IN ({','.join('?'*len(targets))}) AND state IN ({','.join('?'*len(states))}) "
                "AND created_at>=?"+("" if sender=="owner" else " AND +sender=?"))
         with self.tx(write=False) as db:
             rows=db.execute(f"""SELECT date(created_at,'unixepoch','localtime') AS day,model,state,
                                 count(*) AS asked,count(sent_at) AS sent,
                                 sum(CASE WHEN state='completed' THEN ended_at-created_at END) AS seconds
                                 FROM jobs WHERE {scope} GROUP BY day,model,state""",
-                            (*PRODUCTS,*states,start,*(() if sender=="owner" else (sender,)))).fetchall()
-        totals={m:{} for m in PRODUCTS if sender=="owner" or sender+">"+m in self.edges}
+                            (*targets,*states,start,*(() if sender=="owner" else (sender,)))).fetchall()
+        linked_peers = sorted(p for p in self.peers if any(e.endswith(">" + p) for e in self.edges))
+        totals={m:{} for m in (*PRODUCTS, *linked_peers) if sender=="owner" or sender+">"+m in self.edges}
         # Noon of each day: an hour moved by daylight saving stays inside the same date.
         by_day={time.strftime("%Y-%m-%d",time.localtime(start+n*86400+43200)):{} for n in range(days)}
         for row in rows:
@@ -1649,7 +2191,15 @@ class Hub:
                     unsent=send or self._cancel_external(row)
                     result={"state":"expired" if unsent else "uncertain","error":"deadline"}
                 else:
-                    result=self.routes.submit(sending) if send else self._read(row)
+                    wire_row = sending
+                    if send:
+                        try:
+                            import mnemopi_store
+                            wire_row = {**sending, "prompt": mnemopi_store.augment_prompt_for_dispatch(
+                                self.path.parent, model, sending["prompt"])}
+                        except Exception:
+                            wire_row = sending
+                    result=self.routes.submit(wire_row) if send else self._read(row)
                     # The gateway can also refuse the key at the check on the send's own connection.
                     refused=send and result.get("unsent") is True and result.get("error")=="gemini_gateway_auth"
                 require(result["state"] in FINAL|{"running"})
@@ -1703,6 +2253,15 @@ class Hub:
             self._cancel_external({**row,"handle":result["handle"]})
         if changed and (send or state in FINAL):
             self.notify()
+        if changed and state == "completed" and result.get("output") and (self.path.parent / "memories").is_dir():
+            try:
+                import mnemopi_store
+                mnemopi_store.retain(self.path.parent, model,
+                                     f"[{row['role']}] {result['output']}",
+                                     kind="episodic", importance=0.65,
+                                     tags=("hub_job", row["role"]), metadata={"job_id": row["id"]})
+            except Exception:
+                pass
         return state in FINAL
 
     def _read(self,row):

@@ -15,9 +15,11 @@ from providers import _read_json
 
 
 MODELS = ("dots", "duet", "muse", "gemini")
+ALLOWED_MODELS = (*MODELS, "pickle", "keyring", "auto")
 PORTAL = "https://discord.com/developers/applications"
 PERMISSIONS = (1 << 10) | (1 << 11) | (1 << 16)
 _FIELDS = {"bot_id", "owner_id", "guild_id", "channel_id", "models"}
+_OPTIONAL_FIELDS = {"ops_channel_id", "portal_base_url", "gateway", "allow_voice", "topic_context"}
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,11 @@ class Bot:
     channel_id: str
     token: str = field(repr=False)
     models: tuple[str, ...]
+    ops_channel_id: str | None = None
+    portal_base_url: str | None = None
+    gateway: bool = False
+    allow_voice: bool = False
+    topic_context: bool = True
 
 
 def _invite(bot_id, guild_id):
@@ -81,20 +88,36 @@ def _validate(records, get_token):
     require(type(records) is list and 1 <= len(records) <= 4, "discord_invalid_bot_count")
     result = []
     for item in records:
-        require(type(item) is dict and item.keys() == _FIELDS, "discord_invalid_config")
+        require(type(item) is dict and _FIELDS <= item.keys() <= (_FIELDS | _OPTIONAL_FIELDS), "discord_invalid_config")
         for key in ("bot_id", "owner_id", "guild_id", "channel_id"):
             _snowflake(item[key])
+        if item.get("ops_channel_id") is not None:
+            _snowflake(item["ops_channel_id"])
+        portal_url = item.get("portal_base_url")
+        if portal_url is not None:
+            require(isinstance(portal_url, str) and portal_url.startswith(("http://127.0.0.1", "http://localhost", "https://")),
+                    "discord_invalid_config")
+        for flag_key in ("gateway", "allow_voice", "topic_context"):
+            if flag_key in item:
+                require(type(item[flag_key]) is bool, "discord_invalid_config")
         require(item["owner_id"] != item["bot_id"], "discord_invalid_owner")
         models = item["models"]
-        require(type(models) is list and 1 <= len(models) <= len(MODELS)
-                and all(m in MODELS for m in models) and len(set(models)) == len(models),
+        require(type(models) is list and 1 <= len(models) <= len(ALLOWED_MODELS)
+                and all(m in ALLOWED_MODELS for m in models) and len(set(models)) == len(models),
                 "discord_invalid_models")
         bot_id = item["bot_id"]
         require(all(b.bot_id != bot_id for b in result), "discord_duplicate_bot")
         token = _token(get_token(bot_id))
         require(all(b.token != token for b in result), "discord_duplicate_token")
-        result.append(Bot(bot_id, item["owner_id"], item["guild_id"], item["channel_id"],
-                          token, tuple(models)))
+        result.append(Bot(
+            bot_id, item["owner_id"], item["guild_id"], item["channel_id"],
+            token, tuple(models),
+            ops_channel_id=item.get("ops_channel_id"),
+            portal_base_url=portal_url,
+            gateway=bool(item.get("gateway", False)),
+            allow_voice=bool(item.get("allow_voice", False)),
+            topic_context=bool(item.get("topic_context", True)),
+        ))
     return result
 
 

@@ -1,11 +1,7 @@
 """Shared threads between the lead and its agents. Synthetic replies and loopback only."""
-import http.client
 import json
-import os
 from pathlib import Path
 import sqlite3
-import subprocess
-import sys
 import tempfile
 import socket
 import threading
@@ -13,31 +9,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-import bothub
+from tests.loopback import ForegroundHub, Loopback, Recorder
 import core
 import protocol
 import web
-
-ROOT = Path(__file__).resolve().parents[1]
-
-
-class Recorder:
-    """Records the exact prompt each provider would receive."""
-
-    def __init__(self):
-        self.settings = {m: {"enabled": True} for m in core.PRODUCTS}
-        self.prompts = []
-        self.reply = lambda row: {"state": "completed", "output": "answer from " + row["model"]}
-
-    def binding(self, model):
-        return core.digest(model)
-
-    def precheck(self, model, ws):
-        return self.binding(model)
-
-    def submit(self, row):
-        self.prompts.append(row["prompt"])
-        return self.reply(row)
 
 
 def context(prompt):
@@ -336,48 +311,9 @@ class ThreadTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
 
 
-class ThreadSurfaces(unittest.TestCase):
+class ThreadSurfaces(Loopback):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name)
-        mode = os.umask(0o077)
-        try:
-            bothub.init(self.home)
-        finally:
-            os.umask(mode)
-        self.hub, self.auth, _ = bothub.load(self.home)
-        self.hub.edges = {"dots>muse"}
-        self.hub.routes = Recorder()
-        self.owner = web.Endpoint(0, self.hub, {"owner": self.auth["owner"]}, True, chat_wait=0)
-        self.peer = web.Endpoint(0, self.hub, {"dots": self.auth["dots"], "duet": self.auth["duet"]}, False)
-        for srv in (self.owner, self.peer):
-            threading.Thread(target=srv.serve_forever, args=(.01,), daemon=True).start()
-            self.addCleanup(srv.server_close)
-            self.addCleanup(srv.shutdown)
-        self.env = {"HOME": str(self.home), "BOTHUB_HOME": str(self.home), "LC_ALL": "C.UTF-8",
-                    "BOTHUB_PORT": str(self.owner.server_port), "BOTHUB_PEER_PORT": str(self.peer.server_port)}
-
-    def http(self, path, data=None, actor="owner", status=200, headers=None):
-        port = (self.owner if actor == "owner" else self.peer).server_port
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        try:
-            conn.request("GET" if data is None else "POST", path,
-                         None if data is None else json.dumps(data).encode(),
-                         {"Authorization": "Bearer " + self.auth[actor], "Content-Type": "application/json",
-                          **(headers or {})})
-            response = conn.getresponse()
-            body = json.loads(response.read())
-            self.assertEqual(response.status, status, body)
-            return body
-        finally:
-            conn.close()
-
-    def cli(self, *args, expected=0):
-        result = subprocess.run([sys.executable, "-B", str(ROOT / "bothub.py"), *args],
-                                capture_output=True, env=self.env, timeout=12)
-        self.assertEqual(result.returncode, expected, result.stderr)
-        return result.stdout.decode()
+        self.start_hub(Recorder(), {"dots>muse"}, ("dots", "duet"))
 
     def test_http_mcp_and_cli(self):
         room = self.http("/v1/threads", {"title": "리뷰", "members": ["dots", "musemation"]}, status=201)
@@ -411,16 +347,16 @@ class ThreadSurfaces(unittest.TestCase):
         self.cli("--as-peer", "dots", "thread", "open", "t", "--members", "dots", expected=1)
         chat = {"model": "muse2api", "messages": [{"role": "user", "content": "채팅으로 합류"}]}
         joined = self.http("/v1/chat/completions", chat, status=202,
-                           headers={"Idempotency-Key": "chat-1", "X-Bothub-Thread": room["id"]})
+                           extra={"Idempotency-Key": "chat-1", "X-Bothub-Thread": room["id"]})
         self.assertEqual(joined["thread"], room["id"])
         self.hub.step("muse")
         self.assertIn("dots 메모", self.hub.routes.prompts[-1])
         answer = self.http("/v1/chat/completions", chat,
-                           headers={"Idempotency-Key": "chat-1", "X-Bothub-Thread": room["id"]})
+                           extra={"Idempotency-Key": "chat-1", "X-Bothub-Thread": room["id"]})
         self.assertEqual(answer["choices"][0]["message"]["content"], "answer from muse")
-        self.http("/v1/chat/completions", chat, status=409, headers={"Idempotency-Key": "chat-1"})
+        self.http("/v1/chat/completions", chat, status=409, extra={"Idempotency-Key": "chat-1"})
         outsider = self.http("/v1/chat/completions", {**chat, "model": "gemini"}, status=403,
-                             headers={"Idempotency-Key": "chat-2", "X-Bothub-Thread": room["id"]})
+                             extra={"Idempotency-Key": "chat-2", "X-Bothub-Thread": room["id"]})
         self.assertEqual(outsider["error"]["code"], "thread_member_required")
         pinned = self.http(f"/v1/threads/{room['id']}/brief", {"text": "합의: 재시도 금지"})
         self.assertEqual((pinned["brief"], pinned["has_brief"]), ("합의: 재시도 금지", True))
@@ -444,9 +380,9 @@ class ThreadSurfaces(unittest.TestCase):
         self.assertTrue(json.loads(self.cli("thread", "delete", room["id"]))["deleted"])
         self.http(f"/v1/threads/{room['id']}", status=404)
         # http.client refuses to send this target, so write the request line directly.
-        with socket.create_connection(("127.0.0.1", self.owner.server_port), timeout=5) as raw:
+        with socket.create_connection(("127.0.0.1", self.o.server_port), timeout=5) as raw:
             raw.sendall(("GET http://[invalid HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
-                         "Authorization: Bearer %s\r\n\r\n" % (self.owner.server_port, self.auth["owner"])).encode())
+                         "Authorization: Bearer %s\r\n\r\n" % (self.o.server_port, self.auth["owner"])).encode())
             reply = raw.makefile("rb").read()
         self.assertTrue(reply.startswith(b"HTTP/1.0 400"), reply[:80])
         self.assertIn(b'"invalid_path"', reply)
@@ -456,47 +392,18 @@ class ThreadSurfaces(unittest.TestCase):
         self.assertIn("muse2api", next(m for m in self.http("/v1/models")["data"] if m["id"] == "muse")["aliases"])
 
 
-class ServedThreads(unittest.TestCase):
+class ServedThreads(ForegroundHub):
     def test_member_without_an_edge_reads_and_posts_but_cannot_delegate(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        home = Path(temp.name)
-        mode = os.umask(0o077)
-        try:
-            bothub.init(home)
-        finally:
-            os.umask(mode)
-        cfg = json.loads((home / "config.json").read_text())
-        (home / "config.json").write_text(json.dumps({**cfg, "edges": ["dots>muse"]}))
-        sockets = [socket.socket() for _ in range(2)]
-        for s in sockets:
-            s.bind(("127.0.0.1", 0))
-        owner, peer = (s.getsockname()[1] for s in sockets)
-        for s in sockets:
-            s.close()
-        env = {"HOME": str(home), "BOTHUB_HOME": str(home), "LC_ALL": "C.UTF-8",
-               "BOTHUB_PORT": str(owner), "BOTHUB_PEER_PORT": str(peer)}
-        cmd = [sys.executable, "-B", str(ROOT / "bothub.py")]
-        proc = subprocess.Popen(cmd + ["serve"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            self.assertIn(str(peer).encode(), proc.stdout.readline())
-
-            def run(*args, expected=0):
-                out = subprocess.run(cmd + list(args), env=env, capture_output=True, timeout=12)
-                self.assertEqual(out.returncode, expected, out.stderr)
-                return out
-
-            room = json.loads(run("thread", "open", "방", "--members", "dots,muse").stdout)["id"]
-            run("--as-peer", "muse", "thread", "post", room, "muse 메모")
-            posts = json.loads(run("--as-peer", "muse", "thread", "read", room).stdout)["posts"]
-            self.assertEqual([p["author"] for p in posts], ["muse"])
-            denied = run("--as-peer", "muse", "submit", "dots", "x", "--key", "k", "--thread", room, expected=1)
-            self.assertIn(b"peer_denied", denied.stderr)
-            self.assertIn(b"thread_not_found",
-                          run("--as-peer", "duet", "thread", "read", room, expected=1).stderr)
-        finally:
-            proc.terminate()
-            proc.communicate(timeout=6)
+        self.cli("peers", "link", "dots", "muse")
+        self.serve(peers=True)
+        room = self.cli("thread", "open", "방", "--members", "dots,muse")["id"]
+        self.cli("--as-peer", "muse", "thread", "post", room, "muse 메모")
+        posts = self.cli("--as-peer", "muse", "thread", "read", room)["posts"]
+        self.assertEqual([p["author"] for p in posts], ["muse"])
+        denied = self.cli("--as-peer", "muse", "submit", "dots", "x", "--key", "k", "--thread", room, expected=1)
+        self.assertEqual(denied["error"], "peer_denied")
+        hidden = self.cli("--as-peer", "duet", "thread", "read", room, expected=1)
+        self.assertEqual(hidden["error"], "thread_not_found")
 
 
 if __name__ == "__main__":

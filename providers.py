@@ -38,14 +38,15 @@ def _obj(value):
     return value
 
 
-def _read_json(raw):
-    def unique(pairs):
-        result = dict(pairs)
-        _require(len(result) == len(pairs))
-        return result
+def unique_fields(pairs):
+    result = dict(pairs)
+    _require(len(result) == len(pairs))
+    return result
 
+
+def _read_json(raw):
     _require(0 < len(raw) <= _LIMIT)
-    result = _obj(json.loads(raw.decode("utf-8"), object_pairs_hook=unique))
+    result = _obj(json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields))
     json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
     return result
 
@@ -124,15 +125,32 @@ def _private_path(name):
     return path
 
 
+_SECRET_LOCK = threading.Lock()
+_SECRET_CACHE = {}
+
+
 def _secret(name):
     path = _private_path(name)
+    st = path.lstat()
+    _require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid()
+             and not st.st_mode & 0o077 and st.st_nlink == 1 and st.st_size <= 4096)
+    stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode)
+    key = str(path)
+    with _SECRET_LOCK:
+        cached = _SECRET_CACHE.get(key)
+        if cached and cached[0] == stamp:
+            return cached[1]
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as fp:
         meta = os.fstat(fp.fileno())
         _require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
                  and not meta.st_mode & 0o077 and meta.st_nlink == 1 and meta.st_size <= 4096)
         token = fp.read(4097).rstrip(b"\r\n")
+        meta_stamp = (meta.st_dev, meta.st_ino, meta.st_mtime_ns, meta.st_size, meta.st_mode)
     _require(re.fullmatch(rb"[!-~]{1,4096}", token))
-    return token.decode("ascii")
+    decoded = token.decode("ascii")
+    with _SECRET_LOCK:
+        _SECRET_CACHE[key] = (meta_stamp, decoded)
+    return decoded
 
 
 @contextmanager
@@ -182,11 +200,10 @@ def _http(conn, config, token, body=None, key=None, *, path="/v1/capabilities"):
         conn.request(method, target, body=body, headers=headers)
         with conn.getresponse() as reply:
             _require(reply.headers.get_content_type() == "application/json")
-            _require(len(reply.headers.get_all("Content-Length", [])) <= 1
-                     and not (reply.chunked and reply.getheader("Content-Length") is not None))
+            lengths = reply.headers.get_all("Content-Length", [])
+            _require(len(lengths) <= 1 and not (reply.chunked and lengths))
             raw = reply.read(_LIMIT + 1)
-            if not reply.chunked and reply.getheader("Content-Length") is not None:
-                _require(len(raw) == int(reply.getheader("Content-Length")))
+            _require(reply.chunked or not lengths or len(raw) == int(lengths[0]))
             return reply.status, reply.headers, _read_json(raw)
 
 
@@ -202,12 +219,11 @@ def gemini_pool(config):
         raise GatewayAuthError()
     _require(status == 200 and data.get("object") == "gemination.pool")
     pool = data.get("id")
-    _require(isinstance(pool, str) and _GEMINI_ID.fullmatch(pool))
+    _require(valid_account("gemini", pool))
     rows = data.get("accounts")
     _require(isinstance(rows, list) and 1 <= len(rows) <= 32)
     ids = [_obj(row).get("id") for row in rows]
-    _require(all(isinstance(alias, str) and _GEMINI_ID.fullmatch(alias) for alias in ids)
-             and len(set(ids)) == len(ids))
+    _require(all(valid_account("gemini", alias) for alias in ids) and len(set(ids)) == len(ids))
     # A member the gateway keeps in cooldown is refused before dispatch until the wait ends.
     return pool, {row["id"]: row.get("state") for row in rows}
 
@@ -237,7 +253,7 @@ def _gemini_request(conn, config, token, pool, check_pool, key, instruction, mar
              and replay.get("unknown_outcome") == "not_resent" and replay.get("replay_completed") is True)
     if check_pool or pool is not None:
         declared = _obj(cap.get("pooling", {}))
-        if (not isinstance(declared.get("id"),str) or not _GEMINI_ID.fullmatch(declared["id"])
+        if (not valid_account("gemini", declared.get("id"))
                 or (pool is not None and declared["id"] != pool)
                 or declared.get("account_header") != "X-Gemination-Account"
                 or replay.get("account_pin_in_fingerprint") is not True):
@@ -311,12 +327,10 @@ def _dots_state(agents, route):
     _require(len(records) == 1)
     row = records[0]
     _require(row["dot"] == dot and row["project"] == project)
-    if (row["state"] not in ("waiting", "working", "registered")
-            or not (row["active_poll_count"] > 0 or
-                    (row["lease_remaining_s"] > 0
-                     and row["last_seen_age_s"] < max(15, row["lease_ttl_s"])))):
-        return "dots_not_active"
-    return "ready"
+    live = row["state"] in ("waiting", "working", "registered") and (
+        row["active_poll_count"] > 0
+        or (row["lease_remaining_s"] > 0 and row["last_seen_age_s"] < max(15, row["lease_ttl_s"])))
+    return "ready" if live else "dots_not_active"
 
 
 def _binding(route, key, mid):

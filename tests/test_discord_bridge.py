@@ -1,22 +1,22 @@
 """No Discord or account access. Real loopback Hub with synthetic model and Discord edges."""
+from contextlib import redirect_stderr
 from dataclasses import replace
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-import unittest
 from unittest.mock import patch
 
 import bothub
 import core
-from discord_bridge import Bridge, Journal, parse, verify_bot, DISCORD_EPOCH, parts, execute
+from discord_bridge import Bridge, Journal, parse, verify_bot, DISCORD_EPOCH, parts, execute, listen
 from discord_setup import Bot, MODELS
 from discord_http import DiscordError
-import web
+from tests.loopback import Loopback
 
 BOT=Bot("111111111111111111","222222222222222222","333333333333333333",
         "444444444444444444","synthetic_"+"x"*40,MODELS)
@@ -83,23 +83,10 @@ class Routes:
         return {"state":"completed","output":"합성 "+job["model"]+" "+job["prompt"]}
 
 
-class DiscordIntegration(unittest.TestCase):
+class DiscordIntegration(Loopback):
     def setUp(self):
-        tmp=tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.home=Path(tmp.name)
-        umask=os.umask(0o077)
-        try:
-            bothub.init(self.home)
-        finally:
-            os.umask(umask)
-        self.hub,auth,_=bothub.load(self.home)
-        self.hub.routes=Routes()
-        srv=web.Endpoint(0,self.hub,{"owner":auth["owner"]},True,chat_wait=0)
-        threading.Thread(target=srv.serve_forever,args=(.01,),daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        ports=patch.object(bothub,"ports",return_value=[srv.server_port,1])
+        self.start_hub(Routes(),set(),())
+        ports=patch.object(bothub,"ports",return_value=[self.o.server_port,1])
         ports.start()
         self.addCleanup(ports.stop)
         self.folder=self.home/"discord"
@@ -121,21 +108,18 @@ class DiscordIntegration(unittest.TestCase):
         self.bridge.scan()
         return item["id"]
 
-    def process(self):
-        self.bridge.process()
-
     def test_first_run_ignores_history_and_no_replay_after_restart(self):
         self.bridge.scan()
         self.assertEqual(self.db.pull(),[])
         self.enqueue()
-        self.process()
+        self.bridge.process()
         self.assertEqual(self.db.pull()[0]["state"],"waiting")
         self.hub.step("muse")
         self.restart()
         self.bridge.scan()
-        self.process()
+        self.bridge.process()
         self.restart()
-        self.process()
+        self.bridge.process()
         self.assertEqual(self.db.summary()["states"],{"done":1})
         self.assertEqual(len(self.rest.posts),1)
         self.assertIn("합성 muse sample",self.rest.posts[0][1])
@@ -148,7 +132,7 @@ class DiscordIntegration(unittest.TestCase):
             self.rest.rows.append(event(model+" 테스트",id=snow(3,i)))
         self.bridge.scan()
         for _ in range(8):
-            self.process()
+            self.bridge.process()
             for model in MODELS:
                 self.hub.step(model)
         self.assertEqual(self.db.summary()["states"],{"done":4})
@@ -198,7 +182,7 @@ class DiscordIntegration(unittest.TestCase):
 
     def test_status_no_model_or_private_amount(self):
         self.enqueue("status")
-        self.process()
+        self.bridge.process()
         reply=self.rest.posts[0][1]
         self.assertIn("로그인",reply)
         for model in MODELS:
@@ -211,11 +195,11 @@ class DiscordIntegration(unittest.TestCase):
         self.enqueue("help")
         self.rest.fail_read=DiscordError("discord_network")
         with self.assertRaises(DiscordError):
-            self.process()
+            self.bridge.process()
         self.assertEqual(self.db.pull()[0]["state"],"confirm")
         self.rest.fail_read=None
         self.restart()
-        self.process()
+        self.bridge.process()
         self.assertEqual(len(self.rest.posts),1)
         self.assertEqual(self.db.summary()["states"],{"done":1})
 
@@ -223,9 +207,9 @@ class DiscordIntegration(unittest.TestCase):
         mid=self.enqueue("help")
         self.rest.fail_post=DiscordError("discord_unavailable",uncertain=True)
         with self.assertRaises(DiscordError):
-            self.process()
+            self.bridge.process()
         self.restart()
-        self.process()
+        self.bridge.process()
         self.assertEqual(len(self.rest.posts),1)
         reply_id,doc=next(iter(self.rest.receipts.items()))
         doc["author"]["id"]="111"
@@ -241,10 +225,10 @@ class DiscordIntegration(unittest.TestCase):
         self.enqueue("help")
         self.rest.fail_post=DiscordError("discord_rate_limited",retry_after=17)
         with self.assertRaises(DiscordError):
-            self.process()
+            self.bridge.process()
         self.assertEqual(self.db.pull()[0]["state"],"reply")
         self.rest.fail_post=None
-        self.process()
+        self.bridge.process()
         self.assertEqual(self.rest.posts[0],self.rest.posts[1])
         self.assertEqual(len(self.rest.receipts),1)
 
@@ -252,12 +236,12 @@ class DiscordIntegration(unittest.TestCase):
         self.enqueue()
         self.db.move(self.db.pull()[0],"submitting")
         self.restart()
-        self.process()
+        self.bridge.process()
         self.assertEqual(self.db.summary()["held"][0]["error"],"unconfirmed_submitting")
         self.db.ingest(snow(9),[(snow(9),"help","text")])
         self.db.move(self.db.pull()[0],"posting",output="uncertain")
         self.restart()
-        self.process()
+        self.bridge.process()
         self.assertEqual(self.db.summary()["states"],{"held":2})
         self.assertFalse(self.rest.posts)
         self.assertFalse(self.hub.routes.sent)
@@ -268,12 +252,12 @@ class DiscordIntegration(unittest.TestCase):
             self.call(command,args)
             raise core.Problem(503,"connection_or_reply_unconfirmed")
         self.bridge.call=lose_response
-        self.process()
+        self.bridge.process()
         self.assertEqual(self.db.summary()["held"][0]["error"],"hub_submission_unconfirmed")
         self.restart()
         self.hub.step("muse")
         self.assertFalse(self.bridge.recover(self.hub,mid)["submitted"])
-        self.process()
+        self.bridge.process()
         self.assertEqual(self.db.summary()["states"],{"done":1})
         self.assertEqual(len(self.hub.routes.sent),1)
         self.assertEqual(len(self.rest.posts),1)
@@ -281,7 +265,7 @@ class DiscordIntegration(unittest.TestCase):
     def test_recovery_rejects_wrong_fingerprint(self):
         mid=self.enqueue()
         with patch.object(self.bridge,"call",side_effect=core.Problem(503,"connection_or_reply_unconfirmed")):
-            self.process()
+            self.bridge.process()
         self.hub.submit("owner",self.bridge.key(mid),{"model":"muse","prompt":"wrong","ttl_seconds":1800})
         with self.assertRaisesRegex(core.Problem,"discord_no_matching_job"):
             self.bridge.recover(self.hub,mid)
@@ -289,10 +273,10 @@ class DiscordIntegration(unittest.TestCase):
 
     def test_refuses_wrong_model_output(self):
         self.enqueue()
-        self.process()
+        self.bridge.process()
         self.hub.step("muse")
         self.bridge.call=lambda command,args:dict(self.call(command,args),model="dots")
-        self.process()
+        self.bridge.process()
         self.assertFalse(self.rest.posts)
         self.assertEqual(self.db.summary()["states"],{"held":1})
 
@@ -302,7 +286,7 @@ class DiscordIntegration(unittest.TestCase):
         stop.set()
         self.bridge.process(stop)
         self.assertEqual(self.db.pull()[0]["state"],"queued")
-        self.process()
+        self.bridge.process()
         self.hub.step("muse")
         def ending(command,args):
             result=self.call(command,args)
@@ -321,7 +305,7 @@ class DiscordIntegration(unittest.TestCase):
         expected=parts("help",text)
         self.assertGreater(len(expected),1)
         for _ in expected:
-            self.process()
+            self.bridge.process()
             self.restart()
         self.assertEqual(expected,[reply for _,reply,_ in self.rest.posts])
         self.assertTrue(all(len(s.encode("utf-16-le"))<=4000 for s in expected))
@@ -384,7 +368,7 @@ class DiscordIntegration(unittest.TestCase):
         with self.sibling("Musemation") as (owner,worker):
             self.hub.routes=core.Routes({"muse":owner})
             mid=self.enqueue("Muse2api 실제 로컬 MCP 계약")
-            self.process()
+            self.bridge.process()
             self.hub.step("muse")
             def tool(name,**args):
                 status,body=core.remote(worker,"/mcp",{"jsonrpc":"2.0","id":1,"method":"tools/call",
@@ -399,7 +383,7 @@ class DiscordIntegration(unittest.TestCase):
             tool("report",outcome="completed",output="테스트 응답",**proof)
             self.hub.step("muse")
             self.restart()
-            self.process()
+            self.bridge.process()
             self.assertEqual(self.rest.posts[0][:2],(mid,"[muse 1/1] 테스트 응답"))
             self.assertEqual(self.db.summary()["states"],{"done":1})
             self.assertFalse(tool("reserve")["available"])
@@ -410,20 +394,16 @@ class DiscordIntegration(unittest.TestCase):
             self.hub.routes=core.Routes({"duet":owner})
             duet_usage.record(self.home,"Claude Duet 크레딧\n$1 / $99 사용됨\n24시간 한도\n$1 / $12 사용됨")
             self.enqueue("duet allow-claude-plan")
-            self.process()
+            self.bridge.process()
             self.assertIn("전송을 차단",self.rest.posts[0][1])
             self.assertEqual(self.hub.status("owner")["duet"]["dispatches_5h"],0)
             self.assertEqual(core.remote(worker,"/work/reserve",{})[0],403)
             self.assertEqual(core.remote(owner,"/v1/capabilities")[1]["duet_billing"],"blocked")
 
     def test_four_listeners_share_channel_only_one_routes_and_confirms(self):
-        from discord_bridge import listen
-        from contextlib import redirect_stderr
-        import io
         class Stop(threading.Event):
             def wait(self,delay):
                 self.set()
-        shared=[]
         configured=[]
         for index,name in enumerate(MODELS):
             b=replace(BOT,bot_id=str(int(BOT.bot_id)+index+10),models=(name,))
@@ -432,8 +412,7 @@ class DiscordIntegration(unittest.TestCase):
             bridge=Bridge(b,rest,Journal(self.folder,b),self.call)
             bridge.begin()
             configured.append((b,bridge))
-        for idx,(b,_) in enumerate(configured):
-            shared.append(event("status",bot=b,id=snow(1,idx)))
+        shared=[event("status",bot=b,id=snow(1,idx)) for idx,(b,_) in enumerate(configured)]
         for index,(b,bridge) in enumerate(configured):
             bridge.http.rows=shared
             with redirect_stderr(io.StringIO()):

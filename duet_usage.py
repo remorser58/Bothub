@@ -89,29 +89,26 @@ def _private(st, directory=False):
 
 @contextmanager
 def _folder(home, create=False):
+    folder = None
     try:
         if create:
             home.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             folder = os.open(home, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
-        except FileNotFoundError:
-            if create:
-                raise
-            yield None
-            return
-        try:
             _private(os.fstat(folder), directory=True)
-            try:
-                _private(os.stat(_FILE, dir_fd=folder, follow_symlinks=False))
-            except FileNotFoundError:
-                if not create:
-                    yield None
-                    return
-            yield folder
-        finally:
-            os.close(folder)
+            _private(os.stat(_FILE, dir_fd=folder, follow_symlinks=False))
+        except FileNotFoundError:
+            if folder is None and create:
+                raise
+            if not create:
+                yield None  # a reader finds no record
+                return
+        yield folder
     except OSError:
         raise UsageError("Duet 사용량 기록의 경로, 저장 공간 및 접근 권한을 확인하세요.") from None
+    finally:
+        if folder is not None:
+            os.close(folder)
 
 
 def record(home: Path, raw: str) -> dict:

@@ -1,21 +1,16 @@
 """Check HTTP, peer bindings, CLI and MCP using only temporary local endpoints."""
-import http.client
 import json
-import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
-import time
-import unittest
 from unittest.mock import patch
 
 import bothub
 import core
 import page
-import web
+from tests.loopback import ForegroundHub, Loopback
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -47,54 +42,9 @@ class Stub:
         return {"runs":[RUN] if after==0 else [],"next_after":1,"more":False}
 
 
-class FrontEnds(unittest.TestCase):
+class FrontEnds(Loopback):
     def setUp(self):
-        temp=tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.home=Path(temp.name)
-        mode=os.umask(0o077)
-        try:
-            bothub.init(self.home)
-        finally:
-            os.umask(mode)
-        self.hub,self.auth,_=bothub.load(self.home)
-        self.hub.edges={"dots>muse","muse>duet","duet>dots"}
-        self.hub.routes=Stub()
-        self.o=web.Endpoint(0,self.hub,{"owner":self.auth["owner"]},True,chat_wait=0)
-        self.p=web.Endpoint(0,self.hub,{n:self.auth[n] for n in ("dots","duet","muse")},False)
-        for srv in (self.o,self.p):
-            threading.Thread(target=srv.serve_forever,args=(.01,),daemon=True).start()
-            self.addCleanup(srv.server_close)
-            self.addCleanup(srv.shutdown)
-        self.env={"HOME":str(self.home),"BOTHUB_HOME":str(self.home),"BOTHUB_PORT":str(self.o.server_port),
-                  "BOTHUB_PEER_PORT":str(self.p.server_port),"LC_ALL":"C.UTF-8"}
-
-    def http(self,path,data=None,actor="owner",server=None,status=200,key=None,extra=None):
-        port=(server or (self.o if actor=="owner" else self.p)).server_port
-        conn=http.client.HTTPConnection("127.0.0.1",port,timeout=5)
-        headers={"Authorization":"Bearer "+self.auth[actor],"Content-Type":"application/json"}
-        if key is not None:
-            headers["Idempotency-Key"]=key
-        headers.update(extra or {})
-        try:
-            conn.request("GET" if data is None else "POST",path,
-                         data if data is None or type(data) is bytes else json.dumps(data).encode(),headers)
-            response=conn.getresponse()
-            raw=response.read()
-            self.assertEqual(response.status,status,raw)
-            if status>=400 or status==202:
-                self.assertEqual(response.getheader("X-Should-Retry"),"false")
-            return raw if raw.startswith(b"data:") else json.loads(raw) if raw else None
-        finally:
-            conn.close()
-
-    def cli(self,*args,data="",expected=0):
-        result=subprocess.run([sys.executable,"-B",str(ROOT/"bothub.py"),*args],input=data.encode(),
-                              capture_output=True,env=self.env,timeout=12)
-        self.assertEqual(result.returncode,expected,result.stderr)
-        for key in self.auth.values():
-            self.assertNotIn(key.encode(),result.stdout+result.stderr)
-        return result.stdout.decode()
+        self.start_hub(Stub(), {"dots>muse", "muse>duet", "duet>dots"}, ("dots", "duet", "muse"))
 
     def test_each_product_via_chat_with_buffered_replay(self):
         for m,alias in core.PRODUCTS.items():
@@ -428,7 +378,9 @@ class FrontEnds(unittest.TestCase):
         self.assertEqual(spec["servers"],[{"url":"https://peer.example.com"}])
         paths=spec["paths"]
         self.assertEqual(set(paths),{"/peer/hub_"+n for n in
-                         ("delegate","result","cancel","status","jobs","usage","thread_post","thread_read")})
+                         ("delegate","result","cancel","status","jobs","usage",
+                          "thread_post","thread_read","work_reserve","work_receive","work_report",
+                          "memory_retain","memory_recall","memory_edit")})
         self.assertIn("bothub",json.loads(self.cli("omp"))["mcpServers"])
         path=self.home/"config.json"
         cfg=json.loads(path.read_text())
@@ -441,24 +393,8 @@ class FrontEnds(unittest.TestCase):
         with self.assertRaisesRegex(core.Problem,"missing_ledger"):
             bothub.init(self.home)
 
+
+class ServedStatus(ForegroundHub):
     def test_real_foreground_boot_without_live_providers(self):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1",0))
-            port=s.getsockname()[1]
-        env={**self.env,"BOTHUB_PORT":str(port)}
-        cmd=[sys.executable,"-B",str(ROOT/"bothub.py")]
-        proc=subprocess.Popen(cmd+["serve"],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-        try:
-            for _ in range(150):
-                try:
-                    with socket.create_connection(("127.0.0.1",port),timeout=.05):
-                        break
-                except OSError:
-                    time.sleep(.02)
-            result=subprocess.check_output(cmd+["status"],env=env,timeout=5)
-            self.assertEqual(set(json.loads(result)),set(core.PRODUCTS))
-        finally:
-            proc.terminate()
-            out,err=proc.communicate(timeout=6)
-            self.assertEqual(err,b"")
-            self.assertEqual(json.loads(out)["listening"],[["127.0.0.1",port]])
+        self.serve()
+        self.assertEqual(set(self.cli("status")), set(core.PRODUCTS))

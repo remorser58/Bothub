@@ -32,9 +32,14 @@ def free_ports():
 
 
 def synthetic_worker(agent, stop, poll):
-    """Reserve, receive and report as fast as a connected app could."""
+    """Reserve, receive and report as fast as a connected app could (long-poll when supported)."""
+    use_wait = True
     while not stop.is_set():
-        code, offer = core.remote(agent, "/work/reserve", {})
+        payload = {"wait": 5} if use_wait else {}
+        code, offer = core.remote(agent, "/work/reserve", payload, wait=5 if use_wait else 0)
+        if use_wait and code == 400 and (offer.get("error") or {}).get("code") == "invalid_arguments":
+            use_wait = False
+            continue
         if code != 200 or not offer.get("available"):
             stop.wait(poll)
             continue
@@ -44,10 +49,14 @@ def synthetic_worker(agent, stop, poll):
 
 
 def measure(sibling, jobs, poll):
+    name = sibling.name.lower()
+    model = "pickle" if "pickle" in name or "picklimation" in name else "keyring" if "keyring" in name or "keyrimation" in name else "duet" if "duet" in name else "muse"
+    env_prefix = {"muse": "MUSEMATION", "duet": "DUETOMATION", "pickle": "PICKLIMATION", "keyring": "KEYRIMATION"}[model]
+    prod = {"muse": "musemation", "duet": "duetomation", "pickle": "picklimation", "keyring": "keyrimation"}[model]
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         state = root / "state"
-        env = {"HOME": str(root), "MUSEMATION_HOME": str(state), "LC_ALL": "C.UTF-8"}
+        env = {"HOME": str(root), f"{env_prefix}_HOME": str(state), "LC_ALL": "C.UTF-8"}
         cmd = [sys.executable, "-B", "-E", "-s", str(sibling / "server.py")]
         subprocess.run(cmd + ["init"], cwd=root, env=env, check=True, capture_output=True, timeout=10)
         owner_port, worker_port = free_ports()
@@ -57,22 +66,23 @@ def measure(sibling, jobs, poll):
         stop = threading.Event()
         try:
             if not select.select([proc.stdout], [], [], 10)[0]:
-                raise SystemExit("Musemation did not start within ten seconds")
+                raise SystemExit(f"{sibling.name} did not start within ten seconds")
             proc.stdout.readline()
             owner = {"port": owner_port, "enabled": True, "key_file": str(state / "owner.key")}
-            agent = {"port": worker_port, "key_file": str(state / "musemation.key")}
-            hub = core.Hub(root / "hub.sqlite3", core.Routes({"muse": owner}), cap=10000, create=True)
-            for target, extra in ((hub.run, ("muse",)), (synthetic_worker, (agent, stop, poll))):
+            agent = {"port": worker_port, "key_file": str(state / f"{prod}.key")}
+            hub = core.Hub(root / "hub.sqlite3", core.Routes({model: owner}), cap=10000, create=True)
+            for target, extra in ((hub.run, (model,)), (synthetic_worker, (agent, stop, poll))):
                 threading.Thread(target=target, args=extra, daemon=True).start()
             samples = []
             started = time.perf_counter()
-            for number in range(jobs):
-                begin = time.perf_counter()
-                job, _ = hub.submit("owner", f"bench-{number}", {"model": "muse", "prompt": "synthetic"})
-                done = hub.get("owner", job["id"], 30)
-                if done["state"] != "completed" or done.get("output") != "ok":
-                    raise SystemExit("Unexpected job state: " + done["state"])
-                samples.append(time.perf_counter() - begin)
+            with hub.session():
+                for number in range(jobs):
+                    begin = time.perf_counter()
+                    job, _ = hub.submit("owner", f"bench-{number}", {"model": model, "prompt": "synthetic"})
+                    done = hub.get("owner", job["id"], 30)
+                    if done["state"] != "completed" or done.get("output") != "ok":
+                        raise SystemExit("Unexpected job state: " + done["state"])
+                    samples.append(time.perf_counter() - begin)
             total = time.perf_counter() - started
         finally:
             stop.set()

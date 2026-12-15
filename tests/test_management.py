@@ -170,6 +170,34 @@ class Management(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), before)
         self.assertEqual(self.cli("peers", "add", "newcomer")["peers"], ["newcomer"])
 
+    def test_connect_reuses_room_and_credentials_without_granting_delegation(self):
+        first = self.cli("peers", "connect", "Cataly", "SuperAgent", "dots", "custom-bot")
+        self.assertTrue(first["changed"])
+        hub, keys, _ = bothub.load(self.home)
+        self.assertEqual(hub.edges, set())
+        self.assertEqual(set(first["clients"]), {"cataly", "superagent", "dots", "custom-bot"})
+        for name, config in first["clients"].items():
+            expected = self.cli("--as-peer", name, "omp")
+            expected["mcpServers"]["bothub"]["args"].extend(["--room", first["thread"]])
+            self.assertEqual(config, expected)
+            self.assertNotIn(keys[name], json.dumps(first))
+            self.assertEqual(hub.read(name, first["thread"])["thread"]["members"], sorted(first["clients"]))
+        again = self.cli("peers", "connect", *reversed(first["clients"]))
+        self.assertEqual(again, {**first, "changed": False})
+        self.assertEqual(bothub.load(self.home)[1], keys)
+        self.refused("invalid_members", "peers", "connect", "Cataly", "cataly")
+        self.refused("invalid_peer", "peers", "connect", "owner", "fresh")
+        self.refused("owner_only", "--as-peer", "cataly", "peers", "connect", "other")
+
+    def test_batch_registration_failure_keeps_retired_key_and_rolls_back_new_keys(self):
+        self.cli("peers", "add", "retired")
+        self.cli("peers", "remove", "retired")
+        reserved = self.home / "peer-retired.key"
+        before = reserved.read_bytes()
+        self.refused("peer_identity_used", "peers", "connect", "fresh", "retired")
+        self.assertFalse((self.home / "peer-fresh.key").exists())
+        self.assertEqual(reserved.read_bytes(), before)
+
     def test_peer_key_stays_private_and_grants_are_directional(self) -> None:
         first = self.cli("peers", "add", "catalog")
         path = self.home / "peer-catalog.key"

@@ -43,5 +43,67 @@
       "worker.py": "e4e53eb20dd05e2bbe3ef79680d29fda43465558738a7728115560bf84fd1a2a",
       "workspace.py": "97791f5d0dfa1c91c1083202c7861d38cccb2387c226c48e00530f5eb92f385d"
     }
+  },
+  "pickle": {
+    "repo": "Picklimation",
+    "commit": "7fb0c6c7dc81f2a81108142ff15c0656dc761967",
+    "files": {
+      "api_product.py": "7b239e9555c22ce29c76de30e1e8b5abfaa22b395da7269bd3ece7a488d9123d",
+      "browser_bridge.py": "ce33fd75d261f61f51d5abcc4fc73bc3ba4b3b9f693289e2d8d8896e5bc500b3",
+      "browser_queue.py": "56ca8bb4880452a03ed4b40953cd972ddea9ef5552cb04de44c6cb40dacc51a3",
+      "chat.py": "de196af847551126bc8d8bd54d90737fe8353f9a04fae04d6f60c2ee73e93f4b",
+      "client.py": "95699223405307d005b178ae5308109157539f7d08d5f48422f28f9acb5a114a",
+      "config.py": "b8886450594fbcc6a624e3f128f7cbdc171039664154708bdef142b411dd2bc9",
+      "connect.py": "560ba31d883f5ed3b2f3bf42b75db3489f09dd7a1143ae8ce5bbd538be20b880",
+      "device_bridge.py": "5687210760e0abe3fea1929878f2efe79eab1065f1bd1e8fbb3651a28fa4b9e8",
+      "device_queue.py": "a5f1fd1b2aa73442c3c9b6f7d69c3be502cf3136a608ad675fd7212ab3a33221",
+      "ledger.py": "622d35d3f6502b88ae34db0fb10349e20b163846da439ada121a63e22730ba13",
+      "local_mcp.py": "cf3545ab4203ffddcac174ac121c10dfaacded591e76f7be2c05f4097f9d1174",
+      "omp_profile.py": "c5a7e8659a2224cc6429c98cc40ca6e962ad050be4a84d9a25e784110c71576d",
+      "pickle2api.py": "429cb0e65a515d48631819d2fdd0f088adf61112df70134f6da3c59d04dc0405",
+      "responses_api.py": "d805db57260461aefb27961ee080a26a22dff584f367e88feb52bb2931dd1cf8",
+      "server.py": "dc32123de6505dc2c0e2833cea4e2d02d5dd418694afd172ca86825c13d85292",
+      "tools/build_release.py": "1509c82c98b9de0f3e9837ab6a99c02f280b5194d65848eb467e45af1852ff1e",
+      "worker.py": "a2d1bcd53006f9b2f8bb99029ae760db5c32bb777722eecd93b1dc06f38b5be5",
+      "workspace.py": "97791f5d0dfa1c91c1083202c7861d38cccb2387c226c48e00530f5eb92f385d"
+    }
+  },
+  "keyring": {
+    "repo": "Keyrimation",
+    "commit": "b00a55045de97f38c640cce7b29a86e00a9c7c09",
+    "files": {
+      "api_product.py": "73a3f4a3eccd4e7e416ae546c686f92a707510d49cd315c064532f043641bf40",
+      "browser_bridge.py": "15af6b24b27651032615e18372b89a4a278ba70ce3eaadf3f1e0ab5448937324",
+      "browser_queue.py": "56ca8bb4880452a03ed4b40953cd972ddea9ef5552cb04de44c6cb40dacc51a3",
+      "chat.py": "de196af847551126bc8d8bd54d90737fe8353f9a04fae04d6f60c2ee73e93f4b",
+      "client.py": "d9a0f41411c668aa531db2732aaeac289d31719f76b7cc304089e84e3c28e89e",
+      "config.py": "da60c38b5d360f6ebfffeaa33a797c28935f82eef2fe045604e8b52599eb91a4",
+      "connect.py": "9e145191e8dd94c70352a4d9c9ffc2d88860830ab9432a05d12f301d10628855",
+      "device_bridge.py": "1b1a1d0e55de40007e9c76fdc7a20a4d8e2c7667dccbcfd28c6534e77e813a20",
+      "device_queue.py": "7bb4c54485cb98e4a6ef33c205c7de96d93fff9e1a72ee892237cd32af5ebd2a",
+      "keyring2api.py": "70fd0b5423ea0880694a8b13f8fff269b9504d7c4fa73f8df7e3e53037e81296",
+      "ledger.py": "9b87e6e22478077108f5673ea24619131eb39a61297a400ed4f7d1f35b768472",
+      "local_mcp.py": "03d072173a6ea5cb41598e1db47c551db38159c2ec70cbe8271471a16c37fa69",
+      "omp_profile.py": "2e1a146aadb3d418f6ce8ae9d3c05c89c5cfa541251950e1e099a3752ae3a9cf",
+      "responses_api.py": "9c91b966963b353f1927ff7599dff083ec931e5e20ae7a55fde3b13ad0df8395",
+      "server.py": "89efb5ed2f06f669a5910b4c58c739d59f0cc83704174606286c32dc5143ec46",
+      "tools/build_release.py": "1509c82c98b9de0f3e9837ab6a99c02f280b5194d65848eb467e45af1852ff1e",
+      "worker.py": "a2d1bcd53006f9b2f8bb99029ae760db5c32bb777722eecd93b1dc06f38b5be5",
+      "workspace.py": "97791f5d0dfa1c91c1083202c7861d38cccb2387c226c48e00530f5eb92f385d"
+    }
+  },
+  "dots": {
+    "repo": "dotomation",
+    "commit": "606035e61ea024f800f60ba42fb687f172a17e3e",
+    "files": {
+      "tools/dots.py": "5908414387cff0ccd7f6a512ee6f19f59d055614c0b41d9b81e3edeff5b154cf",
+      "tools/dots_monitor.py": "899d8c8e2a3494c49089968265ca99d1a00bf167f8c4832457981a3b6af2395a",
+      "tools/dots_pilot.py": "7c6c96d053a9cfefde490483e7e9dc63db173b094ab0f4b07747183ffa5babad",
+      "tools/subdots.py": "95f1cb776d188e0934cf4c52f7daf62d8523b8a3d64fdd00ec19f03560404ee4",
+      "tools/test_dots.py": "3b03ec54797ca6b79e11a1c725e45017fc7fe88f676a94aa6e1d3dbb472ee2cf",
+      "tools/test_dots_monitor.py": "ebbe259f074326577b669e1ac13f58538b269f4492f6a158947b261db096ab13",
+      "tools/test_dots_pilot.py": "ea0d3da336b2730153f3113afe8af311a80297e8914616b38efc8c34caeddca8",
+      "tools/test_subdots.py": "6340cfea294691f604f0343ec3e3ac961153152082e541fdbe1035211dad8a34"
+    }
   }
 }
