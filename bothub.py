@@ -373,8 +373,10 @@ def main():
     cmds=ap.add_subparsers(dest="cmd",required=True)
     init_cmd=cmds.add_parser("init",help="Initialize Bot Hub (add --all to configure providers, Mnemopi, and automation defaults).")
     init_cmd.add_argument("--all",action="store_true")
-    for c in ("status","omp","doctor"):
+    for c in ("status","omp"):
         cmds.add_parser(c)
+    doctor_cmd = cmds.add_parser("doctor", help="설정 및 공급자 연결 상태 확인")
+    doctor_cmd.add_argument("--only", choices=SINGLES, help="connect로 임시 실행 중인 제품도 설정 변경 없이 확인")
     up_cmd=cmds.add_parser("up",help="Unified product supervisor: Hub HTTP/Portal/MCP + managed siblings + bridges + subdots.")
     up_cmd.add_argument("--public-host",type=str.lower)
     up_cmd.add_argument("--no-keyless-chat",dest="keyless_chat",action="store_false")
@@ -584,7 +586,7 @@ def main():
         import bothub_product
         return bothub_product.render_service(home,args["target"],out=args.get("out"))
     if cmd=="doctor":
-        return doctor(home)
+        return doctor(home, targets=(args["only"],) if args["only"] else None)
     if cmd=="serve":
         return start(home,args["public_host"],keyless=args["keyless_chat"])
     if cmd=="mcp":

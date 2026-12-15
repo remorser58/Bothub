@@ -48,6 +48,30 @@ def arguments(commands):
     test.add_argument("--wait",type=int,default=90)
 
 
+_ACTION = {
+    "connector_requires_worker": "선택한 계정의 커넥터에서 reserve를 호출한 뒤 다시 확인하세요.",
+    "device_app_not_installed": "앱을 설치하거나 해당 제품의 setup --app-path로 앱 경로를 지정하세요.",
+    "device_app_not_running": "대상 앱을 전면에 열고 대화 화면을 선택하세요.",
+    "device_composer_unavailable": "대화 입력창을 열고 작성하던 내용을 확인하세요.",
+    "adb_unicode_input_required": "대상 Android 기기에서 ADB Keyboard를 선택하거나 DroidPod를 사용하세요.",
+    "adb_unavailable": "adb devices에서 선택한 기기의 연결과 USB 디버깅 승인을 확인하세요.",
+    "browser_composer_unavailable": "공식 소개 페이지에는 입력창이 없습니다. 호환 대화 주소를 지정하거나 기기 모드를 사용하세요.",
+    "browser_draft_present": "브라우저 대화 입력창에 남은 초안을 먼저 확인하세요.",
+    "keyring_jelly_required": "키링 앱에서 무료 한도와 젤리 사용 안내를 확인하세요.",
+    "action_approval_required": "앱에 표시된 승인 요청을 직접 확인하세요.",
+    "uncertain": "재전송하지 말고 기존 대화와 작업 기록을 확인한 뒤 보류를 해제하세요.",
+    "login_required": "대상 앱에서 로그인 상태를 확인하세요.",
+    "quota_exhausted": "계정의 사용 한도를 확인하세요.",
+    "manual": "수동 일시 정지 상태입니다. 해당 계정의 보류 사유를 확인하세요.",
+    "account_dispatch_cap": "이 계정의 5시간 배정 한도를 확인하세요.",
+    "local_dispatch_cap": "이 제품의 5시간 배정 한도를 확인하세요.",
+    "device_starting": "기기의 첫 화면 확인이 끝난 뒤 다시 조회하세요.",
+    "browser_starting": "브라우저 연결이 끝난 뒤 다시 조회하세요.",
+    "unregistered": "해당 별칭이 제품의 작업자 계정에 등록되어 있는지 확인하세요.",
+    "unknown": "해당 제품의 status 명령으로 연결 상태를 확인하세요.",
+}
+
+
 def inspect_route(routes,name):
     """Only export a small set of typed fields. Never echo server text or secrets."""
     record={}
@@ -62,7 +86,10 @@ def inspect_route(routes,name):
     transport=record["transport"][model]
     kind=transport.partition(":")[0]
     status.update(owner_api=True,transport=kind,check="owner_api_only")
-    info=record.get("connection")
+    configured = set(routes.accounts(name) or record.get("worker_accounts", ()))
+    # Aggregate timestamps cannot prove activity on a subset of the provider's accounts.
+    scoped = name in DEVICE_MODELS and configured != set(record["worker_accounts"])
+    info = None if scoped else record.get("connection")
     if type(info) is dict and info.get("transport")==transport:
         latest=int(time.time())  # a worker is seen by now, and its reply no later than the worker
         for key,check in (("worker_seen_at","worker_seen"),("reply_seen_at","reply_seen")):
@@ -78,8 +105,22 @@ def inspect_route(routes,name):
         status["keyring_jelly_policy"] = record["keyring_jelly_policy"]
     if "availability" in record:
         idle, busy = record["availability"]
-        configured = set(routes.accounts(name) or record["worker_accounts"])
         status["provider_ready"] = bool(configured & idle)
+        if name in DEVICE_MODELS:
+            reasons = record["account_state"]
+            states = {}
+            for alias in sorted(configured):
+                reason = reasons.get(alias, "unregistered")
+                if alias in idle:
+                    states[alias] = {"state": "ready"}
+                elif alias in busy:
+                    states[alias] = {"state": "busy"}
+                else:
+                    code = reason if isinstance(reason, str) and reason in _ACTION else "unknown"
+                    states[alias] = {"state": "blocked", "code": code, "action": _ACTION[code]}
+            status["provider_accounts"] = states
+            if scoped and status["provider_ready"]:
+                status["check"] = "worker_seen" if kind == "connector" else "device_ready"
         if configured.isdisjoint(idle | busy):
             status["error"] = "accounts_unavailable"
     if "error" not in status:
@@ -370,8 +411,9 @@ def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
             elif status.get("error"):
                 message = f"작업자 준비 안 됨 ({status['error']})"
             print(f"{name}  로컬 API 확인  ·  {message}", flush=True)
-        print("3/3  Bot Hub 시작  ·  종료 Ctrl+C  ·  연결 확인은 다른 터미널에서 python3 bothub.py doctor",
-              flush=True)
+        print("3/3  Bot Hub 시작  ·  종료 Ctrl+C", flush=True)
+        for name in names:
+            print(f"{name} 연결 확인  python3 -B bothub.py doctor --only {name}", flush=True)
         if options.get("muse_host"):
             print("Muse에 등록할 서비스  https://"+options["muse_host"].lower())
             print("커넥터 등록 후 Muse에 요청할 문구")

@@ -158,6 +158,7 @@ python3 -B bothub.py connect --only keyring
 ```
 
 - 명시적으로 선택한 연결은 이번 실행에 적용됩니다. 이후에도 사용하려면 `config.json`에서 해당 모델의 `enabled`를 `true`로 설정하세요. `connect`는 저장된 작업 폴더 권한을 사용하지 않습니다.
+- 임시 실행 중에는 다른 터미널에서 `python3 -B bothub.py doctor --only pickle` 또는 `python3 -B bothub.py doctor --only keyring`을 실행하세요. `provider_accounts`는 선택한 계정별 준비 상태와 문제를 해결할 방법을 보여 줍니다. `doctor`만 실행하면 저장된 설정을 기준으로 조회합니다.
 - 커넥터 모드에서 모델을 직접 지정하면 작업자가 접속하기 전에도 큐에 등록할 수 있습니다. 자동 선택은 최근 60초 안에 접속한 활성 계정을 확인합니다.
 - 로컬 Android 전송은 대상 기기에 ADB Keyboard가 필요합니다. 웹 연결은 실험 기능입니다. 공식 홈페이지는 채팅 입력창이 없는 앱 소개 페이지입니다.
 - 키링의 기본 정책은 `free_quota_only`입니다. 전송 전에 정책이 바뀌면 요청을 중단합니다. 실제 차감 내역은 키링 앱에서 확인하세요.

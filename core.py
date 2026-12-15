@@ -933,7 +933,7 @@ class Routes:
                     and api.get("browser_accounts") == self.registered(cap), "wrong_provider", 503)
         return cap
 
-    def _availability(self, name, kind, cap):
+    def _availability(self, name, kind, cap, *, record=None):
         code, info = remote(self.settings[name], "/v1/readiness")
         members = set(self.registered(cap))
         require(code in (200, 503) and info.get("ready") is (code == 200)
@@ -947,6 +947,9 @@ class Routes:
             require(isinstance(ready, list) and bool(ready) == (code == 200) and all(isinstance(a, str) for a in ready)
                     and len(ready) == len(set(ready)) and set(ready) <= members,
                     "preflight_unavailable", 503)
+            if record is not None:
+                reason = info.get("code") if code == 503 else "connector_requires_worker"
+                record["account_state"] = {a: "ready" if a in ready else reason for a in members}
             return set(ready), set()
         browser = kind == "browser"
         profiles = info.get("browser_accounts" if browser else "device_accounts")
@@ -964,6 +967,8 @@ class Routes:
                 idle.add(alias)
             elif state.get("ready") is False and state.get("code") in (BROWSER_LATER if browser else DEVICE_LATER):
                 busy.add(alias)
+        if record is not None and name in DEVICE_MODELS:
+            record["account_state"] = {a: state.get("code") for a, state in profiles.items()}
         return idle, busy
 
     def precheck(self, name, ws, *, account=None, record=None, require_ready=False):
@@ -1008,7 +1013,7 @@ class Routes:
                 require(account in self.registered(cap),"unknown_account",409)
             # Explicit connector jobs may queue before a worker connects. Auto must see a live worker.
             if ":" in transport or (require_ready and name in DEVICE_MODELS):
-                idle,busy = self._availability(name, transport.partition(":")[0], cap)
+                idle,busy = self._availability(name, transport.partition(":")[0], cap, record=record)
                 if record is not None:
                     record["availability"] = idle,busy
                 require((idle or busy) and (account is None or account in idle or account in busy),

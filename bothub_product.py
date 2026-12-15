@@ -79,7 +79,7 @@ def plan_managed_siblings(home: Path, discovered: dict[str, str], *, routes: Rou
             mode = "server"
         if already_up:
             state = inspection.get("error") or inspection["state"]
-            hint = "python3 -B bothub.py doctor"
+            hint = f"python3 -B bothub.py doctor --only {name}"
         elif argv:
             state = "stopped"
             hint = "python3 -B bothub.py up"
