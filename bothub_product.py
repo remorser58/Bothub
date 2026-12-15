@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -217,21 +218,38 @@ def up(
             pass
 
     stop = threading.Event()
+
+    def _wait_hub_ready(timeout: float = 15.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while not stop.is_set() and time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", owner_port), timeout=0.5):
+                    return True
+            except OSError:
+                stop.wait(0.1)
+        return False
+
+    def _run_bridge(name: str, mod_name: str) -> None:
+        if not _wait_hub_ready():
+            return
+        mod = __import__(mod_name)
+        try:
+            mod.execute(api, home, "run", interval=2, mirror_threads=True)
+        except Exception as exc:
+            print(json.dumps({"bridge": name, "event": "stopped", "error": getattr(exc, "code", exc.__class__.__name__)},
+                             ensure_ascii=False), file=sys.stderr, flush=True)
+
     if start_bridges and has_discord:
-        import discord_bridge
         threading.Thread(
-            target=discord_bridge.execute,
-            args=(api, home, "run"),
-            kwargs={"interval": 2, "mirror_threads": True, "gateway": True},
+            target=_run_bridge,
+            args=("discord", "discord_bridge"),
             daemon=True,
             name="bothub-up-discord",
         ).start()
     if start_bridges and has_slack:
-        import slack_bridge
         threading.Thread(
-            target=slack_bridge.execute,
-            args=(api, home, "run"),
-            kwargs={"interval": 2, "mirror_threads": True, "gateway": True},
+            target=_run_bridge,
+            args=("slack", "slack_bridge"),
             daemon=True,
             name="bothub-up-slack",
         ).start()
