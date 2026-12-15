@@ -370,9 +370,10 @@ def main():
     init_cmd.add_argument("--all",action="store_true")
     for c in ("status","omp","doctor"):
         cmds.add_parser(c)
-    up_cmd=cmds.add_parser("up",help="Unified product supervisor: Hub HTTP/Portal/MCP + bridges + subdots.")
+    up_cmd=cmds.add_parser("up",help="Unified product supervisor: Hub HTTP/Portal/MCP + managed siblings + bridges + subdots.")
     up_cmd.add_argument("--public-host",type=str.lower)
     up_cmd.add_argument("--no-keyless-chat",dest="keyless_chat",action="store_false")
+    up_cmd.add_argument("--no-siblings",dest="start_siblings",action="store_false")
     up_cmd.add_argument("--no-bridges",dest="start_bridges",action="store_false")
     up_cmd.add_argument("--no-subdots",dest="start_subdots",action="store_false")
     up_cmd.add_argument("--check",action="store_true")

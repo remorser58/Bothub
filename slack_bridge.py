@@ -100,6 +100,10 @@ def parse(bot, msg, *, bound_threads=()):
         return "superkit", rest
     if cmd in ("memory", "기억", "메모리"):
         return "memory_cmd", rest
+    if cmd in ("discuss", "토론", "협업"):
+        return "discuss", rest
+    if cmd in ("round", "계속"):
+        return "round", rest
     if cmd == "thread" and rest:
         sub = rest.split(maxsplit=1)[0].lower()
         if sub in ("done", "working", "bind", "open"):
@@ -623,6 +627,17 @@ class Bridge:
                     with suppress(Exception):
                         self.http.add_reaction(self.channel, target_ts, "white_check_mark" if sub == "done" else "hammer_and_wrench")
                 return self.reply(row, f"스레드 `{target_ts}` 상태를 `{sub}` 으로 표시했습니다.") or True
+            if sub == "open":
+                parts_o = arg.split(maxsplit=1)
+                if len(parts_o) != 2:
+                    return self.reply(row, "사용법: `@Bot thread open <멤버1,멤버2> <제목>` (예: `@Bot thread open muse,duet 아키텍처 점검`)") or True
+                members = [NAMES.get(m.strip().lower(), m.strip().lower()) for m in parts_o[0].split(",") if m.strip()]
+                try:
+                    opened = self.call("hub_thread_open", {"title": parts_o[1][:120], "members": members})
+                except Problem as exc:
+                    return self.reply(row, SAFE_ERRORS.get(exc.code, HINTS.get(exc.code, exc.code))) or True
+                tid = opened["id"]
+                return self.reply(row, f"공유 스레드 `{tid}` 를 열었습니다 (멤버: {', '.join(opened['members'])}).\n후속 진행: `@Bot round {tid[:8]} <질문>` 또는 `@Bot steer {tid} <지침>`") or True
             if sub == "bind":
                 parts_b = arg.split()
                 if len(parts_b) == 2 and ident(parts_b[0]) and UUID.fullmatch(parts_b[1]):
@@ -630,7 +645,59 @@ class Bridge:
                     bm[parts_b[0]] = parts_b[1]
                     self._set_bound_map(bm)
                     return self.reply(row, f"Slack 스레드 `{parts_b[0]}`을 허브 스레드 `{parts_b[1][:8]}`에 바인딩했습니다.") or True
-            return self.reply(row, "사용법: `@Bot thread done|working [thread_ts]` 또는 `@Bot thread bind <thread_ts> <hub_thread_uuid>`") or True
+            return self.reply(row, "사용법: `@Bot thread open <멤버,멤버> <제목>` · `@Bot thread done|working [thread_ts]` · `@Bot thread bind <thread_ts> <hub_thread_uuid>`") or True
+        if model in ("discuss", "round"):
+            parts_d = prompt.split(maxsplit=1)
+            if len(parts_d) != 2:
+                hint = ("사용법: `@Bot discuss <멤버1,멤버2> <주제>` (예: `@Bot discuss muse,duet 설계 비교`)"
+                        if model == "discuss" else "사용법: `@Bot round <스레드UUID_또는_앞8자> <추가 질문>`")
+                return self.reply(row, hint) or True
+            if model == "discuss":
+                members = [NAMES.get(m.strip().lower(), m.strip().lower()) for m in parts_d[0].split(",") if m.strip()]
+                topic = parts_d[1].strip()
+                try:
+                    opened = self.call("hub_thread_open", {"title": topic[:120], "members": members})
+                except Problem as exc:
+                    return self.reply(row, SAFE_ERRORS.get(exc.code, HINTS.get(exc.code, exc.code))) or True
+                tid = opened["id"]
+                members = list(opened["members"])
+            else:
+                listed = self.call("hub_thread_read", {}).get("threads", [])
+                matched = next((t for t in listed if t["id"].startswith(parts_d[0])), None)
+                if not matched:
+                    return self.reply(row, SAFE_ERRORS["thread_not_found"]) or True
+                tid = matched["id"]
+                members = list(matched["members"])
+                topic = parts_d[1].strip()
+            try:
+                self.call("hub_thread_post", {"thread": tid, "text": topic, "key": f"{self.key(row['mid'])}.topic"})
+            except Problem as exc:
+                return self.reply(row, SAFE_ERRORS.get(exc.code, HINTS.get(exc.code, exc.code))) or True
+            turns = [f"[공유 스레드 토론 `{tid[:8]}` · 멤버: {', '.join(members)}]"]
+            for idx, m in enumerate(members[:6], 1):
+                try:
+                    job = self.call("hub_delegate", {
+                        "key": f"{self.key(row['mid'])}.r{idx}",
+                        "model": m,
+                        "prompt": f"공유 스레드({tid[:8]})의 기존 대화를 보고 아래 주제에 대해 의견을 답하세요:\n{topic}",
+                        "role": "worker",
+                        "workspace": "none",
+                        "thread": tid,
+                        "share": True,
+                        "ttl_seconds": 600,
+                    })
+                    for _ in range(2):
+                        if job.get("state") in FINAL:
+                            break
+                        job = self.call("hub_result", {"id": job["id"], "wait": 25})
+                    if job.get("state") == "completed":
+                        turns.append(f"\n*[{m}]*\n{str(job.get('output') or '').strip()[:1500]}")
+                    else:
+                        turns.append(f"\n*[{m}]* 상태: `{job.get('state')}` (job `{job['id'][:8]}`)")
+                except Problem as exc:
+                    turns.append(f"\n*[{m}]* 생략: {SAFE_ERRORS.get(exc.code, HINTS.get(exc.code, exc.code))}")
+            turns.append(f"\n계속 진행: `@Bot round {tid[:8]} <추가 질문>` · 개입: `@Bot steer {tid} <지침>`")
+            return self.reply(row, "\n".join(turns)) or True
         if model == "memory_cmd":
             tokens = prompt.split(maxsplit=1)
             act = tokens[0].lower() if tokens else "recall"

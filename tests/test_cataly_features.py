@@ -211,7 +211,8 @@ class PortalHttpAndBridgesTests(Loopback):
 
     def setUp(self):
         self.start_hub(self._R(), set(), ())
-        threading.Thread(target=self.hub.run, args=("muse",), daemon=True).start()
+        for m in ("muse", "dots"):
+            threading.Thread(target=self.hub.run, args=(m,), daemon=True).start()
         def stop_worker():
             self.hub.stop.set()
             for ev in self.hub.wake.values():
@@ -353,3 +354,20 @@ class PortalHttpAndBridgesTests(Loopback):
         self.assertTrue(http.edits)
         # @Bot thread done prefixed title with ✅
         self.assertTrue(any(f.get("name", "").startswith("✅ ") for _, f in http.ch_mods))
+
+        # @Bot discuss muse,dots opens a shared thread and chains both bots in order
+        http.rows.append({
+            "id": str(base_id + 400), "author": {"id": dc_bot.owner_id}, "guild_id": dc_bot.guild_id,
+            "channel_id": dc_bot.channel_id, "mentions": [{"id": dc_bot.bot_id}], "type": 0,
+            "content": f"<@{dc_bot.bot_id}> discuss muse,dots 아키텍처 장단점 비교",
+        })
+        bridge.scan()
+        for _ in range(6):
+            bridge.process()
+        discuss_replies = [m["content"] for m in http.msgs.values() if "공유 스레드 토론" in m["content"]]
+        self.assertTrue(discuss_replies)
+        self.assertIn("**[muse]**", discuss_replies[-1])
+        self.assertIn("**[dots]**", discuss_replies[-1])
+        # Verify both bots actually posted into the shared Hub thread (so dots received muse's post!)
+        threads = self.http("/v1/threads")["threads"]
+        self.assertTrue(any(set(t["members"]) == {"muse", "dots"} and t["posts"] >= 3 for t in threads))

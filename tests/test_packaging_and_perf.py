@@ -88,3 +88,42 @@ class PackagingAndPerfTests(unittest.TestCase):
         )
         metrics = json.loads(proc.stdout)
         self.assertLess(metrics["p50_ms"], 30.0)
+
+    def test_sibling_supervisor_spawns_monitors_and_shuts_down_cleanly(self):
+        import socket, threading, time
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        stub_dir = self.home / "stub_repo"
+        stub_dir.mkdir(parents=True)
+        srv_script = stub_dir / "stub_srv.py"
+        srv_script.write_text(
+            "import http.server, sys\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n"
+            "    def log_message(self, *a): pass\n"
+            "http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n",
+            encoding="utf-8",
+        )
+        stop = threading.Event()
+        plans = [{
+            "name": "muse",
+            "repo": str(stub_dir),
+            "state_dir": str(stub_dir),
+            "home_env": "MUSEMATION_HOME",
+            "port": port,
+            "mode": "server",
+            "already_listening": False,
+            "ready_to_spawn": True,
+            "argv": [sys.executable, "-B", str(srv_script), str(port)],
+        }]
+        sup = bothub_product.SiblingSupervisor(plans, stop)
+        sup.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not bothub_product._port_open(port):
+                time.sleep(0.05)
+            self.assertTrue(bothub_product._port_open(port))
+        finally:
+            sup.shutdown()
+        self.assertFalse(bothub_product._port_open(port))
