@@ -20,6 +20,11 @@
       "tools/build_release.py": "d4c7ea9890be73a66822e1fc4c7d2e5767db3cd89d34c4f7c4fce9293501a5a3",
       "worker.py": "e4e53eb20dd05e2bbe3ef79680d29fda43465558738a7728115560bf84fd1a2a",
       "workspace.py": "97791f5d0dfa1c91c1083202c7861d38cccb2387c226c48e00530f5eb92f385d"
+    },
+    "archive": {
+      "tag": "v1.6.0",
+      "file": "Muse2api-0.6.0.zip",
+      "sha256": "6cdda23f1cd07fa1d25e97f853ca2d48f4cf6a741060255cf94a4b336fea9fa7"
     }
   },
   "duet": {
@@ -42,11 +47,16 @@
       "tools/build_release.py": "d4c7ea9890be73a66822e1fc4c7d2e5767db3cd89d34c4f7c4fce9293501a5a3",
       "worker.py": "e4e53eb20dd05e2bbe3ef79680d29fda43465558738a7728115560bf84fd1a2a",
       "workspace.py": "97791f5d0dfa1c91c1083202c7861d38cccb2387c226c48e00530f5eb92f385d"
+    },
+    "archive": {
+      "tag": "v1.6.0",
+      "file": "Duet2api-0.6.0.zip",
+      "sha256": "719aea300f84accb9459bae1eb2f813320c4ce38b6ed43f5bec00771c63e3715"
     }
   },
   "pickle": {
     "repo": "Picklimation",
-    "commit": "40ea3b8c919a72f3b39bdb2df022c2f729831bb2",
+    "commit": "ddadc3c01326610e542a7b2a247166820a82e965",
     "files": {
       "api_product.py": "d5dd98753bc0ea012ce2270e77725d7a06c03786d3a71d9626a0451cd0961ecc",
       "browser_bridge.py": "f776202d05cd2397e4ad3bbf29ec34310535a7d90c6299a921c7b29c897ff34f",
@@ -75,7 +85,7 @@
   },
   "keyring": {
     "repo": "Keyrimation",
-    "commit": "f7604dc0a9e9f57dd5d4898dcd329e60d5343288",
+    "commit": "f6e0468dc29c4163339c00f0393c8ccbf95bd43f",
     "files": {
       "api_product.py": "cef93d63ff115c06a900f150955f1d559e107d8b49f8d5078851b992ca89deb8",
       "browser_bridge.py": "13454a442b594f245a963c1cbf3ead291f01fa4c0808832bf6ee01c17d79b526",

@@ -30,6 +30,12 @@ python3 -B bothub.py slack guide && python3 -B bothub.py slack setup
 
 Discord가 받는 권한은 소유자 한 명의 텍스트 요청으로 제한됩니다. Discord에서 작업 폴더 권한을 추가하거나 Claude 구독 사용을 승인할 수 없습니다. 기본 설정에서 Duet 전달은 차단됩니다. Muse 커넥터 경로에서는 앱이 작업을 가져와야 답변이 생깁니다.
 
+## 설치 파일 선택
+
+[Bot Hub 릴리즈](https://github.com/remorser58/bothub/releases)에서 `bothub-stack-1.6.0.zip`을 받으면 허브와 핔동화·킬동화·뮺동화·듓동화가 함께 들어 있습니다. 압축을 풀고 `bothub` 폴더에서 실행하세요. 뮺동화와 듓동화는 허브와 전송 규격을 맞춘 전용 버전입니다. 기존 독립 CLI 폴더와 분리해서 설치하세요.
+
+허브 단독 ZIP에서는 필요한 공급자가 없을 때만 `connect --fetch`를 사용하세요. 핔동화·킬동화는 Git으로 받습니다. 뮺동화·듓동화는 GitHub CLI(`gh`)와 이 비공개 릴리즈의 읽기 권한이 필요합니다. 허브는 ZIP의 SHA-256과 실행 파일별 해시를 확인하며 기존 폴더를 덮어쓰지 않습니다.
+
 ## 피클과 키링 통합 ZIP으로 시작하기
 
 Python 3.10 이상이 필요합니다. 압축을 풀면 `bothub`, `Picklimation`, `Keyrimation` 폴더가 나란히 있어야 합니다. 세 폴더의 상위 폴더에서 실행하세요. 동봉한 두 제품에는 Git이나 추가 다운로드가 필요하지 않습니다.
@@ -225,6 +231,27 @@ python3 -B bothub.py omp
 
 발신자 API는 `POST /peer/hub_delegate`, `/peer/hub_result`, `/peer/hub_cancel`, `/peer/hub_status`, `/peer/hub_jobs`, `/peer/hub_thread_post`, `/peer/hub_thread_read`입니다. [OpenAPI 예시](peer.openapi.json)를 참고하세요. 다른 발신자의 요청 조회·취소, 자기 자신에게 보내기, 워크스페이스 권한 부여는 거부합니다. Duet을 대상으로 하는 요청은 허용 방향에 있어도 사용량 정책을 다시 확인합니다. 앱이 자동으로 깨어나거나 다른 에이전트에 연쇄 위임하는 기능은 제공하지 않습니다.
 
+### 카탈리와 SuperAgent를 리드로 연결하기
+
+Bot Hub 1.6부터 카탈리(Cataly)와 SuperAgent는 각자의 대화방에서 직접 작업을 맡기고 결과를 종합할 수 있습니다. 리드와 참여자가 질문과 결과를 모두 읽을 수 있으니 함께 공유할 대상만 지정하세요. 기존에 설정한 다른 위임 권한은 유지됩니다.
+
+1. 허브를 중지하고 Bot Hub 폴더에서 필요한 리드만 설정하세요. 새 설치에서는 먼저 `python3 -B bothub.py init`을 실행하세요. 예시는 핔동화와 킬동화를 사용합니다.
+
+```sh
+python3 -B bothub.py peers lead cataly pickle keyring
+python3 -B bothub.py peers lead superagent pickle keyring
+python3 -B bothub.py peers list
+```
+
+2. 각 명령이 출력하는 `extension` 경로를 **해당 리드의 OMP 환경에만** 연결하세요. 두 리드 모두 신뢰하는 같은 컴퓨터에서 실행해야 합니다. 설정 파일에는 키가 들어가지 않으며 로컬 Python이 해당 봇의 키만 읽습니다.
+   - [Cataly](https://github.com/vntrevx/Cataly/blob/main/docs/config.md)는 Cataly가 설치한 `cataly.ts`와 같은 OMP 확장 폴더에 파일을 연결합니다. 기본 설정 예시는 `ln -s "$HOME/.bothub/bothub-cataly.mjs" "$HOME/.omp/agent/extensions/bothub-cataly.js"`입니다. 기존 파일을 덮어쓰지 마세요. 현재 Cataly는 리드 세션에 `omp-overlay.yml`을 지정합니다. 하위 작업용 설정은 선택하지 마세요.
+   - [SuperAgent](https://github.com/vntrevx/omp-superagent/blob/main/config.example.json)는 `config.local.json`의 기존 `command` 배열 끝에 출력의 `omp_extension_args` 두 항목을 추가하세요. 기존 Bun과 OMP 경로는 유지하세요. `head`에서만 리드 도구를 사용할 수 있습니다.
+3. 대상의 서버와 작업자를 연결하세요. 이 명령은 공급자나 과금을 켜지 않습니다. `python3 -B bothub.py doctor --only pickle` 등으로 확인하고 허브를 `python3 -B bothub.py serve`로 실행하세요. 리드 호스트를 다시 시작하세요.
+4. 리드에게 `bothub_status`로 연결을 확인하도록 요청하세요. 실제 요청은 사용량을 소비할 수 있습니다. `bothub_delegate`에 지정한 대상 하나와 `prompt`, 요청마다 고유한 `key`를 전달합니다. 예를 들어 `{"model":"pickle","prompt":"일정의 누락 항목을 찾아 줘","key":"plan-01"}`을 사용합니다. 여러 대상에 보내려면 키를 다르게 지정하세요. 이전 대화도 전달하려는 경우에만 `share=true`를 사용하세요.
+5. `bothub_result`에 반환된 `id`와 `wait`(0~25초)를 전달하세요. 응답이 유실되면 `bothub_jobs`에서 원래 작업을 조회하세요. 새 키로 다시 보내지 마세요. `bothub_thread_read`로 진행 상황을 모아 리드가 최종 답변을 작성합니다. `bothub_thread_post`는 메모만 남기며 `bothub_cancel`은 원격 실행의 중단까지 보장하지 않습니다.
+
+`peers lead`는 내장 제품이나 이미 등록한 피어만 대상으로 받습니다. 이름·제목·구성원이 같으면 기존 방과 키를 재사용합니다. 대상을 바꾸거나 설치 폴더를 옮겼다면 다시 설정하고 호스트를 재시작하세요. 권한 회수는 허브를 멈추고 `python3 -B bothub.py peers unlink cataly pickle`처럼 발신자와 대상을 지정합니다. 확장 파일만 삭제해도 허브의 기존 허가는 남습니다.
+
 ### 외부 봇 등록하기
 
 [카탈리](https://github.com/vntrevx/Cataly)와 [SuperAgent](https://github.com/vntrevx/omp-superagent)는 각각 별도 봇입니다. 허브를 멈춘 상태에서 한 대화방에 참여시킬 봇의 ID만 나열하세요. 다음 예시는 내장 봇 네 개와 외부 봇 다섯 개를 연결합니다.
@@ -251,9 +278,9 @@ python3 -B bothub.py serve
 
 1. 위 명령으로 봇을 등록하고 봇별 MCP 설정을 적용합니다. 허브와 같은 컴퓨터에서 실행하는 신뢰할 수 있는 봇만 로컬 설정을 사용하세요.
 2. `peers connect` 출력의 `omp_extension_args`를 중첩 없이 기존 실행 인자 끝에 추가하세요. 기본 경로나 포트를 바꿨다면 봇 실행 환경에도 같은 `BOTHUB_HOME`과 `BOTHUB_PEER_PORT`를 지정하세요.
-   - 카탈리의 [관리형 설치](https://github.com/vntrevx/Cataly/blob/main/docs/releases.md)에서는 메인 세션을 시작하는 기존 명령을 확인하세요. 기본형은 `$HOME/.dori/bin/omp`, 격리형은 `$DORI_HOME/bin/omp-dori omp`입니다. 해당 명령의 `--dori-role dori` 뒤에 확장 인자를 붙입니다. 관리용 실행 파일을 PATH의 `omp`로 바꾸지 마세요. `DORI_AGENT_ARGV`를 새로 지정하면 기존 명령 전체가 교체되고 자동 업데이트가 보류됩니다.
+   - 현재 Cataly는 추가 실행 옵션에서 외부 확장을 허용하지 않습니다. 위의 리드 확장을 사용하세요. 아래 `inbox.mjs` 알림은 `--dori-role dori`를 제공하는 구형 카탈리 세션만 지원합니다.
    - SuperAgent는 `config.local.json`에서 `command` 배열의 기존 실행 파일과 인자를 유지하고 마지막에 확장 인자를 추가합니다.
-3. 허브를 시작한 뒤 봇을 다시 시작합니다. 카탈리의 `dori` 역할과 SuperAgent의 `head` 역할만 알림을 받습니다. 새 메모가 오면 보낸 봇, 방 ID, 메모 번호를 표시합니다. 메모 내용은 `hub_thread_read`로 읽고 `hub_thread_post`의 `reply_to`로 답합니다. 알림 자체는 모델 호출이나 메신저 채널로의 자동 게시를 유발하지 않습니다.
+3. 허브를 시작한 뒤 봇을 다시 시작합니다. 구형 카탈리의 `dori` 역할과 SuperAgent의 `head` 역할만 알림을 받습니다. 새 메모가 오면 보낸 봇, 방 ID, 메모 번호를 표시합니다. 메모 내용은 `hub_thread_read`로 읽고 `hub_thread_post`의 `reply_to`로 답합니다. 알림 자체는 모델 호출이나 메신저 채널로의 자동 게시를 유발하지 않습니다.
 
 다른 로컬 봇은 `python3 -B bothub.py --as-peer openbot inbox --follow`의 표준 출력에서 JSON 한 줄씩 읽을 수 있습니다. 마지막 처리 번호를 저장하고 재연결 시 `--after`로 넘기세요. 일반 CLI는 허브가 중단되면 다시 실행하세요. OMP 확장은 1~30초 간격으로 재연결하고 같은 프로세스에서 세션을 전환해도 마지막 알림 이후부터 이어 읽습니다. 프로세스를 새로 시작할 때는 현재 세션에 저장된 번호를 사용하므로 기록이 없는 새 세션에서는 이전 메모를 다시 알릴 수 있습니다.
 

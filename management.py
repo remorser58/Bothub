@@ -12,7 +12,8 @@ import sys
 import tempfile
 from types import ModuleType
 
-from core import ACTIVE, PRODUCTS, ROLES, SINGLES, THREADS, Hub, Problem, require, valid_peer, valid_text
+from core import ACTIVE, PRODUCTS, ROLES, SINGLES, Hub, Problem, require
+import peer_setup
 from providers import GatewayAuthError, _read_json, gemini_pool
 
 
@@ -36,6 +37,10 @@ def arguments(cmds: argparse._SubParsersAction) -> None:
     connect = actions.add_parser("connect", help="Register bots, create their shared room and print per-bot MCP settings.")
     connect.add_argument("members", nargs="+", type=str.lower, help="Bot IDs, e.g. horon cataly superagent openbot dots muse")
     connect.add_argument("--title", default="Bot Hub")
+    lead = actions.add_parser("lead", help="Set up one lead and grant delegation to explicit targets.")
+    lead.add_argument("lead", choices=peer_setup.HOSTS, type=str.lower)
+    lead.add_argument("targets", nargs="+", type=str.lower)
+    lead.add_argument("--title")
     actions.add_parser("add").add_argument("name")
     actions.add_parser("remove", help="Retire this name permanently and revoke its grants.").add_argument("name")
     for operation in ("link", "unlink"):
@@ -126,57 +131,6 @@ def _pool_change(hub: Hub, args: argparse.Namespace) -> bool:
     return True
 
 
-def _peer_change(hub: Hub, args: argparse.Namespace) -> bool:
-    data = hub.routes.settings
-    peers = data.get("peers", [])
-    edges = data["edges"]
-    if args.action in ("link", "unlink"):
-        require(args.source in PRODUCTS or args.source in peers, "invalid_peer_route")
-        require((args.target in PRODUCTS or args.target in peers) and args.source != args.target,
-                "invalid_peer_route")
-        edge = args.source + ">" + args.target
-        if (edge in edges) == (args.action == "link"):
-            return False
-        if args.action == "link":
-            edges.append(edge)
-        else:
-            data["edges"] = [e for e in edges if e != edge]
-        return True
-
-    if args.action == "remove":
-        name = args.name
-        require(valid_peer(name), "invalid_peer")
-        require(name in peers, "invalid_peer", 404)
-        require(not hub.jobs(name, active=True)["jobs"], "peer_busy", 409)
-        require(not any(j["model"] == name for j in hub.jobs("owner", active=True)["jobs"]), "peer_busy", 409)
-        peers.remove(name)
-        data["edges"] = [e for e in edges if not e.startswith(name + ">") and not e.endswith(">" + name)]
-        if isinstance(data.get("routing"), dict):
-            cleaned = {r: [t for t in lst if t != name] for r, lst in data["routing"].items()}
-            cleaned = {r: lst for r, lst in cleaned.items() if lst}
-            if cleaned:
-                data["routing"] = cleaned
-            else:
-                data.pop("routing", None)
-        # The unregistered key is no longer loaded. Keep it to reserve the identity.
-        return True
-    names = [args.name] if args.action == "add" else [n for n in args.members if n not in PRODUCTS]
-    require(names and all(map(valid_peer, names)), "invalid_peer")
-    new = [n for n in names if n not in peers]
-    if not new:
-        return False
-    require(len(peers) + len(new) <= 32, "invalid_peer")
-    reserved = set(new)
-    # A retired identity must stay reserved even if its key was removed.
-    with hub.tx(write=False) as db:
-        used = db.execute(f"SELECT 1 FROM jobs WHERE sender IN ({','.join('?'*len(new))}) "
-                          f"OR model IN ({','.join('?'*len(new))}) LIMIT 1", (*new, *new))
-        require(not used.fetchone() and all(reserved.isdisjoint(json.loads(row[0]))
-                                           for row in db.execute("SELECT members FROM threads")), "peer_identity_used", 409)
-    data["peers"] = peers + new
-    return True
-
-
 def _routing_change(hub: Hub, args: argparse.Namespace) -> bool:
     data = hub.routes.settings
     peers = set(data.get("peers", ()))
@@ -237,7 +191,7 @@ def _save(home: Path, data: dict, keys: list[Path]) -> None:
         Path(staged.name).unlink(missing_ok=True)
 
 
-def execute(api: ModuleType, home: Path, cmd: str, *, action: str, **options) -> dict:
+def execute(api: ModuleType, home: Path, cmd: str, *, action: str, **options) -> dict[str, bool | str | list | dict | tuple]:
     """The CLI checks owner access before entry. Serialize edits with the serving process."""
     args = argparse.Namespace(action=action, **options)
     with api.exclusive(home) if action != "list" else nullcontext():
@@ -249,23 +203,30 @@ def execute(api: ModuleType, home: Path, cmd: str, *, action: str, **options) ->
             changed = action != "list" and _routing_change(hub, args)
         else:
             require(cmd == "peers")
-            changed = action != "list" and _peer_change(hub, args)
-        if action == "connect":
-            members = sorted(set(args.members))
-            require(len(members) == len(args.members) and 1 <= len(members) <= len(PRODUCTS)+32, "invalid_members")
+            if action == "lead":
+                args.members = [args.lead, *args.targets]
+                if args.title is None:
+                    args.title = f"Bot Hub · {args.lead}"
+                peer_setup.validate_targets(args, hub, home)
+            changed = action != "list" and peer_setup.change(hub, args)
+            if action == "lead":
+                for target in args.targets:
+                    link = argparse.Namespace(action="link", source=args.lead, target=target)
+                    changed = peer_setup.change(hub, link) or changed
+        if action in ("connect", "lead"):
             api.ports()
-            title = valid_text(args.title, 720, "invalid_title").strip()
-            with hub.tx(write=False) as db:
-                room = db.execute("SELECT id FROM threads WHERE title=? AND members=? ORDER BY rowid LIMIT 1",
-                                  (title, json.dumps(members))).fetchone()
-                require(room or db.execute("SELECT count(*) FROM threads").fetchone()[0] < THREADS, "thread_limit", 429)
+            title, members, room = peer_setup.room_for(hub, args)
         if changed:
             api.validate_settings(data)
             _save(home, data, [api.credential_path(home, n) for n in data.get("peers", []) if n not in hub.peers])
-        if action == "connect":
+        if action in ("connect", "lead"):
             if changed:
                 hub, _, _ = api.load(home)
-            uid = room[0] if room else hub.open_thread("owner", title, members)["id"]
+            uid = room or hub.open_thread("owner", title, members)["id"]
+            if action == "lead":
+                client = api.omp_config(home, args.lead, uid)["mcpServers"]["bothub"]
+                result = peer_setup.export(home, peer_setup.Profile(args.lead, tuple(sorted(args.targets)), uid), client)
+                return {**result, "changed": changed or not room or result["changed"]}
             return {"changed": changed or not room, "thread": uid,
                     "omp_extension_args": ["-e", str(Path(__file__).resolve().with_name("inbox.mjs")),
                                            "--bothub-python", sys.executable],

@@ -14,6 +14,7 @@ import pwd
 import re
 import stat
 import subprocess
+import zipfile
 from tempfile import TemporaryDirectory
 
 from providers import unique_fields
@@ -83,11 +84,13 @@ def _pins(providers):
         for name in providers:
             pin = pins[name]
             files = pin["files"]
-            if (pin["repo"] != REPOS[name] or not re.fullmatch("[0-9a-f]{40}", pin["commit"])
-                    or not isinstance(files, dict) or "server.py" not in files
-                    or not all((re.fullmatch(r"[A-Za-z_]\w*\.py", f, re.ASCII)
-                                or f in ("browser_driver.mjs", "tools/build_release.py"))
-                               and re.fullmatch("[0-9a-f]{64}", h) for f, h in files.items())):
+            toolkit = name in TOOLKIT_REPOS
+            repo = TOOLKIT_REPOS[name] if toolkit else REPOS[name]
+            pattern = r"(?:tools/)?[A-Za-z_]\w*\.py" if toolkit else r"[A-Za-z_]\w*\.py|browser_driver\.mjs|tools/build_release\.py"
+            if (pin["repo"] != repo or not re.fullmatch("[0-9a-f]{40}", pin["commit"])
+                    or not isinstance(files, dict) or not files or (not toolkit and "server.py" not in files)
+                    or not all(re.fullmatch(pattern, f, re.ASCII) and re.fullmatch("[0-9a-f]{64}", h)
+                               for f, h in files.items())):
                 raise ValueError
         return pins
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
@@ -127,6 +130,28 @@ def _verify(root, pin):
         path = root / filename
         if not path.exists() or hashlib.sha256(_read(path)).hexdigest() != digest:
             raise SourceError(f"{root.name}/{filename} 불일치. {pin['commit']} 버전을 별도 폴더에 준비하세요.")
+
+
+def _from_release(stage: Path, pin: dict) -> None:
+    """Materialize a private Bot Hub distribution only after the entire ZIP matches its pin."""
+    spec = pin["archive"]
+    if not (isinstance(spec, dict) and all(isinstance(spec.get(k), str) for k in ("tag", "file", "sha256"))
+            and re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+", spec["tag"])
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9.-]+[.]zip", spec["file"])
+            and re.fullmatch(r"[0-9a-f]{64}", spec["sha256"])):
+        raise SourceError("Bot Hub의 pins.json에서 배포 파일 정보를 확인하세요.")
+    archive = stage / spec["file"]
+    try:
+        subprocess.run(["gh", "release", "download", spec["tag"], "--repo", "github.com/remorser58/bothub",
+                        "--pattern", archive.name, "--output", str(archive)], cwd=stage, check=True, timeout=90,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=0o077)
+        if hashlib.sha256(_read(archive)).hexdigest() != spec["sha256"]:
+            raise SourceError(f"{archive.name} SHA-256 불일치. 설치를 중단했습니다.")
+        with zipfile.ZipFile(archive) as bundle:
+            bundle.extractall(stage)
+        (stage / archive.stem).rename(stage / pin["repo"])
+    except (OSError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
+        raise SourceError(f"{archive.name} 설치 실패. gh와 Bot Hub 릴리즈 읽기 권한을 확인하거나 통합 ZIP을 사용하세요.") from exc
 
 
 def _clone(stage, pin):
@@ -183,7 +208,8 @@ def resolve_sources(parent: Path, providers: list[str], fetch: bool = False) -> 
             with TemporaryDirectory(prefix=".bothub-", dir=parent) as tmp:
                 stage = Path(tmp)
                 for name in missing:
-                    _clone(stage, pins[name])
+                    materialize = _from_release if "archive" in pins[name] else _clone
+                    materialize(stage, pins[name])
                     _verify(stage / REPOS[name], pins[name])
                 for name in missing:
                     if os.path.lexists(targets[name]):
@@ -194,22 +220,6 @@ def resolve_sources(parent: Path, providers: list[str], fetch: bool = False) -> 
         raise
     except (OSError, ValueError, TypeError, RuntimeError):
         raise SourceError("소스 폴더와 접근 권한을 확인하세요. 사본이 없으면 --fetch를 지정하세요.") from None
-
-
-def _toolkit_pins(toolkits):
-    try:
-        pins = json.loads(_read(PINS), object_pairs_hook=unique_fields)
-        for name in toolkits:
-            pin = pins[name]
-            files = pin["files"]
-            if (pin["repo"] != TOOLKIT_REPOS[name] or not re.fullmatch("[0-9a-f]{40}", pin["commit"])
-                    or not isinstance(files, dict) or not files
-                    or not all(re.fullmatch(r"(?:tools/)?[A-Za-z_]\w*\.py", f, re.ASCII)
-                               and re.fullmatch("[0-9a-f]{64}", h) for f, h in files.items())):
-                raise ValueError
-        return pins
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
-        raise SourceError("Bot Hub의 신뢰할 수 있는 버전에서 pins.json을 복구하세요.") from None
 
 
 def _verify_toolkit(root, pin):
@@ -243,7 +253,7 @@ def resolve_toolkit(parent: Path, name: str = "dots", fetch: bool = False) -> Pa
     if type(fetch) is not bool or not isinstance(name, str) or name not in TOOLKIT_REPOS:
         raise SourceError("지원하지 않는 툴킷입니다.")
     _alone.cache_clear()
-    pins = _toolkit_pins([name])
+    pins = _pins([name])
     try:
         parent = Path(parent).expanduser().absolute()
         if fetch:

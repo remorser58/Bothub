@@ -18,6 +18,7 @@ from protocol import VERSION  # noqa: E402
 INCLUDE_PATTERNS = (
     "*.py",
     "inbox.mjs",
+    "lead.mjs",
     "pins.json",
     "peer.openapi.json",
     "README.md",
