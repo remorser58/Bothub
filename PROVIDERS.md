@@ -147,6 +147,8 @@ Reverse MCP로 연결된 작업자도 같은 방식으로 응답합니다. 역�
 | Pickle | `8085` / `8086` | `~/.picklimation/owner.key` |
 | Keyring | `8093` / `8094` | `~/.keyrimation/owner.key` |
 
+처음에는 `python3 -B bothub.py up --check`로 설정을 확인하세요. `ready_scope=hub_configuration`은 허브 자체 설정의 상태입니다. 각 공급자의 `provider_state`와 `next_command`를 확인하세요. `setup_required`이면 기기 모드를 쓰려는 제품의 설정을 먼저 저장하거나, 커넥터용으로 안내된 준비 명령을 실행하세요.
+
 각 제품의 저장소에서 먼저 연결 대상을 설정합니다. 대기 중인 작업을 정리하고 제품 서버를 종료한 상태에서 Bot Hub 폴더로 이동합니다. 소스는 `pins.json`에 고정된 커밋과 일치해야 합니다.
 
 ```sh

@@ -53,9 +53,9 @@ def plan_managed_siblings(home: Path, discovered: dict[str, str], *, routes: Rou
         port = entry.get("port", default_port)
         require(type(port) is int and 0 < port <= 65535, "invalid_port")
         already_up = _port_open(port)
+        inspection = inspect_route(routes, name) if already_up else {}
         if already_up:
-            # A listener alone proves neither the product nor its owner credentials.
-            require(inspect_route(routes, name)["owner_api"], "wrong_provider", 503)
+            require(inspection["owner_api"], "wrong_provider", 503)
         repo_str = discovered.get(name)
         if not repo_str:
             continue
@@ -77,8 +77,20 @@ def plan_managed_siblings(home: Path, discovered: dict[str, str], *, routes: Rou
             argv = [sys.executable, "-B", str(repo / "server.py"), "serve",
                     "--port", str(port), "--worker-port", str(port + 1)]
             mode = "server"
+        if already_up:
+            state = inspection.get("error") or inspection["state"]
+            hint = "python3 -B bothub.py doctor"
+        elif argv:
+            state = "stopped"
+            hint = "python3 -B bothub.py up"
+        else:
+            state = "setup_required"
+            hint = f"python3 -B bothub.py connect --only {name} --prepare"
         plans.append({
             "name": name,
+            "provider_state": state,
+            "provider_ready": inspection.get("provider_ready") if already_up else False,
+            "next_command": hint,
             "repo": str(repo),
             "state_dir": str(state_dir),
             "home_env": home_env,
@@ -111,7 +123,8 @@ class SiblingSupervisor:
                                  ensure_ascii=False), file=sys.stderr, flush=True)
                 continue
             if not plan["ready_to_spawn"]:
-                print(json.dumps({"sibling": name, "event": "not_initialized", "state_dir": plan["state_dir"]},
+                print(json.dumps({"sibling": name, "event": "not_initialized", "state_dir": plan["state_dir"],
+                                  "next_command": plan.get("next_command")},
                                  ensure_ascii=False), file=sys.stderr, flush=True)
                 continue
             ready = Future()
@@ -419,6 +432,7 @@ def up(
     managed_siblings = plan_managed_siblings(home, discovered, routes=hub.routes) if start_siblings else []
     plan = {
         "ready": True,
+        "ready_scope": "hub_configuration",
         "home": str(home),
         "owner_url": f"http://127.0.0.1:{owner_port}",
         "peer_port": peer_port,
