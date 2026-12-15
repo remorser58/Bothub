@@ -116,6 +116,7 @@ class SiblingSupervisor:
 
     def start(self) -> None:
         started = []
+        deadline = time.monotonic() + 20.0
         for plan in self.plans:
             name = plan["name"]
             if plan["already_listening"]:
@@ -136,7 +137,7 @@ class SiblingSupervisor:
             # Pending jobs must not reach dispatch before their local owner APIs have started.
             try:
                 for ready in started:
-                    ready.result(timeout=20)
+                    ready.result(timeout=max(0.0, deadline - time.monotonic()))
             except StartupTimeout:
                 raise Problem(503, "preflight_unavailable") from None
 
@@ -186,8 +187,8 @@ class SiblingSupervisor:
                     return
                 backoff = min(30.0, backoff * 2)
                 continue
-            ready_deadline = time.monotonic() + 8.0
-            while not self.stop.is_set() and proc.poll() is None and time.monotonic() < ready_deadline:
+            # start() owns the deadline. Continue probing a live process until ready or stopped.
+            while not self.stop.is_set() and proc.poll() is None:
                 if _port_open(plan["port"]):
                     if self.routes is not None:
                         require(inspect_route(self.routes, name)["owner_api"], "wrong_provider", 503)

@@ -1674,7 +1674,8 @@ class Hub:
                                             AND NOT EXISTS (SELECT 1 FROM peer_leases l WHERE l.job=j.id)
                                             ORDER BY j.created_at,j.rowid LIMIT 1""", (peer,)).fetchone()
                         if row:
-                            ticket = secrets.token_urlsafe(24)
+                            # A positional CLI ticket must never begin with an option prefix.
+                            ticket = secrets.token_hex(24)
                             accept_by = min(row["deadline"], now + PEER_OFFER)
                             db.execute("""INSERT INTO peer_leases(job,peer,ticket,accept_by,leased_at)
                                           VALUES(?,?,?,?,?)""", (row["id"], peer, digest(ticket), accept_by, now))

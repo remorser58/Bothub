@@ -86,9 +86,11 @@ def inspect_route(routes,name):
     transport=record["transport"][model]
     kind=transport.partition(":")[0]
     status.update(owner_api=True,transport=kind,check="owner_api_only")
-    configured = set(routes.accounts(name) or record.get("worker_accounts", ()))
+    # Only device and browser capabilities guarantee a validated worker list.
+    registered = set(record["worker_accounts"]) if name in DEVICE_MODELS or "availability" in record else set()
+    configured = set(routes.accounts(name)) or registered
     # Aggregate timestamps cannot prove activity on a subset of the provider's accounts.
-    scoped = name in DEVICE_MODELS and configured != set(record["worker_accounts"])
+    scoped = name in DEVICE_MODELS and configured != registered
     info = None if scoped else record.get("connection")
     if type(info) is dict and info.get("transport")==transport:
         latest=int(time.time())  # a worker is seen by now, and its reply no later than the worker
@@ -108,6 +110,14 @@ def inspect_route(routes,name):
         status["provider_ready"] = bool(configured & idle)
         if name in DEVICE_MODELS:
             reasons = record["account_state"]
+            if kind == "connector":
+                missing = [a for a in configured if reasons.get(a) == "connector_requires_worker"]
+                if missing:
+                    for alias, info in account_evidence(routes, name, missing).items():
+                        if info["state"] == "paused":
+                            reasons[alias] = info.get("reason", "unknown")
+                        elif info["state"] != "registered":
+                            reasons[alias] = "unknown"
             states = {}
             for alias in sorted(configured):
                 reason = reasons.get(alias, "unregistered")
