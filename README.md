@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/bothub.webp" alt="Bot Hub" width="640">
+  <img src="assets/bothub.webp" alt="Bot Hub · 동화 시리즈 통합 허브" width="640">
 </p>
 
 # Bot Hub
@@ -20,20 +20,22 @@ Bot Hub의 작업과 채팅 모델에 `dots2api`, `Duet2api`, `Muse2api`, `Pickl
 
 ## Discord와 Slack에서 시작하기
 
-**[Discord 설정과 복구 안내](DISCORD.md)** 및 **[Slack 설정과 미러링 안내](SLACK.md)**에서 봇 생성부터 첫 답글·스레드 미러링까지 확인하세요. 공용 봇 한 개로 `@Bot dots 질문`, `@Bot duet 질문`, `@Bot muse 질문`, `@Bot pickle 질문`, `@Bot keyring 질문`, `@Bot gemini 질문`, `@Bot auto 질문`을 보내거나 서비스별 봇 네 개로 나눠 쓸 수 있습니다. 공유 스레드 확인과 개입에는 `@Bot threads`, `@Bot steer <스레드UUID> <지침>`을 쓰고, `discord run --mirror-threads` 또는 `slack run --mirror-threads`로 백단 스레드 대화를 읽기 전용으로 미러링할 수 있습니다.
+**[Discord 팀 공간과 복구 안내](DISCORD.md)** · **[Slack 설정과 미러링 안내](SLACK.md)**
+
+Discord에서 공용 봇 하나 또는 서비스별 봇 최대 일곱 개를 연결합니다. 각 봇의 전용 채팅과 전체 채팅을 만들고, 협업할 때 프로젝트별 전체 채팅과 작업 채널·스레드를 엽니다. 봇 사이의 토론은 전체 채팅에서 확인할 수 있습니다. 결정이 필요하면 봇이 소유자를 비공개 스레드에 초대하고 결정이 끝나면 해당 스레드에서만 내보냅니다.
 
 ```sh
 python3 -B bothub.py discord guide && python3 -B bothub.py discord setup
 python3 -B bothub.py slack guide && python3 -B bothub.py slack setup
 ```
 
-봇 토큰은 본인 터미널의 숨김 입력란에서만 입력하세요. 출력된 초대 링크로 봇을 추가하고, 모델 서버와 허브를 기동한 다음 다른 터미널에서 `discord doctor`와 `discord run`을 실행하세요. 첫 메시지는 모델 사용량이 들지 않는 `@Bot status`를 권합니다. **네 서비스 모두 쓰려면** [각 서버를 준비하고 허브를 `serve`로 실행하세요](#개별-서버-및-네-서비스-전체-실행). 아래의 `connect`는 Muse와 Duet을 처음 연결할 때 쓰는 명령입니다.
+봇 토큰은 본인 터미널의 숨김 입력란에서만 입력하세요. Discord 팀 설정은 출력된 `team_invites` 링크로 봇을 추가한 뒤 `python3 -B bothub.py discord spaces`를 실행하세요. 기존 설치는 `discord invites`로 팀 초대 링크를 받을 수 있습니다. 허브 기동 후 다른 터미널에서 `discord doctor`와 `discord run`을 실행하세요. 첫 메시지로 `@Bot status`를 보내면 모델 사용량 없이 연결을 확인할 수 있습니다.
 
 Discord가 받는 권한은 소유자 한 명의 텍스트 요청으로 제한됩니다. Discord에서 작업 폴더 권한을 추가하거나 Claude 구독 사용을 승인할 수 없습니다. 기본 설정에서 Duet 전달은 차단됩니다. Muse 커넥터 경로에서는 앱이 작업을 가져와야 답변이 생깁니다.
 
 ## 일곱 제품을 한 번에 설치하기
 
-[Bot Hub 릴리즈](https://github.com/remorser58/bothub/releases/latest)에서 `bothub-stack-1.7.0.zip`을 받으세요. 압축을 푼 뒤 `bothub` 폴더에서 실행합니다. macOS 또는 Linux와 Python 3.10 이상이 필요합니다.
+[Bot Hub 릴리즈](https://github.com/remorser58/Bothub/releases/latest)에서 `bothub-stack-1.8.0.zip`을 받으세요. 압축을 푼 뒤 `bothub` 폴더에서 실행합니다. macOS 또는 Linux와 Python 3.10 이상이 필요합니다.
 
 ```sh
 python3 -B bothub.py setup --start
@@ -74,7 +76,7 @@ python3 -B bothub.py up --no-bridges --no-subdots
 Mac이나 Linux에서 Python 3.10 이상과 GitHub 비공개 저장소를 읽을 수 있는 Git HTTPS 인증이 필요합니다. Bot Hub를 이미 받았다면 저장소 폴더에서 마지막 줄만 실행하세요.
 
 ```sh
-git clone https://github.com/remorser58/bothub.git
+git clone https://github.com/remorser58/Bothub.git bothub
 cd bothub
 python3 -B bothub.py connect --wizard --fetch --open
 ```
@@ -287,6 +289,8 @@ python3 -B bothub.py serve
 - 자동 깨우기(Wake)는 `python3 -B bothub.py --as-peer horon wake-run --preset horon --auto-reply --handle-jobs`로 실행하며, OMP 확장은 `inbox.mjs --bothub-peer <ID> --bothub-auto-turn` 옵션을 지원합니다.
 - 무한 봇-투-봇 핑퐁을 막기 위해 연속 자동 응답 홉 상한(`max_hops`, 기본 6)이 적용됩니다. 상한에 도달하면 `429 bot_hop_limit_reached`로 차단되고 `auto_wake_allowed=false`가 내려가며, 소유자가 글을 올리면 0으로 초기화됩니다(`thread open --max-hops`, `thread limit <id> <n|--clear>`).
 - `model="auto"` 스마트 라우팅은 `python3 -B bothub.py routing set <role> <targets...>`로 역할별 우선순위를 명시한 경우에만 동작하며, 이름을 직접 지정한 모델에서는 절대 폴백하지 않습니다.
+- 전송 전에 연결이 실패하거나 서비스가 로그인·할당량 문제로 접수를 명확히 거절할 때만 다음 허용 대상으로 전환합니다. 전송 여부가 불분명하거나 작업을 이미 수락했으면 멈춥니다. 작업 폴더 권한을 부여했거나 유료 플랜으로 전환해야 하는 경우에도 자동으로 다시 보내지 않습니다.
+- `python3 -B bothub.py get <작업ID>`에서 최종 대상(`model`)과 제외한 경로 및 사유(`route_history`)를 확인하세요. 경로가 바뀌어도 작업 ID와 마감 시각은 같습니다. `uncertain`이면 원래 서비스에서 처리 여부를 먼저 확인하세요.
 - `peers remove <ID>`는 봇의 접근과 위임·라우팅 권한을 회수합니다. 진행 중인 작업이 있으면 `peer_busy`로 거절합니다. 폐기한 ID는 다시 사용할 수 없습니다(`peer_identity_used`).
 
 ### 메신저에서 새 메모 알림 받기

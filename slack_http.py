@@ -18,7 +18,7 @@ _MAX_BYTES = 4 * 1024 * 1024
 _DIAL_SECONDS = 8
 _IO_SECONDS = 12
 _DIALS = threading.BoundedSemaphore(4)
-_AGENT = "BothubSlackBot (https://github.com/remorser58/bothub, 1.0)"
+_AGENT = "BothubSlackBot (https://github.com/remorser58/Bothub, 1.0)"
 _CODES = {401: "slack_unauthorized", 403: "slack_forbidden", 404: "slack_not_found"}
 
 

@@ -1,5 +1,5 @@
 """Private Discord channel bridge with Gateway mode, Cataly decisions/portal, dotomation controls & thread mirroring."""
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 import hashlib
 import json
 import os
@@ -16,6 +16,8 @@ from core import HINTS, NAMES, FINAL, UUID, Problem, require, digest, fingerprin
 import decisions
 from discord_http import DiscordHTTP, DiscordError, _snowflake as ident
 import discord_setup
+import discord_spaces
+import discord_controls
 import dotomation_bridge
 import formatting
 import mnemopi_store
@@ -25,16 +27,38 @@ DISCORD_EPOCH = 1420070400000
 PAGE = 100
 MAX_AGE = 600
 SAFE_ERRORS = {
-    "duet_credit_source_unverified": "Duet 전용 크레딧만 쓴다고 확인할 수 없어 전송을 차단했습니다.",
-    "duet_consent_unbound": "Duet 과금 동의 상태를 검증할 수 없어 요청을 차단했습니다.",
+    "duet_credit_source_unverified": "전용 크레딧만 쓴다고 확인할 수 없어 전송을 차단했습니다.",
+    "duet_consent_unbound": "과금 동의 상태를 검증할 수 없어 요청을 차단했습니다.",
     "not_configured": "이 대상은 허브에서 비활성 상태입니다.",
     "route_paused": "이 대상은 일시 정지되었습니다.",
     "wrong_provider": "서버가 선택한 경로와 다릅니다.",
     "queue_full": "대기열이 가득 찼습니다.",
     "preflight_unavailable": "이 대상의 로컬 서버 연결을 확인하세요.",
-    "routing_not_configured": "auto 라우팅 정책이 설정되지 않았습니다.",
-    "no_healthy_route": "auto 라우팅에 현재 사용 가능한 건강한 경로가 없습니다.",
+    "routing_not_configured": "auto 정책이 없어 요청을 보내지 않았습니다. 허브를 멈춘 뒤 `python3 -B bothub.py routing set worker <대상...>`로 순서를 설정하세요.",
+    "no_healthy_route": "auto로 보낼 수 있는 서비스가 없습니다. `python3 -B bothub.py routing list`로 worker 순서를, `@Bot status`로 연결 설정과 일시 정지 여부를 확인하세요.",
     "thread_not_found": "해당 스레드를 찾을 수 없습니다.",
+}
+_ROUTE_REASONS = {
+    "not_configured": "비활성", "route_paused": "일시 정지", "queue_full": "대기열 가득 참",
+    "preflight_unavailable": "연결 확인 실패", "provider_preflight": "연결 확인 실패",
+    "duet_credit_source_unverified": "과금 정책 차단", "duet_consent_unbound": "과금 동의 확인 불가",
+    "accounts_paused": "계정 보류", "accounts_unavailable": "계정 사용 불가",
+    "quota_exhausted": "한도 소진", "login_required": "로그인 필요", "upstream_rejected": "접수 거절",
+    "gemini_limit": "한도 소진", "modu_limit": "한도 소진", "modu_login_required": "로그인 필요",
+    "gemini_cooldown": "쿨다운", "modu_cooldown": "쿨다운", "modu_busy": "사용 중",
+    "dots_not_active": "작업자 미연결", "connector_requires_worker": "작업자 미연결",
+    "billing_guard": "유료 전환 차단", "modu_gateway_auth": "연결 키 확인 필요",
+    "gemini_gateway_auth": "연결 키 확인 필요", "gemini_browser_login": "로그인 필요",
+    "gemini_busy": "사용 중", "upstream_account_paused": "계정 보류",
+}
+_JOB_STOPS = {
+    "uncertain": "전달 여부가 불확실해 보류했습니다. 서비스에서 처리 내역을 먼저 확인하세요.",
+    "quota_exhausted": "사용 한도로 보류했습니다. 한도가 풀린 뒤 보류 상태를 확인하세요.",
+    "login_required": "로그인이 필요해 보류했습니다. 서비스에 다시 로그인한 뒤 보류 상태를 확인하세요.",
+    "blocked": "요청이 차단됐습니다.",
+    "expired": "작업 기한이 지났습니다.",
+    "cancelled": "작업이 취소됐습니다.",
+    "failed": "작업을 완료하지 못했습니다.",
 }
 _SPECIAL_CMDS = {"dot", "닷", "닷지침", "board", "ops", "page", "vm", "ask", "approve", "approval", "decide", "decisions", "superkit", "/superkit", "memory", "기억", "메모리"}
 
@@ -92,6 +116,8 @@ def parse(bot, msg, *, bound_channels=()):
     fields = raw.split(maxsplit=1)
     cmd = fields[0].lower()
     rest = fields[1] if len(fields) == 2 else ""
+    if cmd in ("project", "task", "manage"):
+        return cmd, rest
     if cmd == "steer":
         srest = rest.split(maxsplit=1) if rest else []
         if len(srest) != 2 or not UUID.fullmatch(srest[0]):
@@ -154,6 +180,7 @@ class Journal:
         self.path = Path(folder) / (bot.bot_id + ".sqlite3")
         value = [bot.bot_id, bot.guild_id, bot.channel_id, bot.owner_id, sorted(bot.models)]
         self.scope = hashlib.sha256(json.dumps(value).encode()).hexdigest()
+        self.identity = digest([bot.bot_id, bot.guild_id, bot.owner_id])
         if create and not os.path.lexists(self.path):
             self.path.touch(mode=0o600, exist_ok=False)
         st = self.path.lstat()
@@ -205,17 +232,20 @@ class Journal:
         with self.tx() as db:
             db.execute("INSERT OR REPLACE INTO thread_cursors VALUES(?,?)", (self.scope, seq))
 
+    def _meta_scope(self, key):
+        return self.identity if key in ("questions", "inviting") else self.scope
+
     def get_meta(self, key, default=None):
         with self.tx() as db:
-            row = db.execute("SELECT v FROM meta WHERE scope=? AND k=?", (self.scope, key)).fetchone()
+            row = db.execute("SELECT v FROM meta WHERE scope=? AND k=?", (self._meta_scope(key), key)).fetchone()
             return row["v"] if row else default
 
     def set_meta(self, key, value):
         with self.tx() as db:
             if value is None:
-                db.execute("DELETE FROM meta WHERE scope=? AND k=?", (self.scope, key))
+                db.execute("DELETE FROM meta WHERE scope=? AND k=?", (self._meta_scope(key), key))
             else:
-                db.execute("INSERT OR REPLACE INTO meta VALUES(?,?,?)", (self.scope, key, str(value)))
+                db.execute("INSERT OR REPLACE INTO meta VALUES(?,?,?)", (self._meta_scope(key), key, str(value)))
 
     def record_owe(self, mid):
         with self.tx() as db:
@@ -234,7 +264,9 @@ class Journal:
     def set_rich(self, mid, rich_obj=None, *, channel_id=None):
         with self.tx() as db:
             raw = json.dumps(rich_obj, ensure_ascii=False) if rich_obj is not None else None
-            db.execute("INSERT OR REPLACE INTO events_meta(mid,scope,rich_json,channel_id) VALUES(?,?,?,?)",
+            db.execute("""INSERT INTO events_meta(mid,scope,rich_json,channel_id) VALUES(?,?,?,?)
+                          ON CONFLICT(mid) DO UPDATE SET rich_json=excluded.rich_json,
+                          channel_id=COALESCE(excluded.channel_id,events_meta.channel_id)""",
                        (mid, self.scope, raw, channel_id))
 
     def get_rich(self, mid):
@@ -245,7 +277,7 @@ class Journal:
             rich = json.loads(row["rich_json"]) if row["rich_json"] else None
             return rich, row["channel_id"]
 
-    def ingest(self, last, batch):
+    def ingest(self, last, batch, *, room=None):
         with self.tx() as db:
             now = time.time_ns()
             for item in batch:
@@ -259,12 +291,15 @@ class Journal:
                     if target_ch:
                         db.execute("INSERT OR REPLACE INTO events_meta(mid,scope,rich_json,channel_id) VALUES(?,?,NULL,?)",
                                    (mid, self.scope, target_ch))
-            db.execute("INSERT OR REPLACE INTO cursor VALUES(?,?)", (self.scope, last))
+            if room:
+                db.execute("INSERT OR REPLACE INTO meta VALUES(?,?,?)", (self.scope, "cursor:"+room, last))
+            else:
+                db.execute("INSERT OR REPLACE INTO cursor VALUES(?,?)", (self.scope, last))
 
     def pull(self):
         with self.tx() as db:
             return [dict(r) for r in db.execute("""SELECT * FROM events WHERE scope=?
-                AND state IN ('queued','waiting','reply','confirm') ORDER BY touched,rowid LIMIT 12""",
+                AND state IN ('queued','waiting','round','reply','confirm') ORDER BY touched,rowid LIMIT 12""",
                 (self.scope,))]
 
     def move(self, row, state, **values):
@@ -292,6 +327,20 @@ class Journal:
             return {"states": counts, "held": held, "previous_config_unfinished": old, "pending_owes": pending_owes}
 
 
+def worker_order(home, bot):
+    """Only show names already advertised by this bot. This is not a liveness probe."""
+    try:
+        with discord_setup._directory(home) as root:
+            data = json.loads(discord_setup._read(root, "config.json", 1048576))
+        policy = data.get("routing") if isinstance(data, dict) else None
+        order = policy.get("worker") if isinstance(policy, dict) else None
+        if isinstance(order, list) and 0 < len(order) <= 16:
+            return [m if m in bot.models else "비공개 서비스" for m in order]
+    except (OSError, Problem, ValueError, RecursionError):
+        return []
+    return []
+
+
 def age(mid):
     return time.time() - (((int(mid) >> 22) + DISCORD_EPOCH) / 1000)
 
@@ -308,6 +357,13 @@ class Bridge:
         self.follow_threads = follow_threads
         self.channel_topic = ""
         self._last_typing = 0.0
+        self.spaces = None
+        self.single_bot = True
+        self.allowed = {}
+        self._started = None
+        self._refresh_at = 0.0
+        self._dirty = set()
+        self._dirty_lock = threading.Lock()
 
     def _bound_map(self) -> dict[str, str]:
         raw = self.store.get_meta("bound_threads")
@@ -324,6 +380,16 @@ class Bridge:
 
     def begin(self):
         channel = verify_bot(self.bot, self.http)
+        self._started = str((int(time.time() * 1000) - DISCORD_EPOCH) << 22)
+        if self.spaces:
+            self.allowed = self.spaces.allowed(self.bot.bot_id)
+            if self.mirror_threads and self.store.thread_cursor(default=-1) == -1:
+                ev = self.call("hub_events", {"after_post": 0, "after_job": 0, "wait": 0})
+                self.store.set_thread_cursor(ev.get("next_post", 0))
+            for room, info in self.allowed.items():
+                if info["type"] not in (15, 16) and not self.store.get_meta("cursor:"+room):
+                    self.store.ingest(self._started, [], room=room)
+            return
         topic = channel.get("topic")
         if isinstance(topic, str) and topic.strip():
             self.channel_topic = topic.strip()[:400]
@@ -343,7 +409,44 @@ class Bridge:
             ev = self.call("hub_events", {"after_post": 0, "after_job": 0, "wait": 0})
             self.store.set_thread_cursor(ev.get("next_post", 0))
 
+    def _scan_spaces(self):
+        now = time.monotonic()
+        with self._dirty_lock:
+            changed, self._dirty = self._dirty, set()
+        refresh = now >= self._refresh_at
+        if not refresh and not changed:
+            return
+        self.allowed = self.spaces.allowed(self.bot.bot_id)
+        for room, info in self.allowed.items():
+            if not refresh and room not in changed:
+                continue
+            if info["type"] in (15, 16):
+                continue
+            last = self.store.get_meta("cursor:"+room, self._started)
+            rows = self.http.messages(room, after=last, limit=PAGE)
+            batch = []
+            for msg in sorted(rows, key=lambda m: int(m["id"])):
+                require(msg.get("channel_id") == room, "discord_wrong_channel")
+                # Explicit mention even in child threads. Never infer a recipient from arbitrary text.
+                if not (msg.get("content") or "").lstrip().startswith((f"<@{self.bot.bot_id}>", f"<@!{self.bot.bot_id}>")):
+                    continue
+                cmd = parse(self.bot, msg, bound_channels=(room,))
+                if cmd and -60 <= age(msg["id"]) <= MAX_AGE:
+                    batch.append((msg["id"], *cmd, room))
+            if rows:
+                self.store.ingest(str(max(int(m["id"]) for m in rows)), batch, room=room)
+            for mid, *_ in batch:
+                with suppress(DiscordError):
+                    self.http.add_reaction(room, mid, "\U0001f440")
+            if len(rows) == PAGE:
+                with self._dirty_lock:
+                    self._dirty.add(room)
+        if refresh:
+            self._refresh_at = now + 45
+
     def scan(self):
+        if self.spaces:
+            return self._scan_spaces()
         last = self.store.position()
         require(ident(last), "discord_not_initialized")
         page = self.http.messages(self.channel, after=last, limit=PAGE)
@@ -404,7 +507,10 @@ class Bridge:
                 snippet = "[protected secret omitted]"
             line = (header + " " + snippet)[:1900]
             nonce = hashlib.sha256(f"{self.store.scope}/mirror/{post['seq']}".encode()).hexdigest()[:24]
-            self.http.post(self.channel, None, line, nonce)
+            destination = self.spaces.rooms["all"]["id"] if self.spaces else self.channel
+            if self.spaces:
+                self.spaces.check(self.http.channel(destination), self.spaces.shared(destination))
+            self.http.post(destination, None, line, nonce)
             self.store.set_thread_cursor(post["seq"])
 
     def _portal_base(self) -> str | None:
@@ -425,7 +531,7 @@ class Bridge:
         ]
         for m in self.bot.models:
             if m == "auto":
-                lines.append("| auto | ready | smart routing |")
+                lines.append("| auto | 확인 필요 | routing list로 정책 확인 |")
                 continue
             st = status.get(m, {})
             state = "paused" if st.get("paused") else ("ready" if st.get("configured") else "off")
@@ -471,7 +577,13 @@ class Bridge:
         user_id = (payload.get("member") or {}).get("user", {}).get("id") or (payload.get("user") or {}).get("id") or ""
         custom_id = str((payload.get("data") or {}).get("custom_id") or "")
         msg = payload.get("message") or {}
-        ch_id = str(payload.get("channel_id") or msg.get("channel_id") or self.channel)
+        ch_id = str(payload.get("channel_id") or msg.get("channel_id") or "")
+        if (payload.get("guild_id", self.bot.guild_id) != self.bot.guild_id
+                or msg.get("guild_id", self.bot.guild_id) != self.bot.guild_id
+                or msg.get("channel_id", ch_id) != ch_id
+                or (self.spaces and (ch_id not in self.allowed or msg.get("author", {}).get("id") != self.bot.bot_id))
+                or (not self.spaces and ch_id not in (self.channel, self.bot.ops_channel_id) and ch_id not in self._bound_map())):
+            return {}
         msg_id = str(msg.get("id") or "")
 
         if str(user_id) != self.bot.owner_id:
@@ -486,6 +598,8 @@ class Bridge:
             dec_id = parts_id[1] if len(parts_id) > 1 else ""
             choice = parts_id[2] if len(parts_id) > 2 else ""
             try:
+                if self.spaces:
+                    require(self._questions().get(dec_id) == ch_id, "discord_space_scope")
                 settled = decisions.DecisionStore(self.home).answer(
                     dec_id, choice, actor_id=user_id, owner_id=self.bot.owner_id, source="discord_button"
                 )
@@ -517,52 +631,211 @@ class Bridge:
                 self.http.interaction_callback(iid, itoken, reply)
         return reply
 
-    def reply(self, row, text):
+    def reply(self, row, text, *, heading=""):
         require(isinstance(text, str) and 0 < len(text.encode()) <= 65536 and text.strip(),
                 "discord_empty_result")
         if self.bot.token in text:
             text = "보호된 인증 정보가 포함된 응답을 차단했습니다."
+        elif heading and len(heading.encode()) + 2 + len(text.encode()) <= 65536:
+            # Keep the complete answer when the route header would exceed the chunk limit.
+            annotated = heading + "\n\n" + text
+            try:
+                parts(row["model"], annotated)
+            except Problem as exc:
+                if exc.code != "invalid_discord_output":
+                    raise
+            else:
+                text = annotated
         self.store.move(row, "reply", prompt=None, output=text)
+
+    def _questions(self):
+        return json.loads(self.store.get_meta("questions", "{}"))
+
+    def ask_in_round(self, form, job, model, mid):
+        dec = decisions.DecisionStore(self.home).create(
+            form["title"], form["questions"], summary=form["summary"], tier=form["tier"],
+            author=model, owner_id=self.bot.owner_id, platform="discord", channel_id=self.channel,
+            job_id=job["id"], portal_base_url=self._portal_base(), default_option=form["default_option"])
+        if self.spaces:
+            return self._open_question(mid, dec)
+        self.store.set_rich(mid, {"components": decisions.discord_components(dec)})
+        return f"{dec['title']} · {dec['id'][:8]} · {dec['portal_url']}"
+
+    def _question(self, row, dec):
+        if row["state"] != "submitting":
+            self.store.move(row, "submitting", prompt=None)
+        return self.reply(row, self._open_question(row["mid"], dec)) or True
+
+    def _open_question(self, mid, dec):
+        # Keep the request reply on its original channel. Only the private thread carries the form.
+        _, source = self.store.get_rich(mid)
+        source = source or self.channel
+        parent = self.allowed.get(source, {}).get("parent_id")
+        candidates = (source, parent)
+        with self.spaces.lock:
+            parent = next((r["id"] for k, r in self.spaces.rooms.items() if k.startswith("task:")
+                           and r["id"] in candidates and self.bot.bot_id in r["bots"]), self.channel)
+        created = self.http._request(f"/channels/{parent}/threads", discord_spaces._id,
+                                     {"type": 12, "name": "결정-"+dec["id"][:8], "invitable": False})
+        require(created.get("type") == 12 and created.get("parent_id") == parent
+                and created.get("guild_id") == self.bot.guild_id and created.get("owner_id") == self.bot.bot_id,
+                "discord_space_scope")
+        tid = created["id"]
+        pending = self._questions()
+        pending[dec["id"]] = tid
+        self.store.set_meta("questions", json.dumps(pending))
+        self.allowed[tid] = created
+        text = f"{dec['title']}\n{dec['summary'][:400]}\n"
+        text += f"버튼 또는 <@{self.bot.bot_id}> decide {dec['id'][:8]} 선택값\n{dec['portal_url']}"
+        self.http.post_rich(tid, None, text, discord_spaces._nonce(dec["id"]),
+                            components=decisions.discord_components(dec))
+        # The membership PUT is idempotent. A rate limit or restart must not recreate the card.
+        inviting = json.loads(self.store.get_meta("inviting", "{}"))
+        inviting[dec["id"]] = tid
+        self.store.set_meta("inviting", json.dumps(inviting))
+        return f"확인 요청 <#{tid}> · {dec['id'][:8]}"
+
+    def _invite_questions(self):
+        inviting = json.loads(self.store.get_meta("inviting", "{}"))
+        for did, tid in list(inviting.items()):
+            if decisions.DecisionStore(self.home).get(did)["status"] == "pending":
+                thread = self.http.channel(tid)
+                require(thread.get("guild_id") == self.bot.guild_id and thread.get("owner_id") == self.bot.bot_id
+                        and thread.get("type") == 12 and thread.get("parent_id") in self.allowed, "discord_space_scope")
+                if thread.get("thread_metadata", {}).get("archived"):
+                    self.http.modify_channel(tid, archived=False)
+                self.http._request(f"/channels/{tid}/thread-members/{self.bot.owner_id}", lambda _: None,
+                                   method="PUT", empty_ok=True)
+            del inviting[did]
+            self.store.set_meta("inviting", json.dumps(inviting))
+
+    def _close_questions(self):
+        pending = self._questions()
+        if not pending:
+            return
+        store = decisions.DecisionStore(self.home)
+        for did, tid in list(pending.items()):
+            dec = store.get(did)
+            if dec["status"] == "pending":
+                continue
+            with self.store.tx() as db:
+                busy = db.execute("""SELECT 1 FROM events JOIN events_meta USING(mid,scope)
+                    WHERE scope=? AND channel_id=? AND state NOT IN ('done','held') LIMIT 1""",
+                    (self.store.scope, tid)).fetchone()
+            if busy:
+                continue
+            try:
+                thread = self.http.channel(tid)
+                require(thread.get("guild_id") == self.bot.guild_id and thread.get("owner_id") == self.bot.bot_id
+                        and thread.get("type") == 12 and thread.get("parent_id") in self.allowed, "discord_space_scope")
+                if thread.get("thread_metadata", {}).get("archived"):
+                    self.http.modify_channel(tid, archived=False)
+                try:
+                    self.http._request(f"/channels/{tid}/thread-members/{self.bot.owner_id}", lambda _: None,
+                                       method="DELETE", empty_ok=True)
+                except DiscordError as exc:
+                    if exc.code != "discord_not_found":
+                        raise
+                self.http.modify_channel(tid, archived=True)
+                self.allowed.pop(tid, None)
+            except DiscordError as exc:
+                if exc.code != "discord_not_found":
+                    raise
+            del pending[did]
+            self.store.set_meta("questions", json.dumps(pending))
+
+    def _team_command(self, row, model, prompt):
+        room = self.store.get_rich(row["mid"])[1] or self.channel
+        uid = self.bot.bot_id
+        if model == "manage":
+            allowed = self.spaces.allowed(uid) if self.spaces else {self.channel: self.http.channel(self.channel)}
+            require(room in allowed, "discord_space_scope")
+            # Archived threads are absent from the active list. Resolve an explicit ID through its parent.
+            match = re.fullmatch(r"thread\s+unarchive\s+(\d+)", prompt)
+            if self.spaces and match and ident(match[1]) and match[1] not in allowed:
+                target = self.http.channel(match[1])
+                require(target.get("type") in (10, 11, 12) and target.get("guild_id") == self.bot.guild_id
+                        and target.get("parent_id") in allowed and target.get("owner_id") in (uid, self.bot.owner_id),
+                        "discord_space_scope")
+                allowed[target["id"]] = target
+            return discord_controls.control(self, row, room, prompt, allowed)
+        name, _, rest = prompt.strip().partition(" ")
+        if model in ("discuss", "round") and rest.strip():
+            members = [NAMES.get(m.strip().lower(), m.strip().lower()) for m in name.split(",")]
+            if self.spaces and self.spaces.shared(room):
+                return self.spaces.public_round(self, room, row["mid"], members, rest.strip())
+            if not self.spaces and self.single_bot and room == self.channel and model == "discuss":
+                return discord_spaces.single_round(self, row["mid"], members, rest.strip())
+        if not self.spaces:
+            return "전체 채팅과 프로젝트를 먼저 설정하세요. python3 -B bothub.py discord spaces"
+        if model == "project":
+            members = [s.strip().removeprefix("<@").removesuffix(">") for s in rest.split(",")] if rest else []
+            shared = self.spaces.project(uid, name, members)
+            return f"프로젝트 전체 채팅 <#{shared}> · task {name} 작업명"
+        if model == "task":
+            channel, thread = self.spaces.task(uid, name, rest.strip())
+            return f"작업 채널 <#{channel}> · 작업 스레드 <#{thread}>"
+        if model == "thread_ctrl" and name in ("done", "working"):
+            return discord_controls.control(self, row, room, f"thread {name} {rest or '.'}", self.allowed)
+        return "협업은 전체 채팅 또는 프로젝트 전체 채팅에서만 가능합니다. @Bot discuss 모델1,모델2 주제"
 
     def _submit_special(self, row) -> bool:
         model = row["model"]
         prompt = row["prompt"] or ""
+        if model in ("manage", "project", "task", "discuss", "round", "steer", "threads") or (model == "thread_ctrl" and self.spaces):
+            self.store.move(row, "submitting", prompt=None)
+            try:
+                text = self._team_command(row, model, prompt)
+            except (Problem, DiscordError) as exc:
+                text = HINTS.get(exc.code, exc.code)
+                if getattr(exc, "uncertain", False):
+                    text += " 결과가 불확실합니다. 다시 실행하기 전에 Discord 기록을 확인하세요."
+            if isinstance(text, dict):
+                self.store.move(row, "round", output=json.dumps(text, ensure_ascii=False))
+                return True
+            return self.reply(row, text) or True
         if model == "help":
-            example = ("멘션 뒤에 " + "/".join(self.bot.models) + " 중 하나와 요청을 적으세요."
-                       if len(self.bot.models) > 1 else "멘션 뒤에 " + self.bot.models[0] + "에 보낼 요청을 적으세요.")
-            return self.reply(row, (prompt + "\n" + example + " · status · threads · steer · dot · board · page · ask · approve · decide · superkit · memory").strip()) or True
+            lines = [prompt] if prompt else []
+            if len(self.bot.models) > 1:
+                lines.append("멘션 뒤에 " + "/".join(self.bot.models) + " 중 하나와 요청을 적으세요.")
+            else:
+                lines.append("멘션 뒤에 " + self.bot.models[0] + "에 보낼 요청을 적으세요.")
+            if "auto" in self.bot.models:
+                lines.append("`@Bot auto 질문`은 허브의 worker 순서대로 대상을 고릅니다. 전송됐거나 전달 여부가 불확실하면 자동 재전송하지 않습니다. 정책은 `python3 -B bothub.py routing list`로 확인하세요.")
+            lines.append("status · dot · board · page · ask · approve · decide · superkit · memory · manage")
+            if self.spaces:
+                lines.append("project <이름> [봇ID,...] · task <프로젝트> <작업> · 전체 채팅에서 discuss <모델,모델> <주제>")
+            else:
+                lines.append("팀 공간 설정은 python3 -B bothub.py discord spaces 를 사용하세요.")
+            return self.reply(row, "\n".join(lines).strip()) or True
         if model == "status":
             status = self.call("hub_status", {})
             lines = []
             for name in self.bot.models:
                 if name == "auto":
-                    lines.append("auto · 스마트 라우팅 사용 가능")
+                    order = worker_order(self.home, self.bot)
+                    if order:
+                        lines.append("auto · 설정 순서 " + " → ".join(order))
+                    else:
+                        lines.append("auto · worker 순서를 확인하세요. `python3 -B bothub.py routing list`")
                     continue
                 item = status.get(name)
                 if item is None:
                     continue
                 check = "꺼짐" if not item["configured"] else ("일시 정지" if item["paused"] else "설정됨")
-                if name == "duet" and check == "설정됨":
+                accounts = item.get("accounts", [])
+                if accounts and not item["paused"]:
+                    held = sum(bool(a.get("paused")) for a in accounts)
+                    if held:
+                        check += f" · 계정 보류 {held}/{len(accounts)}"
+                if name == "duet" and item["configured"] and not item["paused"]:
                     check += " · 전송 전 과금 정책 검사, 기본 차단"
                 lines.append(name + " · " + check)
+            held = self.store.summary()["states"].get("held", 0)
+            if held:
+                source = " --bot-home <봇을 등록한 홈>" if getattr(self, "shared_bot", False) else ""
+                lines.append(f"보류 {held}건 · 자동 재전송하지 않습니다. `python3 -B bothub.py discord{source} status`로 확인하세요.")
             return self.reply(row, "\n".join(lines) + "\n서버 설정 기준입니다. 로그인과 한도는 별도로 확인하세요.") or True
-        if model == "threads":
-            listed = self.call("hub_thread_read", {})
-            rows = listed.get("threads", [])
-            if not rows:
-                return self.reply(row, "열린 공유 스레드가 없습니다.") or True
-            lines = [f"{t['id']}  {t['title']}  (멤버: {', '.join(t['members'])}, 글 {t['posts']})" for t in rows[:15]]
-            return self.reply(row, "\n".join(lines)) or True
-        if model == "steer":
-            tid, text = prompt.split("\n", 1)
-            try:
-                res = self.call("hub_thread_post", {"thread": tid, "text": text, "key": self.key(row["mid"])})
-            except Problem as exc:
-                if exc.code in SAFE_ERRORS or exc.code in HINTS:
-                    return self.reply(row, SAFE_ERRORS.get(exc.code, HINTS[exc.code])) or True
-                self.store.move(row, "held", prompt=None, error="hub_submission_unconfirmed")
-                return True
-            return self.reply(row, f"스레드 {tid[:8]}에 소유자 지침 #{res['seq']}을 기록했습니다 (hop 초기화).") or True
         if model == "dot":
             sync_live = "--live" in prompt
             clean_p = prompt.replace("--live", "").strip()
@@ -619,6 +892,8 @@ class Bridge:
                 })
             return self.reply(row, f"웹 포털 페이지를 생성했습니다:\n{page_info['url']}") or True
         if model in ("ask", "approve"):
+            if self.spaces:
+                self.store.move(row, "submitting", prompt=None)
             store = decisions.DecisionStore(self.home)
             form = decisions.parse_ask_form(prompt)
             if model == "approve":
@@ -637,6 +912,8 @@ class Bridge:
                 dec = store.create(qtitle, [{"id": "choice", "label": qtitle, "type": "choice", "options": opts}],
                                    owner_id=self.bot.owner_id, platform="discord", channel_id=self.channel,
                                    portal_base_url=self._portal_base())
+            if self.spaces:
+                return self._question(row, dec)
             comps = decisions.discord_components(dec)
             if comps:
                 self.store.set_rich(row["mid"], {"components": comps})
@@ -646,12 +923,19 @@ class Bridge:
             store = decisions.DecisionStore(self.home)
             if len(tokens) == 1:
                 items = store.list(status="pending", limit=10)
+                if self.spaces:
+                    items = [d for d in items if d["id"] in self._questions()]
                 if not items:
                     return self.reply(row, "대기 중인 결정이 없습니다.") or True
                 return self.reply(row, "\n".join(f"- `{d['id'][:8]}` ({d['tier']}): {d['title']} · {d['portal_url']}" for d in items)) or True
             if len(tokens) < 3:
                 return self.reply(row, "사용법: `@Bot decide <id_or_prefix> <선택값>`") or True
-            target = next((d for d in store.list(status="pending", limit=50) if d["id"].startswith(tokens[1])), None)
+            matches = [d for d in store.list(status="pending", limit=50) if d["id"].startswith(tokens[1])]
+            target = matches[0] if len(matches) == 1 else None
+            if target and self.spaces:
+                room = self.store.get_rich(row["mid"])[1] or self.channel
+                if self._questions().get(target["id"]) != room:
+                    return self.reply(row, "결정을 요청한 스레드에서 답하세요.") or True
             if not target:
                 return self.reply(row, HINTS["decision_not_found"]) or True
             try:
@@ -668,13 +952,15 @@ class Bridge:
                 res = autonomy.set_superkit(self.home, False, scope=scope)
             else:
                 res = autonomy.get_superkit(self.home, scope=scope)
-            return self.reply(row, f"Superkit 자율 실행: `{'ON' if res['enabled'] else 'OFF'}` (max_steps={res['max_steps']}, scope={scope})") or True
+            return self.reply(row, f"Superkit 자율 실행: {'ON' if res['enabled'] else 'OFF'} · Discord 위임은 전체 채팅의 discuss 명령에서만 가능합니다.") or True
         if model == "thread_ctrl":
             sub, _, arg = prompt.partition(" ")
             sub = sub.lower()
             arg = arg.strip()
             _, target_ch = self.store.get_rich(row["mid"])
             ch_to_edit = arg if ident(arg) else (target_ch or self.channel)
+            if ch_to_edit != self.channel:
+                return self.reply(row, "등록한 채널에서만 변경할 수 있습니다.") or True
             if sub in ("done", "working") and hasattr(self.http, "modify_channel"):
                 try:
                     cur = self.http.channel(ch_to_edit)
@@ -686,87 +972,18 @@ class Bridge:
                     return self.reply(row, f"스레드 `{ch_to_edit}` 제목을 `{new_name}` 으로 갱신했습니다.") or True
                 except DiscordError as exc:
                     return self.reply(row, HINTS.get(exc.code, exc.code)) or True
-            if sub == "open":
-                parts_o = arg.split(maxsplit=1)
-                if len(parts_o) != 2:
-                    return self.reply(row, "사용법: `@Bot thread open <멤버1,멤버2> <제목>` (예: `@Bot thread open muse,duet 아키텍처 점검`)") or True
-                members = [NAMES.get(m.strip().lower(), m.strip().lower()) for m in parts_o[0].split(",") if m.strip()]
-                try:
-                    opened = self.call("hub_thread_open", {"title": parts_o[1][:120], "members": members})
-                except Problem as exc:
-                    return self.reply(row, SAFE_ERRORS.get(exc.code, HINTS.get(exc.code, exc.code))) or True
-                tid = opened["id"]
-                return self.reply(row, f"공유 스레드 `{tid}` 를 열었습니다 (멤버: {', '.join(opened['members'])}).\n후속 진행: `@Bot round {tid[:8]} <질문>` 또는 `@Bot steer {tid} <지침>`") or True
-            if sub == "bind":
-                parts_b = arg.split()
-                if len(parts_b) == 2 and ident(parts_b[0]) and UUID.fullmatch(parts_b[1]):
-                    bm = self._bound_map()
-                    bm[parts_b[0]] = parts_b[1]
-                    self._set_bound_map(bm)
-                    return self.reply(row, f"채널/스레드 `{parts_b[0]}`을 허브 스레드 `{parts_b[1][:8]}`에 바인딩했습니다.") or True
-            return self.reply(row, "사용법: `@Bot thread open <멤버,멤버> <제목>` · `@Bot thread done|working [channel_id]` · `@Bot thread bind <channel_id> <hub_thread_uuid>`") or True
-        if model in ("discuss", "round"):
-            parts_d = prompt.split(maxsplit=1)
-            if len(parts_d) != 2:
-                hint = ("사용법: `@Bot discuss <멤버1,멤버2> <주제>` (예: `@Bot discuss muse,duet 설계 비교`)"
-                        if model == "discuss" else "사용법: `@Bot round <스레드UUID_또는_앞8자> <추가 질문>`")
-                return self.reply(row, hint) or True
-            if model == "discuss":
-                members = [NAMES.get(m.strip().lower(), m.strip().lower()) for m in parts_d[0].split(",") if m.strip()]
-                topic = parts_d[1].strip()
-                try:
-                    opened = self.call("hub_thread_open", {"title": topic[:120], "members": members})
-                except Problem as exc:
-                    return self.reply(row, SAFE_ERRORS.get(exc.code, HINTS.get(exc.code, exc.code))) or True
-                tid = opened["id"]
-                members = list(opened["members"])
-            else:
-                listed = self.call("hub_thread_read", {}).get("threads", [])
-                matched = next((t for t in listed if t["id"].startswith(parts_d[0])), None)
-                if not matched:
-                    return self.reply(row, SAFE_ERRORS["thread_not_found"]) or True
-                tid = matched["id"]
-                members = list(matched["members"])
-                topic = parts_d[1].strip()
-            try:
-                self.call("hub_thread_post", {"thread": tid, "text": topic, "key": f"{self.key(row['mid'])}.topic"})
-            except Problem as exc:
-                return self.reply(row, SAFE_ERRORS.get(exc.code, HINTS.get(exc.code, exc.code))) or True
-            turns = [f"[공유 스레드 토론 `{tid[:8]}` · 멤버: {', '.join(members)}]"]
-            for idx, m in enumerate(members[:6], 1):
-                try:
-                    job = self.call("hub_delegate", {
-                        "key": f"{self.key(row['mid'])}.r{idx}",
-                        "model": m,
-                        "prompt": f"공유 스레드({tid[:8]})의 기존 대화를 보고 아래 주제에 대해 의견을 답하세요:\n{topic}",
-                        "role": "worker",
-                        "workspace": "none",
-                        "thread": tid,
-                        "share": True,
-                        "ttl_seconds": 600,
-                    })
-                    for _ in range(2):
-                        if job.get("state") in FINAL:
-                            break
-                        job = self.call("hub_result", {"id": job["id"], "wait": 25})
-                    if job.get("state") == "completed":
-                        turns.append(f"\n**[{m}]**\n{str(job.get('output') or '').strip()[:1200]}")
-                    else:
-                        turns.append(f"\n**[{m}]** 상태: `{job.get('state')}` (job `{job['id'][:8]}`)")
-                except Problem as exc:
-                    turns.append(f"\n**[{m}]** 생략: {SAFE_ERRORS.get(exc.code, HINTS.get(exc.code, exc.code))}")
-            turns.append(f"\n계속 진행: `@Bot round {tid[:8]} <추가 질문>` · 개입: `@Bot steer {tid} <지침>`")
-            return self.reply(row, "\n".join(turns)) or True
+            return self.reply(row, "팀 협업은 discord spaces로 전체 채팅을 설정한 뒤 사용하세요.") or True
         if model == "memory_cmd":
+            memory_owner = "discord_" + self.bot.bot_id if self.spaces else "owner"
             tokens = prompt.split(maxsplit=1)
             act = tokens[0].lower() if tokens else "recall"
             body_m = tokens[1] if len(tokens) == 2 else ""
             if act in ("retain", "save", "저장"):
-                res = mnemopi_store.retain(self.home, "owner", body_m or "(empty)", kind="semantic",
-                                           author_id="discord_owner", share_to_shared=True)
+                res = mnemopi_store.retain(self.home, memory_owner, body_m or "(empty)", kind="semantic",
+                                           author_id="discord_owner", share_to_shared=not self.spaces)
                 return self.reply(row, f"🧠 기억 저장 완료 (`{res['id'][:8]}`)") or True
             q = body_m if act in ("recall", "search", "검색") else prompt
-            res = mnemopi_store.recall(self.home, "owner", q or "*", limit=5, include_shared=True)
+            res = mnemopi_store.recall(self.home, memory_owner, q or "*", limit=5, include_shared=not self.spaces)
             items = res.get("memories") or []
             return self.reply(row, "\n".join(f"- [{m['scope']}] {m['content'][:160]}" for m in items) or "관련 기억이 없습니다.") or True
         if model == "voice":
@@ -784,36 +1001,59 @@ class Bridge:
     def submit(self, row):
         if age(row["mid"]) > MAX_AGE:
             return self.store.move(row, "held", prompt=None, error="stale_request")
+        participants = self.spaces.bots.values() if self.spaces else [self.bot]
+        if any(b.token in (row["prompt"] or "") for b in participants):
+            return self.reply(row, "인증 정보가 포함된 요청을 차단했습니다.")
         if self._submit_special(row):
             return
         model = row["model"]
         require(model in self.bot.models, "discord_wrong_model")
-        if self.bot.token in row["prompt"]:
-            return self.reply(row, "인증 정보가 포함된 요청을 차단했습니다.")
         effective_prompt = row["prompt"]
-        if self.channel_topic and getattr(self.bot, "topic_context", True):
-            effective_prompt = f"[Channel Context: {self.channel_topic}]\n{effective_prompt}"
-        bound = self._bound_map()
         _, src_ch = self.store.get_rich(row["mid"])
-        target_thread = bound.get(src_ch) if src_ch else None
+        room = src_ch or self.channel
+        topic = self.allowed.get(room, {}).get("topic") if self.spaces else self.channel_topic
+        purpose = self.store.get_meta("purpose:"+room) or topic
+        if purpose and self.bot.topic_context:
+            effective_prompt = f"[Channel Context: {purpose[:400]}]\n{effective_prompt}"
 
-        if autonomy.get_superkit(self.home, f"discord:{self.channel}")["enabled"]:
+        if not self.spaces and autonomy.get_superkit(self.home, f"discord:{self.channel}")["enabled"]:
             self.store.move(row, "submitting", fingerprint=fingerprint({"model": model, "prompt": effective_prompt}), prompt=None)
-            res = autonomy.run_autonomous_step(
-                self.home, self.call, model=model, prompt=effective_prompt,
-                key_prefix=self.key(row["mid"]), scope=f"discord:{self.channel}",
-                thread=target_thread, portal_base_url=self._portal_base(),
-                owner_id=self.bot.owner_id, platform="discord", channel_id=src_ch or self.channel,
-            )
+            auto_job = None
+            requested = model
+
+            def observe_auto(command, args):
+                nonlocal auto_job, requested
+                job = self.call(command, args)
+                if command == "hub_delegate":
+                    requested = args["model"]
+                    self.validate_job({**row, "model": requested}, job)
+                    auto_job = job
+                elif command == "hub_result" and auto_job and args["id"] == auto_job["id"]:
+                    self.validate_job({**row, "model": requested, "job": auto_job["id"]}, job)
+                    auto_job = job
+                return job
+
+            try:
+                res = autonomy.run_autonomous_step(
+                    self.home, observe_auto if model == "auto" else self.call, model=model, prompt=effective_prompt,
+                    key_prefix=self.key(row["mid"]), scope=f"discord:{self.channel}",
+                    thread=None, portal_base_url=self._portal_base(), max_steps=1,
+                    owner_id=self.bot.owner_id, platform="discord", channel_id=src_ch or self.channel,
+                )
+            except Problem as exc:
+                if model == "auto" and exc.code in ("routing_not_configured", "no_healthy_route"):
+                    return self.reply(row, SAFE_ERRORS[exc.code])
+                raise
+            if auto_job and auto_job["state"] in _JOB_STOPS:
+                return self._stopped(row, auto_job)
             if res.get("decision"):
                 comps = decisions.discord_components(res["decision"])
                 if comps:
                     self.store.set_rich(row["mid"], {"components": comps}, channel_id=src_ch)
-            return self.reply(row, res.get("output") or "(빈 결과)")
+            heading = self._auto_summary(auto_job) if auto_job else ""
+            return self.reply(row, res.get("output") or "(빈 결과)", heading=heading)
 
         request = {"model": model, "prompt": effective_prompt, "role": "worker", "workspace": "none", "ttl_seconds": 1800}
-        if target_thread:
-            request["thread"] = target_thread
         self.store.move(row, "submitting", fingerprint=fingerprint(request), prompt=None)
         try:
             job = self.call("hub_delegate", {"key": self.key(row["mid"]), **request})
@@ -827,12 +1067,42 @@ class Bridge:
     @staticmethod
     def validate_job(row, job):
         require(isinstance(job, dict) and job.get("sender") == "owner" and job.get("role") == "worker"
-                and (row["model"] == "auto" or job.get("model") == row["model"]) and job.get("workspace") == "none"
+                and job.get("workspace") == "none"
                 and isinstance(job.get("id"), str) and re.fullmatch(
                     "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", job["id"])
                 and (not row["job"] or job["id"] == row["job"])
                 and isinstance(job.get("state"), str)
                 and job["state"] in FINAL | {"queued", "sending", "running"}, "discord_job_mismatch")
+        if row["model"] == "auto":
+            require(isinstance(job.get("model"), str) and job["model"] not in ("", "auto")
+                    and job.get("requested_model") in (None, "auto"), "discord_job_mismatch")
+        else:
+            require(job.get("model") == row["model"], "discord_job_mismatch")
+
+    def _auto_summary(self, job):
+        def name(model):
+            return model if model in self.bot.models and model != "auto" else "비공개 서비스"
+
+        steps = []
+        history = job.get("route_history")
+        if isinstance(history, list):
+            for entry in history[:16]:
+                if isinstance(entry, dict) and isinstance(entry.get("reason"), str):
+                    reason = _ROUTE_REASONS.get(entry["reason"], "건너뜀")
+                    steps.append(f"{name(entry.get('model'))}({reason})")
+        exhausted = isinstance(history, list) and any(entry.get("model") == job["model"] for entry in history)
+        steps.append("대체 경로 없음" if exhausted else f"{name(job['model'])} 선택")
+        return "auto → " + " → ".join(steps)
+
+    def _stopped(self, row, job):
+        reason = _JOB_STOPS.get(job["state"], "처리가 중단됐습니다.")
+        if job.get("error") in ("modu_gateway_auth", "gemini_gateway_auth"):
+            reason = "로컬 게이트웨이 키를 확인하고 연결을 복구한 다음 허브의 경로 보류를 해제하세요."
+        if row["model"] == "auto" and job["state"] == "blocked" and job.get("error") == "no_healthy_route":
+            reason = SAFE_ERRORS["no_healthy_route"]
+        heading = self._auto_summary(job) if row["model"] == "auto" else ""
+        return self.reply(row, f"{reason} 자동 재전송하지 않습니다.\n작업 확인 · `python3 -B bothub.py get {job['id']}`",
+                          heading=heading)
 
     def poll(self, row):
         job = self.call("hub_result", {"id": row["job"], "wait": 0})
@@ -847,6 +1117,8 @@ class Bridge:
                     platform="discord", channel_id=self.channel, job_id=row["job"],
                     portal_base_url=self._portal_base(), default_option=ask_form["default_option"],
                 )
+                if self.spaces:
+                    return self._question(row, dec)
                 comps = decisions.discord_components(dec)
                 if comps:
                     self.store.set_rich(row["mid"], {"components": comps})
@@ -855,9 +1127,10 @@ class Bridge:
             if done_u:
                 pr = decisions.verify_proof_url(done_u)
                 out_text += f"\n\n✅ Proof Verified ({pr['status_code']}, {pr['latency_ms']}ms): {pr['url']}" if pr["verified"] else f"\n\n⚠️ Proof Probe Failed ({pr['error']}): {pr['url']}"
-            return self.reply(row, out_text)
+            heading = self._auto_summary(job) if row["model"] == "auto" else ""
+            return self.reply(row, out_text, heading=heading)
         if job["state"] in FINAL:
-            return self.reply(row, "처리 중단 · " + job["state"] + " · 같은 요청을 다시 보내기 전에 상태를 확인하세요.")
+            return self._stopped(row, job)
         self.store.move(row, "waiting")
 
     def post(self, row):
@@ -866,9 +1139,11 @@ class Bridge:
         nonce = hashlib.sha256(f"{self.store.scope}/{row['mid']}/{row['part']}".encode()).hexdigest()[:24]
         rich, src_ch = self.store.get_rich(row["mid"])
         target_ch = src_ch or self.channel
+        if self.spaces:
+            require(target_ch in self.spaces.allowed(self.bot.bot_id), "discord_space_scope")
         self.store.move(row, "posting")
         try:
-            if rich and row["part"] + 1 == len(chunks) and hasattr(self.http, "post_rich"):
+            if rich and not rich.get("archive_after_reply") and row["part"] + 1 == len(chunks) and hasattr(self.http, "post_rich"):
                 receipt = self.http.post_rich(target_ch, row["mid"], chunk, nonce,
                                               components=rich.get("components"), embeds=rich.get("embeds"))
             else:
@@ -897,9 +1172,13 @@ class Bridge:
                 and origin.get("message_id") == row["mid"] and origin.get("channel_id", target_ch) == target_ch
                 and result.get("content") == chunks[row["part"]], "discord_receipt_mismatch")
         if row["part"] + 1 == len(chunks):
+            rich, _ = self.store.get_rich(row["mid"])
+            if rich and rich.get("archive_after_reply"):
+                require(self.spaces and target_ch in self.spaces.allowed(self.bot.bot_id), "discord_space_scope")
+                self.http.modify_channel(target_ch, archived=True)
             self.store.move(row, "done", sent=sent, output=None, error=None)
             self.store.settle_owe(row["mid"])
-            if hasattr(self.http, "add_reaction"):
+            if not (rich and rich.get("archive_after_reply")) and hasattr(self.http, "add_reaction"):
                 with suppress(Exception):
                     self.http.add_reaction(target_ch, row["mid"], "✅")
         else:
@@ -938,22 +1217,36 @@ class Bridge:
         if not (self.home / "decisions.sqlite3").exists():
             return
         res = decisions.DecisionStore(self.home).tick()
+        if self.spaces:
+            self._invite_questions()
+            self._close_questions()
+            return
         for dec in res["auto_settled"]:
+            if dec.get("platform") != "discord" or dec.get("channel_id") != self.channel:
+                continue
             nonce = hashlib.sha256(f"{self.store.scope}/auto/{dec['id']}".encode()).hexdigest()[:24]
             with suppress(Exception):
                 self.http.post(dec.get("channel_id") or self.channel, None,
                                f"⏱️ 180초 경과 자동 결정 (`{dec['id'][:8]}`): {dec['title']} -> `{dec['answers']}`", nonce)
 
     def process(self, stop=None):
-        steps = (("queued", self.submit), ("waiting", self.poll), ("reply", self.post), ("confirm", self.confirm))
+        self.tick_governance()
+        steps = (("queued", self.submit), ("round", lambda row: discord_spaces.advance_round(self, row)),
+                 ("waiting", self.poll), ("reply", self.post), ("confirm", self.confirm))
         rows = self.store.pull()
         if any(r["state"] == "waiting" for r in rows) and hasattr(self.http, "typing"):
             if time.monotonic() - self._last_typing >= 8.0:
                 self._last_typing = time.monotonic()
                 with suppress(Exception):
-                    self.http.typing(self.channel)
+                    waiting = next(r for r in rows if r["state"] == "waiting")
+                    target = self.store.get_rich(waiting["mid"])[1] or self.channel
+                    if not self.spaces or target in self.allowed:
+                        self.http.typing(target)
         for row in rows:
             try:
+                if self.spaces:
+                    target = self.store.get_rich(row["mid"])[1] or self.channel
+                    require(target in self.allowed, "discord_space_scope")
                 for state, step in steps:
                     if stop is not None and stop.is_set():
                         return
@@ -962,15 +1255,15 @@ class Bridge:
                         if state == "confirm":
                             return  # One Discord write per bot per cycle.
             except DiscordError as exc:
+                if row["state"] == "submitting":
+                    self.store.move(row, "held", prompt=None, error=exc.code)
                 if exc.code == "discord_not_found" and row["state"] == "confirm":
                     self.store.move(row, "held", error="reply_no_longer_visible")
                 raise
             except Problem as exc:
-                if exc.code == "connection_or_reply_unconfirmed" and row["state"] in ("queued", "waiting"):
+                if exc.code == "connection_or_reply_unconfirmed" and row["state"] in ("queued", "waiting", "round"):
                     raise
                 self.store.move(row, "held", prompt=None, error="discord_validation_failed")
-        with suppress(Exception):
-            self.tick_governance()
         if stop is None or not stop.is_set():
             self.mirror()
 
@@ -990,12 +1283,19 @@ def listen(bridge, stop, interval):
         import ws_client
 
         def on_dispatch(ev_name, data):
+            if data.get("guild_id") != bridge.bot.guild_id:
+                return
             if ev_name == "INTERACTION_CREATE":
-                with suppress(Exception):
+                with suppress(Problem, DiscordError):
                     bridge.handle_interaction(data)
+            elif ev_name == "MESSAGE_CREATE" and data.get("author", {}).get("id") == bridge.bot.owner_id:
+                with bridge._dirty_lock:
+                    bridge._dirty.add(data.get("channel_id"))
+            else:
+                return
             wake.set()
 
-        gw = ws_client.DiscordGateway(bridge.bot.token, on_dispatch, http_client=bridge.http)
+        gw = ws_client.DiscordGateway(bridge.bot.token, on_dispatch, http_client=bridge.http, intents=513)
         threading.Thread(target=gw.run_forever, daemon=True, name="discord-gw-" + bridge.bot.bot_id[-6:]).start()
     try:
         while not stop.is_set():
@@ -1026,7 +1326,10 @@ def listen(bridge, stop, interval):
                 show(bridge.bot, "internal_error")
                 return
             if gw is not None:
-                wake.wait(delay)
+                if delay > interval:
+                    stop.wait(delay)
+                else:
+                    wake.wait(delay)
                 wake.clear()
             else:
                 stop.wait(delay)
@@ -1037,8 +1340,9 @@ def listen(bridge, stop, interval):
 
 def register(commands):
     sub = commands.add_parser("discord", help="개인 Discord 봇 연결, Gateway/Cataly 컨트롤 및 배달 확인")
+    sub.add_argument("--bot-home", type=Path, help="이 허브의 채널 설정에 사용할 기존 봇의 허브 홈")
     group = sub.add_subparsers(dest="action", required=True)
-    for entry in ("setup", "guide", "doctor", "status"):
+    for entry in ("setup", "guide", "doctor", "status", "invites", "spaces"):
         group.add_parser(entry)
     run = group.add_parser("run", help="허용한 채널에서 새 소유자 멘션을 받습니다.")
     run.add_argument("--interval", type=int, default=3, choices=range(2, 61), metavar="SECONDS")
@@ -1055,11 +1359,25 @@ def register(commands):
 
 def execute(api, home, action, **args):
     if action == "guide":
-        return discord_setup.guide()
+        return {**discord_setup.guide(), "team": "discord invites → discord spaces → discord doctor → discord run"}
     if action == "setup":
-        return discord_setup.setup(home)
-    bots = discord_setup.load(home)
+        setup = discord_setup.setup(home)
+        setup["team_invites"] = discord_spaces.invites(discord_setup.load(home))
+        setup["next"] = "팀 설정은 team_invites 링크에서 초대를 승인하고 discord spaces를 실행하세요. 단일 채널만 쓰려면 invites 링크를 사용하세요."
+        return setup
+    source = args.get("bot_home")
+    bots = discord_setup.load(home, bot_home=source.expanduser()) if source else discord_setup.load(home)
     folder = home / "discord"
+    if action == "invites":
+        return {"team_invites": discord_spaces.invites(bots)}
+    teams = {}
+    for guild in {bot.guild_id for bot in bots}:
+        if action == "spaces" or os.path.lexists(folder / f"spaces-{guild}.json"):
+            group = [bot for bot in bots if bot.guild_id == guild]
+            require(len({bot.owner_id for bot in group}) == 1, "discord_invalid_owner")
+            teams[guild] = discord_spaces.Spaces(folder, group)
+    if action != "spaces":
+        bots = [teams[b.guild_id].bind(b) if b.guild_id in teams else b for b in bots]
 
     def call(command, values):
         if command == "hub_events":
@@ -1077,9 +1395,13 @@ def execute(api, home, action, **args):
             try:
                 verify_bot(bot, http)
                 messages = http.messages(bot.channel_id, limit=1)
-                result.append({"bot": bot.bot_id, "identity_and_channel": True, "history_observed": bool(messages),
-                               "configured_routes": [m for m in bot.models if m == "auto" or status.get(m, {}).get("configured")],
-                               "gateway": bot.gateway, "write_tested": False, "inference_tested": False})
+                row = {"bot": bot.bot_id, "identity_and_channel": True, "history_observed": bool(messages),
+                       "configured_routes": [m for m in bot.models if m != "auto" and status.get(m, {}).get("configured")],
+                       "gateway": bot.gateway, "write_tested": False, "inference_tested": False}
+                if "auto" in bot.models:
+                    row["auto_routing"] = {"checked": False, "worker_order": worker_order(home, bot),
+                                           "verify": "python3 -B bothub.py routing list"}
+                result.append(row)
             except (Problem, DiscordError) as exc:
                 result.append({"bot": bot.bot_id, "error": exc.code,
                                **({"message": HINTS[exc.code]} if exc.code in HINTS else {})})
@@ -1087,7 +1409,16 @@ def execute(api, home, action, **args):
     if action == "status":
         return {"bots": {bot.bot_id: Journal(folder, bot, False).summary()
                          if (folder / (bot.bot_id + ".sqlite3")).exists() else {"started": False} for bot in bots}}
-    with api.exclusive(folder, "discord_already_running"):
+    with api.exclusive(folder, "discord_already_running"), ExitStack() as leases:
+        if source:
+            for bot in bots:
+                leases.enter_context(api.exclusive(source.expanduser() / "discord", "discord_already_running",
+                                                   filename=f"{bot.bot_id}-{bot.guild_id}.lock"))
+        if action == "spaces":
+            try:
+                return {guild: team.provision() for guild, team in teams.items()}
+            except DiscordError as exc:
+                raise Problem(503, exc.code) from None
         if action in ("recover", "reconcile"):
             bot = next((b for b in bots if b.bot_id == args["bot_id"]), None)
             require(bot is not None, "discord_unknown_bot")
@@ -1097,7 +1428,11 @@ def execute(api, home, action, **args):
             http = DiscordHTTP(bot.token)
             try:
                 verify_bot(bot, http)
-                return Bridge(bot, http, Journal(folder, bot), call, home=home).reconcile(args["message_id"], args["reply_id"])
+                store = Journal(folder, bot)
+                if bot.guild_id in teams:
+                    room = store.get_rich(args["message_id"])[1] or bot.channel_id
+                    require(room in teams[bot.guild_id].allowed(bot.bot_id), "discord_space_scope")
+                return Bridge(bot, http, store, call, home=home).reconcile(args["message_id"], args["reply_id"])
             except DiscordError as exc:
                 raise Problem(503, exc.code) from None
         call("hub_status", {})
@@ -1110,6 +1445,9 @@ def execute(api, home, action, **args):
             bridge = Bridge(bot, DiscordHTTP(bot.token), Journal(folder, bot), call,
                             mirror_threads=bool(args.get("mirror_threads")),
                             mirror_thread=args.get("mirror_thread"), home=home)
+            bridge.spaces = teams.get(bot.guild_id)
+            bridge.single_bot = sum(b.guild_id == bot.guild_id for b in bots) == 1
+            bridge.shared_bot = bool(source)
             threads.append(threading.Thread(target=listen, args=(bridge, stop, args["interval"]), daemon=True))
         try:
             for t in threads:

@@ -56,7 +56,7 @@
   },
   "pickle": {
     "repo": "Picklimation",
-    "commit": "ddadc3c01326610e542a7b2a247166820a82e965",
+    "commit": "846ccd40e5f3b4ec0899fda782987ca8dc4c866d",
     "files": {
       "api_product.py": "d5dd98753bc0ea012ce2270e77725d7a06c03786d3a71d9626a0451cd0961ecc",
       "browser_bridge.py": "f776202d05cd2397e4ad3bbf29ec34310535a7d90c6299a921c7b29c897ff34f",
@@ -85,7 +85,7 @@
   },
   "keyring": {
     "repo": "Keyrimation",
-    "commit": "f6e0468dc29c4163339c00f0393c8ccbf95bd43f",
+    "commit": "ab55a2cc83ad90fa2a0543d82e8eda9a9617f4c6",
     "files": {
       "api_product.py": "cef93d63ff115c06a900f150955f1d559e107d8b49f8d5078851b992ca89deb8",
       "browser_bridge.py": "13454a442b594f245a963c1cbf3ead291f01fa4c0808832bf6ee01c17d79b526",
@@ -114,7 +114,7 @@
   },
   "dots": {
     "repo": "dotomation",
-    "commit": "606035e61ea024f800f60ba42fb687f172a17e3e",
+    "commit": "1c534f976c7ef4f2c57057a190913b2bb117ef3e",
     "files": {
       "tools/dots.py": "5908414387cff0ccd7f6a512ee6f19f59d055614c0b41d9b81e3edeff5b154cf",
       "tools/dots_monitor.py": "899d8c8e2a3494c49089968265ca99d1a00bf167f8c4832457981a3b6af2395a",
