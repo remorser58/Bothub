@@ -16,7 +16,7 @@ import threading
 import time
 import urllib.parse
 
-from core import GRANTS, HINTS, PRODUCTS, SINGLES, NAMES, ROLES, FINAL, UUID, Hub, Routes, Problem, error_body, require, valid_peer
+from core import DEVICE_MODELS, GRANTS, HINTS, PRODUCTS, SINGLES, NAMES, ROLES, FINAL, UUID, Hub, Routes, Problem, error_body, require, valid_peer
 from providers import account_configs, valid_account, _read_json, _secret
 from protocol import rpc, check, peer_spec
 from web import Endpoint, LIMIT
@@ -81,13 +81,13 @@ def piped(limit):
 
 
 def validate_settings(data: dict) -> None:
-    require((DEFAULTS.keys() - {"pickle", "keyring"}) <= data.keys() <= DEFAULTS.keys() | {"peers", "routing", "max_hops"},
+    require((DEFAULTS.keys() - set(DEVICE_MODELS)) <= data.keys() <= DEFAULTS.keys() | {"peers", "routing", "max_hops"},
             "config_fields")
     peers=data.get("peers",[])
     require(isinstance(peers,list) and len(peers)<=32 and all(valid_peer(n) for n in peers)
             and len(set(peers))==len(peers),"invalid_peer")
     for target in PRODUCTS:
-        if target in ("pickle","keyring") and target not in data:
+        if target in DEVICE_MODELS and target not in data:
             continue
         obj=data[target]
         require(type(obj) is dict and type(obj.get("enabled")) is bool,"invalid_route")
@@ -127,24 +127,28 @@ def credential_path(home: Path, name: str) -> Path:
     return home/("peer-"+name+".key")
 
 
-def load(home):
+def load(home, *, connecting=()):
     validate(home, True)
     path=home/"config.json"
     validate(path)
     data=_read_json(path.read_bytes())
     validate_settings(data)
-    for optional_route in ("pickle","keyring"):
+    for optional_route in DEVICE_MODELS:
         if optional_route not in data:
             data[optional_route]=dict(DEFAULTS[optional_route])
     tokens={}
     for name in ("owner",*PRODUCTS,*data.get("peers",[])):
         p=credential_path(home,name)
-        if name in ("pickle","keyring") and not data[name]["enabled"] and not p.exists():
+        if name in DEVICE_MODELS and not data[name]["enabled"] and not p.exists():
             continue
         validate(p)
         k=_secret(p)
         require(re.fullmatch(r"[a-zA-Z0-9_-]{43}",k) and k not in tokens.values(),"invalid_key")
         tokens[name]=k
+    # connect is owner-only. Explicitly selected optional routes need no new peer key or config edit.
+    for name in DEVICE_MODELS:
+        if name in connecting and not data[name]["enabled"]:
+            data[name] = {**DEFAULTS[name], **data[name], "enabled": True}
     backends=Routes(data)
     return Hub(home/"ledger.sqlite3",backends,data["edges"],data["dispatch_cap_5h"]),tokens,data["chat_wait"]
 
@@ -175,7 +179,7 @@ def explained(check):
 
 def doctor(home,targets=None):
     from onboarding import account_evidence, inspect_route
-    hub,_,_=load(home)
+    hub,_,_=load(home, connecting=targets or ())
     status=hub.status("owner")
     checks={}
     for name,cfg in hub.routes.settings.items():
@@ -199,6 +203,22 @@ def doctor(home,targets=None):
             if name=="dots":
                 ready=sum(row["state"]=="ready" for row in observed.values())
                 check["state"]="ready" if ready==len(members) else "degraded" if ready else "blocked"
+        # Provider connectivity can recover while dispatch is still held in this hub.
+        blocked=None
+        if status[name]["paused"]:
+            check["hub_paused"]=status[name]["paused"]
+            blocked="route_paused"
+        elif not members and status[name].get("unnamed_holds"):
+            check["unnamed_holds"]=status[name]["unnamed_holds"]
+            blocked="account_hold_unnamed"
+        elif members and any(m["paused"] for m in members):
+            available=check.get("provider_accounts", {})
+            if not any(not m["paused"] and available.get(m["account"], {}).get("state") != "blocked"
+                       for m in members):
+                blocked="accounts_paused"
+        if blocked:
+            check["state"]="blocked"
+            check.setdefault("error",blocked)
         checks[name]=check
     return {name:explained(check) for name,check in checks.items()}
 
@@ -208,7 +228,7 @@ def start(home,host,*,providers=None,keyless=False):
     if host:
         peer_spec(host)
     with exclusive(home),ExitStack() as stack:
-        hub,auth,chat_wait=load(home)
+        hub,auth,chat_wait=load(home, connecting=providers or ())
         owner=stack.enter_context(listener(owner_port,hub,{"owner":auth["owner"]},True,
                                            chat_wait=chat_wait,keyless=keyless))
         if providers is not None:
@@ -222,6 +242,7 @@ def start(home,host,*,providers=None,keyless=False):
                 if name not in providers:
                     hub.routes.settings[name]={"enabled":False}
             hub.edges.clear()
+            hub.peers = frozenset()
         services=[owner]
         if providers is None and (hub.edges or hub.peers):
             # Every agent key reaches its own results and threads. Delegation still needs an edge.
@@ -368,8 +389,10 @@ def main():
     cmds=ap.add_subparsers(dest="cmd",required=True)
     init_cmd=cmds.add_parser("init",help="Initialize Bot Hub (add --all to configure providers, Mnemopi, and automation defaults).")
     init_cmd.add_argument("--all",action="store_true")
-    for c in ("status","omp","doctor"):
+    for c in ("status","omp"):
         cmds.add_parser(c)
+    doctor_cmd = cmds.add_parser("doctor", help="설정 및 공급자 연결 상태 확인")
+    doctor_cmd.add_argument("--only", choices=SINGLES, help="connect로 임시 실행 중인 제품도 설정 변경 없이 확인")
     up_cmd=cmds.add_parser("up",help="Unified product supervisor: Hub HTTP/Portal/MCP + managed siblings + bridges + subdots.")
     up_cmd.add_argument("--public-host",type=str.lower)
     up_cmd.add_argument("--no-keyless-chat",dest="keyless_chat",action="store_false")
@@ -579,7 +602,7 @@ def main():
         import bothub_product
         return bothub_product.render_service(home,args["target"],out=args.get("out"))
     if cmd=="doctor":
-        return doctor(home)
+        return doctor(home, targets=(args["only"],) if args["only"] else None)
     if cmd=="serve":
         return start(home,args["public_host"],keyless=args["keyless_chat"])
     if cmd=="mcp":

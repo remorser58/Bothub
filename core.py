@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import sqlite3
 import stat
 import threading
@@ -22,7 +23,9 @@ PRODUCTS = {"duet":"duetomation", "muse":"musemation", "pickle":"picklimation", 
             "dots":"dotomation","gemini":"gemination"}
 NAMES = {v:k for k,v in PRODUCTS.items()} | {k:k for k in PRODUCTS} | {"auto":"auto"}
 NAMES.update({alias: name for name in PRODUCTS for alias in (name+"2api", name.title()+"2api")})
-SINGLES = ("duet", "muse", "pickle", "keyring")
+DEVICE_MODELS = ("pickle", "keyring")
+SINGLES = ("duet", "muse", *DEVICE_MODELS)
+JELLY_POLICIES = ("free_quota_only", "jelly_spend_opt_in")
 BROWSER = re.compile(r"browser:[0-9a-f]{64}")
 DEVICE = re.compile(r"(?:macos|droid|aside|cdp):[0-9a-f]{64}")
 # A browser pool sends through its own profiles, or through a browser its owner already signed in to.
@@ -149,8 +152,8 @@ HINTS = {
     "invalid_account_pool": "Configure 1 to 32 different account aliases using lower-case letters, digits, _ or -. "
                             "Give each Dots member its registered agent, dot, project and control socket.",
     "upstream_account_paused": "Check this member's limit or pause at the provider, then resume the member.",
-    "accounts_unavailable": "Check the selected members in /v1/accounts and browser logins in /v1/readiness. "
-                            "The selected pool or account cannot accept work right now.",
+    "accounts_unavailable": "Check the worker connection, account holds in /v1/accounts and the device or "
+                            "browser status in /v1/readiness.",
     "queue_full": "Wait for queued jobs on this route to finish.",
     "not_configured": "Enable and configure this route in config.json, then restart the hub.",
     "preflight_unavailable": "Start the provider's local server, then try again with the same key.",
@@ -188,12 +191,14 @@ HINTS = {
     "route_changed": "The route's key or settings changed after the job was queued. A blocked job was never "
                      "sent. An uncertain job had started: check the provider for it before sending again.",
     "wrong_provider": "The local server on that port is not the expected provider. Check the port and key file.",
+    "managed_source_mismatch": "Restore the provider version listed in pins.json or start the provider separately "
+                               "and run up --no-siblings.",
     "workspace_disabled": "The provider's server was not started with the access this job asks for: "
                           "--workspace for read, --allow-write for write, --allow-exec for exec.",
     "duet_consent_unbound": "Duetomation named no billing approval. Nothing was sent.",
     "muse_transport_changed": "Musemation now uses another transport than the job pinned. Nothing was sent. Send it again.",
     "pickle_transport_changed": "Picklimation now uses another transport than the job pinned. Nothing was sent. Send it again.",
-    "keyring_transport_changed": "Keyrimation now uses another transport than the job pinned. Nothing was sent. Send it again.",
+    "keyring_transport_changed": "The Keyrimation transport or Jelly policy changed. Check the settings before sending again.",
     "invalid_device_transport": "The stored route of this job names an unknown Pickle or Keyring device transport.",
     "invalid_pickle_transport": "The stored route of this job names an unknown Picklimation transport.",
     "invalid_keyring_transport": "The stored route of this job names an unknown Keyrimation transport.",
@@ -325,8 +330,8 @@ HINTS = {
     # connect, verify and web-check.
     "duet_disabled": "Duet is disabled in config.json. Enable it before connect.",
     "muse_disabled": "Muse is disabled in config.json. Enable it before connect.",
-    "pickle_disabled": "Pickle is disabled in config.json. Enable it in config.json before connect.",
-    "keyring_disabled": "Keyring is disabled in config.json. Enable it in config.json before connect.",
+    "pickle_disabled": "Use connect --only pickle for one session or enable pickle in config.json.",
+    "keyring_disabled": "Use connect --only keyring for one session or enable keyring in config.json.",
     "duet_local_check_failed": "Duetomation's local server did not pass the check. Read its output, then run "
                                "connect again.",
     "muse_local_check_failed": "Musemation's local server did not pass the check. Read its output, then run "
@@ -348,7 +353,7 @@ HINTS = {
     "overlapping_private_storage": "Providers and the hub must each keep their keys in a different folder.",
     "connect_port_collision": "The ports of the hub and of the providers must all differ and lie between 1 "
                               "and 65535.",
-    "invalid_verification_key": "Pass duet or muse and a key of 1 to 72 characters from a-z, A-Z, 0-9 and ._:-.",
+    "invalid_verification_key": "Pass duet, muse, pickle or keyring and a key of 1 to 72 characters from a-z, A-Z, 0-9 and ._:-.",
     "verification_route_mismatch": "The job under this key is not an owner request to that provider. Use the "
                                    "key that connect printed.",
     "manual_muse_only": "web-check works for muse only.",
@@ -669,7 +674,12 @@ class _HTTPPool:
             while bucket:
                 conn = bucket.pop()
                 if conn.sock is not None:
+                    # A sibling closes idle connections. Discard EOF before writing any request bytes.
+                    if select.select([conn.sock], [], [], 0)[0]:
+                        conn.close()
+                        continue
                     conn.timeout = timeout
+                    conn.sock.settimeout(timeout)
                     return conn
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
         conn.connect()
@@ -691,7 +701,7 @@ _POOL = _HTTPPool()
 
 
 def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None, device_transport=None,
-           wait=0, token=None):
+           jelly_policy=None, wait=0, token=None):
     port = cfg["port"]
     if token is None:
         token = _secret(cfg["key_file"])
@@ -706,10 +716,14 @@ def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None
         headers["X-Muse-Transport"] = muse_transport
     if device_transport is not None:
         dev_model, transport_val = device_transport
-        require(dev_model in ("pickle", "keyring") and (transport_val == "connector"
+        require(dev_model in DEVICE_MODELS and (transport_val == "connector"
                 or isinstance(transport_val, str) and DEVICE.fullmatch(transport_val)),
                 "invalid_device_transport")
         headers["X-Pickle-Transport" if dev_model == "pickle" else "X-Keyring-Transport"] = transport_val
+    if jelly_policy is not None:
+        require(device_transport and device_transport[0] == "keyring" and jelly_policy in JELLY_POLICIES,
+                "invalid_keyring_transport")
+        headers["X-Keyring-Jelly-Policy"] = jelly_policy
     if key:
         headers["Idempotency-Key"] = key
     timeout = 6 + wait
@@ -724,6 +738,7 @@ def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None
                 res = conn.getresponse()
                 require(res.headers.get_content_type()=="application/json", "upstream_protocol",502)
                 data = _read_json(res.read(1024*1024+1))
+                require(res.length in (None, 0), "upstream_protocol", 502)
                 require(token not in json.dumps(data), "upstream_secret",502)
                 conn_hdr = (res.getheader("Connection") or "").lower()
                 keep = not res.will_close and conn_hdr != "close" and res.status < 400
@@ -738,16 +753,29 @@ def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None
 
 
 def single_status(model, job, handle=None, account=None):
-    uid = job["id"]
-    require(str(uuid.UUID(uid))==uid and (handle is None or uid==handle)
-            and job["model"]==PRODUCTS[model] and (account is None or job.get("account")==account),
+    uid = job.get("id")
+    require(isinstance(uid, str) and UUID.fullmatch(uid) and (handle is None or uid==handle)
+            and job.get("model")==PRODUCTS[model] and (account is None or job.get("account")==account)
+            and ("account" not in job or valid_account(model, job["account"])) and "error" not in job,
             "invalid_receipt",502)
-    state = job["state"]
+    state = job.get("state")
+    # A provider can mark an observed answer uncertain. Quarantine it without publishing the text.
+    require(state in ("completed", "uncertain") or "output" not in job, "invalid_receipt", 502)
+    if model in DEVICE_MODELS or "dispatch_started" in job:
+        accepted = job.get("accepted_at")
+        require("accepted_at" in job and (accepted is None or type(accepted) is int)
+                and job.get("dispatch_started") is (accepted is not None)
+                and (state not in ("running", "completed") or accepted is not None)
+                and (state not in ("queued", "offered") or accepted is None), "invalid_receipt", 502)
+        if state in ("expired", "cancelled") and accepted is not None:
+            return dict(state="uncertain", error="delivery_unconfirmed")
+        if model in DEVICE_MODELS and (accepted is not None or state == "offered"):
+            require("account" in job, "invalid_receipt", 502)
     if state in ("queued","offered","running"):
         return dict(state="running",handle=uid)
-    require(state in FINAL,"invalid_state",502)
+    require(isinstance(state, str) and state in FINAL and state != "blocked","invalid_state",502)
     if state == "completed":
-        return dict(state=state,output=valid_text(job["output"],65536))
+        return dict(state=state,output=valid_text(job.get("output"),65536))
     return dict(state=state,error=state)
 
 
@@ -764,9 +792,12 @@ class Routes:
         None: it takes jobs. A sibling that names no stop of its route is asked at the send."""
         code, body = remote(self.settings[name],"/v1/accounts",token=token)
         rows = body.get("data") if code==200 and body.get("object")=="list" else None
-        require(isinstance(rows,list) and len(rows)<=32 and
-                all(isinstance(r,dict) and isinstance(r.get("account"),str) for r in rows),
+        require(isinstance(rows,list) and 1<=len(rows)<=32 and "error" not in body and
+                all(isinstance(r,dict) and valid_account(name,r.get("account"))
+                    and (name not in DEVICE_MODELS or "paused" in r) for r in rows)
+                and len({r["account"] for r in rows})==len(rows),
                 "preflight_unavailable",503)
+        # Older Muse and Duet workers omit paused when no hold is reported.
         return body.get("paused"), {r["account"]:r.get("paused") for r in rows}
 
     def _own_stop(self, name, account, token):
@@ -778,30 +809,26 @@ class Routes:
             return True
         return account not in stops or stops[account] is not None
 
-    def admission(self, name, ws, members):
+    def admission(self, name, ws, members, *, require_ready=False):
         """The route's binding and the members that can take a new job now, as groups in order of
         preference, each in config order.
         Reads only. A member its provider has stopped, capped or does not know is left out, so no
         job is pinned to it. A stop of the whole provider still refuses the send for every member."""
         record = {}
         later = []  # members to use only when no preferred one is free
-        binding = self.precheck(name, ws, record=record)
+        binding = self.precheck(name, ws, record=record, require_ready=require_ready)
         try:
             if name in SINGLES:
                 registered = set(self.registered(record))
                 known = [a for a in members if a in registered]
-                if record["transport"][PRODUCTS[name]].startswith("browser:"):
-                    idle,busy = record["browser_availability"]
-                    # An idle profile is preferred to one that has just answered.
-                    ready = [a for a in known if a in idle]
-                    later = [a for a in known if a in busy]
-                elif DEVICE.fullmatch(record["transport"][PRODUCTS[name]]):
-                    idle,busy = record["device_availability"]
+                if "availability" in record:
+                    idle,busy = record["availability"]
                     ready = [a for a in known if a in idle]
                     later = [a for a in known if a in busy]
                 else:
                     whole, stops = self._stops(name)
-                    ready = [a for a in known if not whole and a in stops and stops[a] is None]
+                    require(stops.keys() == registered, "preflight_unavailable", 503)
+                    ready = [a for a in known if whole is None and stops[a] is None]
                 require(ready or later or not known,"accounts_unavailable",409)
             elif name=="gemini":
                 states = record["worker_accounts"]
@@ -875,74 +902,76 @@ class Routes:
 
     def capabilities(self, name):
         require(name in SINGLES, "wrong_provider")
-        cfg = self.settings[name]
-        status, cap = remote(cfg,"/v1/capabilities")
-        valid = ("connector","gadget") if name=="muse" else ("connector",)
+        status, cap = remote(self.settings[name], "/v1/capabilities")
+        provider = PRODUCTS[name]
         routes = cap.get("transport")
-        require(status==200 and cap.get("fallback") is False and isinstance(routes,dict)
-                and routes.keys()=={PRODUCTS[name]},"wrong_provider",503)
-        transport = routes[PRODUCTS[name]]
-        if transport not in valid:
-            api = cap.get("api_product")
-            if name in ("duet", "muse"):
-                require(isinstance(transport,str) and BROWSER.fullmatch(transport)
-                        and isinstance(api,dict) and api.get("name")==name.title()+"2api"
-                        and api.get("browser_session") in BROWSER_SESSIONS
-                        and api.get("backend")=="browser" and api.get("fallback") is False
-                        and api.get("browser_binding")==transport.partition(":")[2]
-                        and api.get("browser_accounts")==self.registered(cap),"wrong_provider",503)
-            else:
-                kind = transport.partition(":")[0] if isinstance(transport, str) else ""
-                product_name = "Pickle2api" if name == "pickle" else "Keyring2api"
-                require(isinstance(transport, str) and DEVICE.fullmatch(transport), "wrong_provider", 503)
-                if api is not None:
-                    require(isinstance(api, dict) and api.get("name") == product_name
-                            and api.get("backend") == kind and api.get("fallback") is False
-                            and api.get("device_binding") == transport.partition(":")[2]
-                            and api.get("device_accounts") == self.registered(cap), "wrong_provider", 503)
-                else:
-                    require(cap.get("object") == PRODUCTS[name] + ".capabilities" and self.registered(cap),
-                            "wrong_provider", 503)
+        require(status == 200 and cap.get("fallback") is False and isinstance(routes, dict)
+                and routes.keys() == {provider} and "error" not in cap, "wrong_provider", 503)
+        transport = routes[provider]
+        require(isinstance(transport, str), "wrong_provider", 503)
+        kind, _, binding = transport.partition(":")
+        api = cap.get("api_product")
+        if name in DEVICE_MODELS:
+            require(cap.get("object") == provider + ".capabilities"
+                    and (transport == "connector" or DEVICE.fullmatch(transport)), "wrong_provider", 503)
+            members = self.registered(cap)
+            if name == "keyring":
+                require(cap.get("keyring_jelly_policy") in JELLY_POLICIES, "wrong_provider", 503)
+            # Plain server.py and the product entry point expose the same transport and workers.
+            if "api_product" in cap:
+                require(isinstance(api, dict) and api.get("name") == name.title() + "2api"
+                        and api.get("backend") == kind and api.get("fallback") is False
+                        and api.get("device_binding") == (binding or None)
+                        and api.get("device_accounts") == (members if binding else None)
+                        and (name != "keyring" or api.get("keyring_jelly_policy") == cap["keyring_jelly_policy"]),
+                        "wrong_provider", 503)
+        elif transport != "connector" and not (name == "muse" and transport == "gadget"):
+            require(BROWSER.fullmatch(transport) and isinstance(api, dict) and api.get("name") == name.title()+"2api"
+                    and api.get("browser_session") in BROWSER_SESSIONS
+                    and api.get("backend") == "browser" and api.get("fallback") is False
+                    and api.get("browser_binding") == binding
+                    and api.get("browser_accounts") == self.registered(cap), "wrong_provider", 503)
         return cap
 
-    def _device_availability(self, name: str, kind: str, accounts: list[str]) -> tuple[set[str], set[str]]:
+    def _availability(self, name, kind, cap, *, record=None):
         code, info = remote(self.settings[name], "/v1/readiness")
-        profiles = info.get("device_accounts")
-        expected_obj = ("pickle2api.readiness" if name == "pickle" else "keyring2api.readiness")
-        require(code in (200, 503) and info.get("object") in (name + "2api.readiness", expected_obj)
+        members = set(self.registered(cap))
+        require(code in (200, 503) and info.get("ready") is (code == 200)
+                and info.get("object") == name + "2api.readiness" and "error" not in info
                 and info.get("transport") == kind and info.get("provider") == PRODUCTS[name]
-                and isinstance(profiles, dict) and profiles.keys() == set(accounts),
+                and (name not in DEVICE_MODELS or (info.get("code") == "ready") == (code == 200))
+                and (name != "keyring" or info.get("keyring_jelly_policy") == cap["keyring_jelly_policy"]),
                 "preflight_unavailable", 503)
+        if kind == "connector":
+            ready = info.get("ready_accounts")
+            require(isinstance(ready, list) and bool(ready) == (code == 200) and all(isinstance(a, str) for a in ready)
+                    and len(ready) == len(set(ready)) and set(ready) <= members,
+                    "preflight_unavailable", 503)
+            if record is not None:
+                reason = info.get("code") if code == 503 else "connector_requires_worker"
+                record["account_state"] = {a: "ready" if a in ready else reason for a in members}
+            return set(ready), set()
+        browser = kind == "browser"
+        profiles = info.get("browser_accounts" if browser else "device_accounts")
+        require(isinstance(profiles, dict) and profiles.keys() == members, "preflight_unavailable", 503)
         idle, busy = set(), set()
         for alias, state in profiles.items():
             require(isinstance(state, dict) and state.get("transport") == kind
-                    and state.get("provider") == PRODUCTS[name], "preflight_unavailable", 503)
-            if code == 200 and info.get("ready") is True and state.get("ready") is True and state.get("code") == "ready":
+                    and state.get("provider") == PRODUCTS[name]
+                    and (name != "keyring" or "jelly_policy" not in state
+                         or state["jelly_policy"] == cap["keyring_jelly_policy"]),
+                    "preflight_unavailable", 503)
+            if name == "duet" and state.get("account_identity_verified") is not True:
+                continue
+            if code == 200 and state.get("ready") is True and state.get("code") == "ready":
                 idle.add(alias)
-            elif state.get("ready") is False and state.get("code") in DEVICE_LATER:
+            elif state.get("ready") is False and state.get("code") in (BROWSER_LATER if browser else DEVICE_LATER):
                 busy.add(alias)
+        if record is not None and name in DEVICE_MODELS:
+            record["account_state"] = {a: state.get("code") for a, state in profiles.items()}
         return idle, busy
 
-    def _browser_availability(self, name: str, accounts: list[str]) -> tuple[set[str],set[str]]:
-        # The product combines login, account holds and route limits in each profile's status.
-        code, info = remote(self.settings[name],"/v1/readiness")
-        profiles = info.get("browser_accounts")
-        require(code in (200,503) and info.get("object")==name+"2api.readiness"
-                and info.get("transport")=="browser" and info.get("provider")==PRODUCTS[name]
-                and isinstance(profiles,dict) and profiles.keys()==set(accounts),"preflight_unavailable",503)
-        idle,busy=set(),set()
-        for alias,state in profiles.items():
-            require(isinstance(state,dict) and state.get("transport")=="browser"
-                    and state.get("provider")==PRODUCTS[name],"preflight_unavailable",503)
-            if name=="duet" and state.get("account_identity_verified") is not True:
-                continue
-            if code==200 and info.get("ready") is True and state.get("ready") is True and state.get("code")=="ready":
-                idle.add(alias)
-            elif state.get("ready") is False and state.get("code") in BROWSER_LATER:
-                busy.add(alias)
-        return idle,busy
-
-    def precheck(self, name, ws, *, account=None, record=None):
+    def precheck(self, name, ws, *, account=None, record=None, require_ready=False):
         cfg = self.settings.get(name,{})
         require(cfg and cfg.get("enabled",True) is True,"not_configured",503)
         try:
@@ -961,10 +990,12 @@ class Routes:
                 return identity
             cap = self.capabilities(name)
             if record is not None:
-                record.update(cap)
+                record.update({k: cap[k] for k in ("transport", "worker_accounts", "connection", "duet_billing",
+                                                   "keyring_jelly_policy") if k in cap})
             transport = cap["transport"][PRODUCTS[name]]
-            if transport.startswith("browser:") or DEVICE.fullmatch(transport):
+            if ":" in transport:
                 require(ws=="none","workspace_disabled",403)
+            if name != "duet" or transport != "connector":
                 identity += ":" + transport
             if name == "duet":
                 require(cap.get("duet_billing") in ALLOWED_BILLING,
@@ -973,25 +1004,20 @@ class Routes:
                 require(isinstance(epoch,str) and re.fullmatch("[0-9a-f]{32}",epoch),
                         "duet_consent_unbound",403)
                 identity += ":" + cap["duet_billing"] + ":" + epoch
-            elif not (transport.startswith("browser:") or DEVICE.fullmatch(transport)):
-                identity += ":" + transport
+            elif name == "keyring":
+                identity += ":" + cap["keyring_jelly_policy"]
             if ws != "none":
                 # The server must allow at least the grant this job asks for.
                 require(cap.get("workspace") in GRANTS[GRANTS.index(ws):],"workspace_disabled",403)
             if account is not None:
                 require(account in self.registered(cap),"unknown_account",409)
-            if transport.startswith("browser:"):
-                idle,busy = self._browser_availability(name,cap["worker_accounts"])
+            # Explicit connector jobs may queue before a worker connects. Auto must see a live worker.
+            if ":" in transport or (require_ready and name in DEVICE_MODELS):
+                idle,busy = self._availability(name, transport.partition(":")[0], cap, record=record)
+                if record is not None:
+                    record["availability"] = idle,busy
                 require((idle or busy) and (account is None or account in idle or account in busy),
                         "accounts_unavailable",409)
-                if record is not None:
-                    record["browser_availability"]=idle,busy
-            elif DEVICE.fullmatch(transport):
-                idle,busy = self._device_availability(name,transport.partition(":")[0],cap["worker_accounts"])
-                require((idle or busy) and (account is None or account in idle or account in busy),
-                        "accounts_unavailable",409)
-                if record is not None:
-                    record["device_availability"]=idle,busy
             return identity
         except Problem:
             raise
@@ -1025,23 +1051,35 @@ class Routes:
         if remaining < 5:
             return dict(state="expired",error="deadline")
         body["ttl_seconds"] = remaining
-        epoch=row["route"].rsplit(":",1)[-1] if model=="duet" else None
-        transport=row["route"].partition(":")[2] if model=="muse" else None
-        dev_transport=(model,row["route"].partition(":")[2]) if model in ("pickle","keyring") and ":" in row["route"] else None
+        policy = row["route"].rsplit(":", 1)[-1]
+        transport = self._transport(row)
         if model=="duet":
-            # A verified Duet route without a browser binding is a connector. Pin it too.
-            body["expected_transport"]=self._browser_transport(row) or "connector"
-        code, job = remote(self.settings[model],"/v1/jobs",body,"bothub-"+row["id"],epoch,
-                           muse_transport=transport,device_transport=dev_transport,token=token)
-        err = job.get("error",{}).get("code") if isinstance(job, dict) else None
-        if code==409 and err in ("muse_transport_changed","pickle_transport_changed","keyring_transport_changed"):
-            return dict(state="blocked",error=err)
+            body["expected_transport"] = transport
+        code, job = remote(self.settings[model], "/v1/jobs", body, "bothub-" + row["id"],
+                           policy if model == "duet" else None, token=token,
+                           muse_transport=transport if model == "muse" else None,
+                           device_transport=(model, transport) if model in DEVICE_MODELS else None,
+                           jelly_policy=policy if model == "keyring" else None)
         if code not in (200,201):
-            if err == "duet_consent_changed" or (code==409 and err=="duet_transport_changed"):
+            error = job.get("error")
+            require(isinstance(error, dict) and isinstance(error.get("code"), str) and error["code"]
+                    and not {"id", "state", "output"}.intersection(job) and "job_id" not in error,
+                    "invalid_receipt", 502)
+            err = error["code"]
+            if code == 409 and model != "duet" and err == model + "_transport_changed":
+                return dict(state="blocked", error=err)
+            if model == "duet" and ((code == 403 and err == "duet_consent_changed")
+                                    or (code == 409 and err == "duet_transport_changed")):
                 return dict(state="blocked",error="route_changed")
-            if err == "duet_credit_source_unverified":
+            if model == "duet" and code == 403 and err == "duet_credit_source_unverified":
                 return dict(state="blocked",error=err)
             stops = ("quota_exhausted","login_required","uncertain")
+            if err == "idempotency_conflict":
+                raise Problem(502, "invalid_receipt")
+            if model in DEVICE_MODELS and code == 503 and error.get("scope") in ("account", "route") and err not in stops:
+                return dict(state="blocked", error="accounts_unavailable")
+            if err == "device_account_unsupported" and model in DEVICE_MODELS:
+                err = "unknown_account"
             if account is not None and err in ("manual","accounts_paused","account_dispatch_cap","unknown_account",*stops):
                 # A sibling names a stop of the route and a stop of one worker account alike, and says
                 # in scope which it is. The member is held here only for its own stop. A stop of the
@@ -1059,24 +1097,30 @@ class Routes:
             if code in (400,401,403,409,413,429):
                 return dict(state="failed",error="upstream_rejected")
             raise ValueError("delivery")
-        require(job.get("role")==row["role"] and job.get("workspace")==row["workspace"])
-        self._check_transport(row, job)
+        self._check_receipt(row, job)
         return single_status(model,job,account=account)
 
     @staticmethod
-    def _browser_transport(row) -> str | None:
-        # A Duet browser route or bound device route retains its transport binding at the start.
+    def _transport(row) -> str:
         tail = row["route"].partition(":")[2]
-        binding = BROWSER.match(tail) or DEVICE.match(tail)
-        return binding.group() if binding else None
+        if row["model"] == "duet":
+            # A consent epoch follows the optional browser binding.
+            return tail.rsplit(":", 2)[0] if tail.startswith("browser:") else "connector"
+        if row["model"] == "keyring":
+            transport, _, policy = tail.rpartition(":")
+            if policy in JELLY_POLICIES:
+                return transport
+            # Older in-flight jobs have no policy suffix. They can still be polled.
+        return tail
 
-    def _check_transport(self, row, job) -> None:
-        actual = job.get("transport")
-        binding = self._browser_transport(row)
-        if binding:
-            require(actual==binding,"invalid_receipt",502)
-        elif isinstance(actual,str):
-            require(not actual.startswith(("browser:","macos:","droid:","aside:","cdp:")),"invalid_receipt",502)
+    def _check_receipt(self, row, job):
+        expected = self._transport(row)
+        # Legacy connectors omitted transport. V1 unpooled status reads also omitted the grant.
+        legacy = row["model"] in ("muse", "duet") and expected == "connector" and "transport" not in job
+        require(legacy or job.get("transport") == expected, "invalid_receipt", 502)
+        if legacy and row["handle"] and row["account"] is None and "role" not in job and "workspace" not in job:
+            return
+        require(job.get("role") == row["role"] and job.get("workspace") == row["workspace"], "invalid_receipt", 502)
 
     def runs(self, row, after=0):
         """One page of the provider's record of the commands this job ran. Nothing is sent to a model."""
@@ -1107,7 +1151,7 @@ class Routes:
         else:
             code, job = remote(self.settings[model],f"{path}?wait={wait}",wait=wait,token=token)
         require(code==200)
-        self._check_transport(row, job)
+        self._check_receipt(row, job)
         result=single_status(model,job,handle,account)
         if (cancel and result["state"] in ("expired","cancelled") and job.get("dispatch_started") is False
                 and "accepted_at" in job and job["accepted_at"] is None):
@@ -1445,20 +1489,24 @@ class Hub:
             if self._count(db, target, now) >= self.cap:
                 continue
             if target in self.peers:
-                eligible.append(target)
+                eligible.append((target, {}))
                 continue
-            members = account_configs(target, self.routes.settings.get(target, {}))
-            fixed = fixed_account(target, self.routes.settings.get(target, {}))
+            cfg = self.routes.settings.get(target, {})
+            if not cfg.get("enabled", True):
+                continue
+            members = account_configs(target, cfg)
+            fixed = fixed_account(target, cfg)
             if members:
                 acct_holds = {r[0] for r in db.execute("SELECT account FROM account_holds WHERE model=?", (target,))}
-                if all(a in acct_holds for a in members):
+                members = {alias: member for alias, member in members.items() if alias not in acct_holds}
+                if not members:
                     continue
             elif fixed is not None:
                 if db.execute("SELECT 1 FROM account_holds WHERE model=? AND account=?", (target, fixed)).fetchone():
                     continue
             elif self._unnamed(db, target):
                 continue
-            eligible.append(target)
+            eligible.append((target, members))
         require(eligible, "no_healthy_route", 409)
         return eligible
 
@@ -1494,16 +1542,16 @@ class Hub:
         candidates = []
         if model == "auto":
             selected = None
-            for cand in candidates_auto:
+            for cand, members in candidates_auto:
                 if cand in self.peers:
                     selected = (cand, {}, digest(["peer", cand]), [])
                     break
-                members = account_configs(cand, self.routes.settings.get(cand, {}))
+                checks = {"require_ready": True} if cand in DEVICE_MODELS else {}
                 try:
                     if members:
-                        binding, groups = self.routes.admission(cand, ws, members)
+                        binding, groups = self.routes.admission(cand, ws, members, **checks)
                     else:
-                        binding, groups = self.routes.precheck(cand, ws), []
+                        binding, groups = self.routes.precheck(cand, ws, **checks), []
                     selected = (cand, members, binding, groups)
                     break
                 except Problem:
@@ -1626,7 +1674,8 @@ class Hub:
                                             AND NOT EXISTS (SELECT 1 FROM peer_leases l WHERE l.job=j.id)
                                             ORDER BY j.created_at,j.rowid LIMIT 1""", (peer,)).fetchone()
                         if row:
-                            ticket = secrets.token_urlsafe(24)
+                            # A positional CLI ticket must never begin with an option prefix.
+                            ticket = secrets.token_hex(24)
                             accept_by = min(row["deadline"], now + PEER_OFFER)
                             db.execute("""INSERT INTO peer_leases(job,peer,ticket,accept_by,leased_at)
                                           VALUES(?,?,?,?,?)""", (row["id"], peer, digest(ticket), accept_by, now))

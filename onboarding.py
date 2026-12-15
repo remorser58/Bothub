@@ -16,7 +16,7 @@ import tempfile
 import time
 import webbrowser
 
-from core import PRODUCTS, FINAL, SINGLES, Hub, Problem, Routes, remote, require
+from core import DEVICE_MODELS, PRODUCTS, FINAL, SINGLES, Hub, Problem, Routes, remote, require
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONNECT = ("duet", "muse")
@@ -28,7 +28,7 @@ LINKS = {"muse":"https://muse.ai/", "duet":"https://claude.ai/settings/usage",
 def arguments(commands):
     ap=commands.add_parser("connect",help="Muse · Duet · Pickle · Keyring 첫 연결 · 설정과 로컬 서버 시작")
     ap.add_argument("--wizard",action="store_true",help="한국어로 연결 방식을 안내받고 선택")
-    ap.add_argument("--only",choices=(*SINGLES,"all"),help="특정 서비스 또는 전체(all) 준비하고 시작")
+    ap.add_argument("--only",choices=(*SINGLES,"all"),help="선택한 서비스만 준비하고 실행 (all은 전체, 설정 변경 없음)")
     ap.add_argument("--parent",type=Path,default=ROOT.parent,help="저장소들이 있는 상위 폴더")
     ap.add_argument("--fetch",action="store_true",help="없는 저장소만 GitHub에서 고정판으로 받기")
     ap.add_argument("--prepare",action="store_true",help="설정만 준비하고 종료")
@@ -48,12 +48,36 @@ def arguments(commands):
     test.add_argument("--wait",type=int,default=90)
 
 
+_ACTION = {
+    "connector_requires_worker": "선택한 계정의 커넥터에서 reserve를 호출한 뒤 다시 확인하세요.",
+    "device_app_not_installed": "앱을 설치하거나 해당 제품의 setup --app-path로 앱 경로를 지정하세요.",
+    "device_app_not_running": "대상 앱을 전면에 열고 대화 화면을 선택하세요.",
+    "device_composer_unavailable": "대화 입력창을 열고 작성하던 내용을 확인하세요.",
+    "adb_unicode_input_required": "대상 Android 기기에서 ADB Keyboard를 선택하거나 DroidPod를 사용하세요.",
+    "adb_unavailable": "adb devices에서 선택한 기기의 연결과 USB 디버깅 승인을 확인하세요.",
+    "browser_composer_unavailable": "공식 소개 페이지에는 입력창이 없습니다. 호환 대화 주소를 지정하거나 기기 모드를 사용하세요.",
+    "browser_draft_present": "브라우저 대화 입력창에 남은 초안을 먼저 확인하세요.",
+    "keyring_jelly_required": "키링 앱에서 무료 한도와 젤리 사용 안내를 확인하세요.",
+    "action_approval_required": "앱에 표시된 승인 요청을 직접 확인하세요.",
+    "uncertain": "재전송하지 말고 기존 대화와 작업 기록을 확인한 뒤 보류를 해제하세요.",
+    "login_required": "대상 앱에서 로그인 상태를 확인하세요.",
+    "quota_exhausted": "계정의 사용 한도를 확인하세요.",
+    "manual": "수동 일시 정지 상태입니다. 해당 계정의 보류 사유를 확인하세요.",
+    "account_dispatch_cap": "이 계정의 5시간 배정 한도를 확인하세요.",
+    "local_dispatch_cap": "이 제품의 5시간 배정 한도를 확인하세요.",
+    "device_starting": "기기의 첫 화면 확인이 끝난 뒤 다시 조회하세요.",
+    "browser_starting": "브라우저 연결이 끝난 뒤 다시 조회하세요.",
+    "unregistered": "해당 별칭이 제품의 작업자 계정에 등록되어 있는지 확인하세요.",
+    "unknown": "해당 제품의 status 명령으로 연결 상태를 확인하세요.",
+}
+
+
 def inspect_route(routes,name):
     """Only export a small set of typed fields. Never echo server text or secrets."""
     record={}
     status={"state":"blocked","owner_api":False,"check":"not_reached"}
     try:
-        routes.precheck(name,"none",record=record)
+        routes.precheck(name, "none", record=record, require_ready=name in DEVICE_MODELS)
     except Problem as exc:
         status["error"]=exc.code
     if not record:
@@ -62,7 +86,12 @@ def inspect_route(routes,name):
     transport=record["transport"][model]
     kind=transport.partition(":")[0]
     status.update(owner_api=True,transport=kind,check="owner_api_only")
-    info=record.get("connection")
+    # Only device and browser capabilities guarantee a validated worker list.
+    registered = set(record["worker_accounts"]) if name in DEVICE_MODELS or "availability" in record else set()
+    configured = set(routes.accounts(name)) or registered
+    # Aggregate timestamps cannot prove activity on a subset of the provider's accounts.
+    scoped = name in DEVICE_MODELS and configured != registered
+    info = None if scoped else record.get("connection")
     if type(info) is dict and info.get("transport")==transport:
         latest=int(time.time())  # a worker is seen by now, and its reply no later than the worker
         for key,check in (("worker_seen_at","worker_seen"),("reply_seen_at","reply_seen")):
@@ -74,6 +103,37 @@ def inspect_route(routes,name):
     if name=="duet":
         policy=record.get("duet_billing")
         status["billing"]=policy if policy in ("blocked","claude_plan_opt_in","duet_credits_only_verified") else "unknown"
+    if name == "keyring":
+        status["keyring_jelly_policy"] = record["keyring_jelly_policy"]
+    if "availability" in record:
+        idle, busy = record["availability"]
+        status["provider_ready"] = bool(configured & idle)
+        if name in DEVICE_MODELS:
+            reasons = record["account_state"]
+            if kind == "connector":
+                # Readiness summarizes the pool. A held account has its own recovery action.
+                unavailable = (configured & registered) - idle
+                if unavailable:
+                    for alias, evidence in account_evidence(routes, name, unavailable).items():
+                        if evidence["state"] == "paused":
+                            reasons[alias] = evidence.get("reason", "unknown")
+                        elif evidence["state"] != "registered" and reasons[alias] == "connector_requires_worker":
+                            reasons[alias] = "unknown"
+            states = {}
+            for alias in sorted(configured):
+                reason = reasons.get(alias, "unregistered")
+                if alias in idle:
+                    states[alias] = {"state": "ready"}
+                elif alias in busy:
+                    states[alias] = {"state": "busy"}
+                else:
+                    code = reason if isinstance(reason, str) and reason in _ACTION else "unknown"
+                    states[alias] = {"state": "blocked", "code": code, "action": _ACTION[code]}
+            status["provider_accounts"] = states
+            if scoped and status["provider_ready"]:
+                status["check"] = "worker_seen" if kind == "connector" else "device_ready"
+        if configured.isdisjoint(idle | busy):
+            status["error"] = "accounts_unavailable"
     if "error" not in status:
         status["state"]=status["check"]
     return status
@@ -184,20 +244,20 @@ def _stop(proc):
         proc.stdout.close()
 
 
-def _run(stack,path,env,flags,cache,port,worker):
-    cmd=_command(path,"server.py",cache)+["serve","--require-idle",*flags]
+def _run(stack,path,env,flags,cache,port,worker,script="server.py"):
+    cmd=_command(path,script,cache)+["serve","--require-idle",*flags]
     proc=subprocess.Popen(cmd,env=env,cwd=path,stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE,start_new_session=True)
     stack.callback(_stop,proc)
     ready,_,_=select.select([proc.stdout],[],[],12)
     line=proc.stdout.readline() if ready else b""
-    if proc.poll() is not None or any(f"127.0.0.1:{n}".encode() not in line for n in (port,worker)):
+    if proc.poll() is not None or any(f"127.0.0.1:{n}".encode() not in line.split() for n in (port,worker)):
         raise SystemExit(f"{path.name} 시작 실패. 포트 충돌과 미완료 작업을 확인하세요.")
     return proc
 
 
 def _plan(api,home,names,options):
-    hub,_,_=api.load(home)
+    hub,_,_=api.load(home, connecting=names)
     settings=hub.routes.settings
     with hub.tx(write=False) as db:
         if db.execute("SELECT 1 FROM jobs WHERE state IN ('queued','sending','running') LIMIT 1").fetchone():
@@ -208,6 +268,7 @@ def _plan(api,home,names,options):
     for name in names:
         cfg=settings[name]
         require(cfg["enabled"],name+"_disabled")
+        require(isinstance(cfg["key_file"], str), "connect_requires_owner_key_path")
         path=Path(cfg["key_file"]).expanduser()
         require(path.is_absolute() and path.name=="owner.key" and ".." not in path.parts,
                 "connect_requires_owner_key_path")
@@ -225,8 +286,15 @@ def _plan(api,home,names,options):
         host=options.get(name+"_host")
         gadget=options.get("muse_gadget") if name=="muse" else None
         extra=["--muse-gadget",gadget] if gadget else []
-        result[name]=(env,port,worker,common+extra+(["--host",host] if host else []),
-                      common+extra+(["--public-host",host] if host else []))
+        script = "server.py"
+        setup = common+extra+(["--host",host] if host else [])
+        serve = common+extra+(["--public-host",host] if host else [])
+        saved = folder / "api-product.json"
+        if name in DEVICE_MODELS and os.path.lexists(saved):
+            api.validate(saved)
+            script = name + "2api.py"
+            serve.append("--no-workspace")
+        result[name] = env, port, worker, setup, serve, script
     return result
 
 
@@ -234,13 +302,62 @@ def _write_fragment(api,home):
     spec=api.omp_config(home,"owner")
     content=(json.dumps(spec,ensure_ascii=False,indent=2)+"\n").encode()
     path=home/"bothub.omp.json"
-    if path.exists():
-        api.validate(path)
-        if path.read_bytes()!=content:
-            raise SystemExit(f"기존 {path}의 내용이 다릅니다. 백업하고 옮긴 뒤 다시 실행하세요.")
-    else:
-        with path.open("xb") as f:
-            f.write(content)
+    with api.exclusive(home):
+        previous = None
+        if os.path.lexists(path):
+            api.validate(path)
+            previous = path.read_bytes()
+        if previous is not None and previous != content:
+            try:
+                old = json.loads(previous)
+                saved = old["mcpServers"]["bothub"]
+                launch = spec["mcpServers"]["bothub"]
+                args = saved["args"]
+                if (not isinstance(args, list) or len(args) != 3 or not isinstance(args[1], str)
+                        or not Path(args[1]).is_absolute() or Path(args[1]).name != "bothub.py"
+                        or previous != (json.dumps(old, ensure_ascii=False, indent=2) + "\n").encode()):
+                    raise ValueError
+                command = saved["command"]
+                if command != launch["command"]:
+                    if (not isinstance(command, str) or not os.path.isabs(command)
+                            or not os.path.samefile(command, launch["command"])):
+                        raise ValueError
+                    # Keep a working launcher spelling when only its alias changed.
+                    launch["command"] = command
+                    content = (json.dumps(spec, ensure_ascii=False, indent=2) + "\n").encode()
+                args[1] = launch["args"][1]
+                if old != spec:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError, RecursionError, OSError):
+                raise SystemExit(f"기존 {path}의 내용이 다릅니다. 백업하고 옮긴 뒤 다시 실행하세요.") from None
+        if previous is not None and previous != content:
+            backup = home / ("bothub.omp.json." + hashlib.sha256(previous).hexdigest()[:16] + ".bak")
+            if os.path.lexists(backup):
+                api.validate(backup)
+                if backup.read_bytes() != previous:
+                    raise SystemExit("기존 OMP 백업을 확인하세요. 설정은 변경하지 않았습니다.")
+            else:
+                with backup.open("xb") as out:
+                    out.write(previous)
+                    out.flush()
+                    os.fsync(out.fileno())
+            print("이전 실행 경로 백업", backup)
+        if previous != content:
+            with tempfile.NamedTemporaryFile(dir=home, delete=False) as out:
+                staged = Path(out.name)
+                try:
+                    out.write(content)
+                    out.flush()
+                    os.fsync(out.fileno())
+                    if previous is None:
+                        os.link(staged, path)
+                    else:
+                        api.validate(path)
+                        if path.read_bytes() != previous:
+                            raise SystemExit("설정이 변경되어 덮어쓰지 않았습니다.")
+                        os.replace(staged, path)
+                finally:
+                    staged.unlink(missing_ok=True)
     print(f"OMP 설정 조각  {path}  ·  기존 mcp.json은 변경하지 않았습니다.",flush=True)
 
 
@@ -322,7 +439,7 @@ def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
     with ExitStack() as stack:
         cache=stack.enter_context(tempfile.TemporaryDirectory(dir=home))
         for name,path in paths.items():
-            env,port,worker,setup,_=plan[name]
+            env,port,worker,setup,_,_=plan[name]
             cmd=_command(path,"connect.py",cache)+["--prepare",*setup]
             try:
                 result=subprocess.run(cmd,cwd=path,env=env,stdin=subprocess.DEVNULL,timeout=25)
@@ -332,6 +449,9 @@ def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
                 raise SystemExit(f"{name} 설정을 확인하세요. 아직 서버를 시작하지 않았습니다.")
         _write_fragment(api,home)
         print("2/3  로컬 설정 완료  ·  계정으로 보낸 작업 없음",flush=True)
+        if any(name in DEVICE_MODELS for name in names):
+            print("설정에서 꺼진 Pickle·Keyring은 이번 연결에서만 활성화됩니다. "
+                  "doctor와 serve에서도 사용하려면 config.json의 해당 모델에 enabled를 true로 설정하세요.", flush=True)
         if open:
             for name in names:
                 with suppress(OSError,webbrowser.Error):
@@ -341,14 +461,19 @@ def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
             return {"prepared":names,"started":False,"account_verified":False}
         children={}
         for name,path in paths.items():
-            env,port,worker,_,serve=plan[name]
-            children[name]=_run(stack,path,env,serve,cache,port,worker)
+            env,port,worker,_,serve,script=plan[name]
+            children[name]=_run(stack,path,env,serve,cache,port,worker,script)
         for name,status in api.doctor(home,targets=names).items():
             require(status["owner_api"],name+"_local_check_failed")
-            print(f"{name}  로컬 API 확인  ·  "+("구독 보호로 전송 차단" if status.get("billing")=="blocked"
-                  else "계정 응답 미확인"),flush=True)
-        print("3/3  Bot Hub 시작  ·  종료 Ctrl+C  ·  연결 확인은 다른 터미널에서 python3 bothub.py doctor",
-              flush=True)
+            message = "계정 응답 미확인"
+            if status.get("billing") == "blocked":
+                message = "구독 보호로 전송 차단"
+            elif status.get("error"):
+                message = f"작업자 준비 안 됨 ({status['error']})"
+            print(f"{name}  로컬 API 확인  ·  {message}", flush=True)
+        print("3/3  Bot Hub 시작  ·  종료 Ctrl+C", flush=True)
+        for name in names:
+            print(f"{name} 연결 확인  python3 -B bothub.py doctor --only {name}", flush=True)
         if options.get("muse_host"):
             print("Muse에 등록할 서비스  https://"+options["muse_host"].lower())
             print("커넥터 등록 후 Muse에 요청할 문구")

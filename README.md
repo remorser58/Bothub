@@ -30,6 +30,32 @@ python3 -B bothub.py slack guide && python3 -B bothub.py slack setup
 
 Discord가 받는 권한은 소유자 한 명의 텍스트 요청으로 제한됩니다. Discord에서 작업 폴더 권한을 추가하거나 Claude 구독 사용을 승인할 수 없습니다. 기본 설정에서 Duet 전달은 차단됩니다. Muse 커넥터 경로에서는 앱이 작업을 가져와야 답변이 생깁니다.
 
+## 설치 파일 선택
+
+[Bot Hub 릴리즈](https://github.com/remorser58/bothub/releases)에서 `bothub-stack-1.6.0.zip`을 받으면 허브와 핔동화·킬동화·뮺동화·듓동화가 함께 들어 있습니다. 압축을 풀고 `bothub` 폴더에서 실행하세요. 뮺동화와 듓동화는 허브와 전송 규격을 맞춘 전용 버전입니다. 기존 독립 CLI 폴더와 분리해서 설치하세요.
+
+허브 단독 ZIP에서는 필요한 공급자가 없을 때만 `connect --fetch`를 사용하세요. 핔동화·킬동화는 Git으로 받습니다. 뮺동화·듓동화는 GitHub CLI(`gh`)와 이 비공개 릴리즈의 읽기 권한이 필요합니다. 허브는 ZIP의 SHA-256과 실행 파일별 해시를 확인하며 기존 폴더를 덮어쓰지 않습니다.
+
+## 피클과 키링 통합 ZIP으로 시작하기
+
+Python 3.10 이상이 필요합니다. 압축을 풀면 `bothub`, `Picklimation`, `Keyrimation` 폴더가 나란히 있어야 합니다. 세 폴더의 상위 폴더에서 실행하세요. 동봉한 두 제품에는 Git이나 추가 다운로드가 필요하지 않습니다.
+
+```sh
+cd bothub
+python3 -B bothub.py init --all
+python3 -B bothub.py up --check --no-bridges --no-subdots
+```
+
+처음 사용하는 제품은 `provider_state`가 `setup_required`로 표시됩니다. 기기 연결은 먼저 해당 제품의 한국어 안내에서 `setup` 명령을 실행하세요. 커넥터 방식은 아래 명령으로 로컬 설정을 준비할 수 있습니다. 이 단계에서는 앱에 메시지를 보내지 않습니다.
+
+```sh
+python3 -B bothub.py connect --only pickle --prepare
+python3 -B bothub.py connect --only keyring --prepare
+python3 -B bothub.py up --no-bridges --no-subdots
+```
+
+실행한 터미널을 열어 두고 다른 터미널에서 `bothub` 폴더로 이동하세요. `python3 -B bothub.py doctor --only pickle`과 `python3 -B bothub.py doctor --only keyring`으로 계정별 상태를 확인합니다. 커넥터에서 작업자를 연결해야 실제 답변을 받을 수 있습니다. 기존 설정을 유지하면서 하나만 연결하려면 [개별 연결 안내](PROVIDERS.md)를 참고하세요.
+
 ## 처음이라면
 
 Mac이나 Linux에서 Python 3.10 이상과 GitHub 비공개 저장소를 읽을 수 있는 Git HTTPS 인증이 필요합니다. Bot Hub를 이미 받았다면 저장소 폴더에서 마지막 줄만 실행하세요.
@@ -74,7 +100,7 @@ python3 -B bothub.py connect --only muse --muse-gadget "$(command -v musegadget)
 python3 -B bothub.py connect --only duet --duet-host duet.example.com
 ```
 
-`connect`는 선택한 Muse와 Duet만 실행합니다. 저장된 Dots, Gemini 설정과 에이전트 간 포트는 이번 실행에서 사용하지 않습니다. `doctor`는 설정 파일을 기준으로 각 서비스에 직접 물어봅니다. 현재 허브의 활성 경로는 `python3 -B bothub.py status`를 확인하세요. 진행 중인 작업이 남아 있으면 자동 시작을 중단합니다. 복구와 4개 서비스 전체 실행에는 원래 옵션의 제품 서버와 아래의 `serve`를 사용하세요.
+`connect`의 기본 대상은 Muse와 Duet입니다. 피클과 키링은 `--only pickle` 또는 `--only keyring`으로 지정할 수 있습니다. 저장된 Dots, Gemini 설정과 에이전트 간 포트는 이번 실행에서 사용하지 않습니다. `doctor`는 설정 파일을 기준으로 각 서비스에 직접 물어봅니다. 현재 허브의 활성 경로는 `python3 -B bothub.py status`를 확인하세요. 진행 중인 작업이 남아 있으면 자동 시작을 중단합니다. 복구와 4개 서비스 전체 실행에는 원래 옵션의 제품 서버와 아래의 `serve`를 사용하세요.
 
 ### 실제 답변 판정
 
@@ -205,6 +231,31 @@ python3 -B bothub.py omp
 
 발신자 API는 `POST /peer/hub_delegate`, `/peer/hub_result`, `/peer/hub_cancel`, `/peer/hub_status`, `/peer/hub_jobs`, `/peer/hub_thread_post`, `/peer/hub_thread_read`입니다. [OpenAPI 예시](peer.openapi.json)를 참고하세요. 다른 발신자의 요청 조회·취소, 자기 자신에게 보내기, 워크스페이스 권한 부여는 거부합니다. Duet을 대상으로 하는 요청은 허용 방향에 있어도 사용량 정책을 다시 확인합니다. 앱이 자동으로 깨어나거나 다른 에이전트에 연쇄 위임하는 기능은 제공하지 않습니다.
 
+### 카탈리와 SuperAgent를 리드로 연결하기
+
+Bot Hub 1.6부터 카탈리(Cataly)와 SuperAgent는 각자의 대화방에서 직접 작업을 맡기고 결과를 종합할 수 있습니다. 리드와 참여자가 질문과 결과를 모두 읽을 수 있으니 함께 공유할 대상만 지정하세요. 기존에 설정한 다른 위임 권한은 유지됩니다.
+
+1. 허브를 중지하고 Bot Hub 폴더에서 필요한 리드만 설정하세요. 예시는 핔동화와 킬동화를 사용합니다.
+   - 통합 ZIP을 처음 설치할 때는 다른 초기화 명령보다 먼저 `python3 -B bothub.py init --all`을 실행하세요. 이어서 `python3 -B bothub.py connect --only pickle --prepare`와 `python3 -B bothub.py connect --only keyring --prepare`로 두 제품을 준비하세요.
+   - 기존 설치도 허브를 멈춘 뒤 먼저 `python3 -B bothub.py init --all`을 실행하세요. 이전 설정과 키를 유지하면서 1.4 같은 구버전에 없는 제품 키를 생성합니다. 단독 설치에서는 사용할 제품도 설치하세요.
+   - 1.4 연결 마법사를 사용했다면 `connect --prepare` 전에 `$BOTHUB_HOME/bothub.omp.json`(기본 `~/.bothub/bothub.omp.json`)을 같은 폴더의 사용하지 않는 이름으로 옮겨 보관하세요. 예를 들어 `bothub.omp.json.1.4.bak`을 사용할 수 있습니다. 1.6은 기존 파일의 내용이 다르면 덮어쓰지 않고 중단합니다. 새 파일이 생성되면 필요한 사용자 설정만 비교해 옮기세요. OMP의 원래 `mcp.json`은 그대로 두세요.
+   - 기존 `$BOTHUB_HOME/config.json`(기본 `~/.bothub/config.json`)에 `pickle`이나 `keyring` 항목이 없으면 [공급자 설정 예시](PROVIDERS.md)에서 필요한 항목 전체를 추가하세요. 기존 설정을 덮어쓰지 말고 사용할 제품의 `enabled`만 `true`로 바꾼 다음 준비하지 않은 제품만 위의 `connect` 명령으로 설정하세요.
+
+```sh
+python3 -B bothub.py peers lead cataly pickle keyring
+python3 -B bothub.py peers lead superagent pickle keyring
+python3 -B bothub.py peers list
+```
+
+2. 각 명령이 출력하는 `extension` 경로를 **해당 리드의 OMP 환경에만** 연결하세요. 두 리드 모두 신뢰하는 같은 컴퓨터에서 실행해야 합니다. 설정 파일에는 키가 들어가지 않으며 로컬 Python이 해당 봇의 키만 읽습니다.
+   - [Cataly](https://github.com/vntrevx/Cataly/blob/main/docs/config.md)는 Cataly가 설치한 `cataly.ts`와 같은 OMP 확장 폴더에 파일을 연결합니다. 기본 설정 예시는 `ln -s "$HOME/.bothub/bothub-cataly.mjs" "$HOME/.omp/agent/extensions/bothub-cataly.js"`입니다. 기존 파일을 덮어쓰지 마세요. 현재 Cataly는 리드 세션에 `omp-overlay.yml`을 지정합니다. 하위 작업용 설정은 선택하지 마세요.
+   - [SuperAgent](https://github.com/vntrevx/omp-superagent/blob/main/config.example.json)는 `config.local.json`의 기존 `command` 배열 끝에 출력의 `omp_extension_args` 두 항목을 추가하세요. 기존 Bun과 OMP 경로는 유지하세요. `head`에서만 리드 도구를 사용할 수 있습니다.
+3. 통합 ZIP에서는 `python3 -B bothub.py up --no-bridges --no-subdots`로 허브와 준비한 서버를 실행하세요. 서버를 별도로 실행 중이라면 `python3 -B bothub.py serve`를 사용하세요. 각 제품의 작업자를 연결하고 다른 터미널에서 `python3 -B bothub.py doctor`로 활성화와 연결 상태를 확인한 뒤 리드 호스트를 재시작하세요. `doctor --only`는 해당 점검에만 경로를 켜므로 저장된 활성 상태를 보여주지 않습니다.
+4. 리드에게 `bothub_status`로 연결을 확인하도록 요청하세요. 실제 요청은 사용량을 소비할 수 있습니다. `bothub_delegate`에 지정한 대상 하나와 `prompt`, 요청마다 고유한 `key`를 전달합니다. 예를 들어 `{"model":"pickle","prompt":"일정의 누락 항목을 찾아 줘","key":"plan-01"}`을 사용합니다. 여러 대상에 보내려면 키를 다르게 지정하세요. 이전 대화도 전달하려는 경우에만 `share=true`를 사용하세요.
+5. `bothub_result`에 반환된 `id`와 `wait`(0~25초)를 전달하세요. 응답이 유실되면 `bothub_jobs`에서 원래 작업을 조회하세요. 새 키로 다시 보내지 마세요. `bothub_thread_read`로 진행 상황을 모아 리드가 최종 답변을 작성합니다. `bothub_thread_post`는 메모만 남기며 `bothub_cancel`은 원격 실행의 중단까지 보장하지 않습니다.
+
+`peers lead`는 내장 제품이나 이미 등록한 피어만 대상으로 받습니다. 이름·제목·구성원이 같으면 기존 방과 키를 재사용합니다. 대상을 바꾸거나 설치 폴더를 옮겼다면 다시 설정하고 호스트를 재시작하세요. 권한 회수는 허브를 멈추고 `python3 -B bothub.py peers unlink cataly pickle`처럼 발신자와 대상을 지정합니다. 확장 파일만 삭제해도 허브의 기존 허가는 남습니다.
+
 ### 외부 봇 등록하기
 
 [카탈리](https://github.com/vntrevx/Cataly)와 [SuperAgent](https://github.com/vntrevx/omp-superagent)는 각각 별도 봇입니다. 허브를 멈춘 상태에서 한 대화방에 참여시킬 봇의 ID만 나열하세요. 다음 예시는 내장 봇 네 개와 외부 봇 다섯 개를 연결합니다.
@@ -231,9 +282,9 @@ python3 -B bothub.py serve
 
 1. 위 명령으로 봇을 등록하고 봇별 MCP 설정을 적용합니다. 허브와 같은 컴퓨터에서 실행하는 신뢰할 수 있는 봇만 로컬 설정을 사용하세요.
 2. `peers connect` 출력의 `omp_extension_args`를 중첩 없이 기존 실행 인자 끝에 추가하세요. 기본 경로나 포트를 바꿨다면 봇 실행 환경에도 같은 `BOTHUB_HOME`과 `BOTHUB_PEER_PORT`를 지정하세요.
-   - 카탈리의 [관리형 설치](https://github.com/vntrevx/Cataly/blob/main/docs/releases.md)에서는 메인 세션을 시작하는 기존 명령을 확인하세요. 기본형은 `$HOME/.dori/bin/omp`, 격리형은 `$DORI_HOME/bin/omp-dori omp`입니다. 해당 명령의 `--dori-role dori` 뒤에 확장 인자를 붙입니다. 관리용 실행 파일을 PATH의 `omp`로 바꾸지 마세요. `DORI_AGENT_ARGV`를 새로 지정하면 기존 명령 전체가 교체되고 자동 업데이트가 보류됩니다.
+   - 현재 Cataly는 추가 실행 옵션에서 외부 확장을 허용하지 않습니다. 위의 리드 확장을 사용하세요. 아래 `inbox.mjs` 알림은 `--dori-role dori`를 제공하는 구형 카탈리 세션만 지원합니다.
    - SuperAgent는 `config.local.json`에서 `command` 배열의 기존 실행 파일과 인자를 유지하고 마지막에 확장 인자를 추가합니다.
-3. 허브를 시작한 뒤 봇을 다시 시작합니다. 카탈리의 `dori` 역할과 SuperAgent의 `head` 역할만 알림을 받습니다. 새 메모가 오면 보낸 봇, 방 ID, 메모 번호를 표시합니다. 메모 내용은 `hub_thread_read`로 읽고 `hub_thread_post`의 `reply_to`로 답합니다. 알림 자체는 모델 호출이나 메신저 채널로의 자동 게시를 유발하지 않습니다.
+3. 허브를 시작한 뒤 봇을 다시 시작합니다. 구형 카탈리의 `dori` 역할과 SuperAgent의 `head` 역할만 알림을 받습니다. 새 메모가 오면 보낸 봇, 방 ID, 메모 번호를 표시합니다. 메모 내용은 `hub_thread_read`로 읽고 `hub_thread_post`의 `reply_to`로 답합니다. 알림 자체는 모델 호출이나 메신저 채널로의 자동 게시를 유발하지 않습니다.
 
 다른 로컬 봇은 `python3 -B bothub.py --as-peer openbot inbox --follow`의 표준 출력에서 JSON 한 줄씩 읽을 수 있습니다. 마지막 처리 번호를 저장하고 재연결 시 `--after`로 넘기세요. 일반 CLI는 허브가 중단되면 다시 실행하세요. OMP 확장은 1~30초 간격으로 재연결하고 같은 프로세스에서 세션을 전환해도 마지막 알림 이후부터 이어 읽습니다. 프로세스를 새로 시작할 때는 현재 세션에 저장된 번호를 사용하므로 기록이 없는 새 세션에서는 이전 메모를 다시 알릴 수 있습니다.
 
@@ -389,6 +440,7 @@ conn.close()
 - 텍스트만 받습니다. 마지막 사용자 메시지까지의 전체 이력을 보내세요. 함수 호출·멀티모달·실제 토큰 통계는 지원하지 않습니다. `temperature` 같은 생성 옵션은 받되 적용하지 않습니다. `stream=true`는 최종 결과를 보관한 후 SSE로 전달합니다. 토큰 단위 실시간 스트리밍은 지원하지 않습니다. 202를 처리하지 못하는 호스트는 MCP나 작업 API를 쓰세요.
 - 등록, 전송 의사 기록, 외부 응답, 저장을 분리합니다. 동일 발신자와 동일 키의 동일 요청은 기존 ID로 복구됩니다. 다른 본문은 409로 거절합니다. 이미 전달된 요청은 재시작 시 기존 수신증으로 조회합니다. 수신증이 없으면 `uncertain`으로 멈춥니다.
 - 전송 결과가 불명확하거나 계정 한도·로그인 문제로 보류되면 원서비스의 작업 기록을 먼저 확인하세요. 풀에서는 `python3 -B bothub.py resume muse --account team`으로 해당 계정의 허브 배정을 재개합니다. 단일 경로는 `--account`를 생략합니다. 종료된 작업의 상태와 배정은 재개 후에도 보존됩니다.
+- 피클·키링에서 `uncertain`이 뜨면 새 키로 재전송하지 마세요. 앱에서 이전 요청의 처리 여부와 대기 중인 작업을 확인한 뒤, 해당 제품 폴더에서 서버와 같은 홈·포트로 `python3 -B client.py accounts`를 실행하세요. `route_paused`가 있으면 `python3 -B client.py resume`으로 경로를 재개합니다. 다시 조회해 계정 보류가 남아 있다면 원인을 해결한 계정만 `python3 -B client.py account-resume 계정명`으로 재개하세요. 허브 폴더에서 `python3 -B bothub.py doctor --only pickle`을 실행해 `hub_paused`가 남아 있으면 `python3 -B bothub.py resume pickle`을 실행하세요. 키링은 `pickle`을 `keyring`으로 바꿉니다. 재개하면 대기 중인 작업이 전송될 수 있습니다.
 - 기본 경로는 제품마다 한 건씩 처리합니다. 풀에서는 계정마다 한 건씩 처리하며, 제품별 대기열은 100건입니다. `dispatch_cap_5h`는 풀 전체에 적용되는 5시간 배정 시도 상한이며 제품당 기본 25회입니다. 기한 만료나 전달 직전 거절도 시도에 포함될 수 있습니다. 제공사 잔여량은 `null`로 표시합니다.
 - 유휴 경로는 작업 신호를 기다립니다. 실행 중인 Duet·Muse 작업은 형제 서버에서 최대 10초씩 대기 조회하므로 답변이 보고되는 즉시 반영됩니다. Dots는 1.25초 간격으로 읽습니다. 작업 기록과 최종 결과는 로컬 SQLite 평문으로 남습니다. 전용 OS 계정과 암호화된 디스크를 권장합니다. 연결된 앱과 기기의 권한은 각 서비스에서 최소화하세요.
 - 실행 위치는 `BOTHUB_HOME`, 포트는 `BOTHUB_PORT`, `BOTHUB_PEER_PORT`로 변경할 수 있습니다. 신뢰하는 단일 사용자 환경을 전제로 합니다. HTTPS 프록시를 사용할 때는 재시도와 본문·헤더 로그를 끄고 요청 크기 512 KiB 및 요청 빈도 제한을 설정하세요. 브라우저 Origin, 중복 헤더와 중복 JSON 필드를 제한합니다.
@@ -431,6 +483,8 @@ OpenAI Python SDK는 504 `still_running`을 받으면 스스로 다시 보내 �
 - **OMP Mnemopi SQLite FTS5 메모리**: 각 봇 및 공용 `shared` 메모리를 19-테이블 + FTS5 스키마(`<home>/memories/<bot>.db`)에 축적하며, `bothub.py memory`, `hub_memory_retain|recall|edit`, `/v1/memories*`, `bothub.py omp` 및 `inbox.mjs`의 `ctx.memory.save` 훅을 제공합니다.
 
 ## 검증
+
+아래 명령은 테스트가 포함된 원본 저장소에서 실행합니다. 배포 ZIP에서는 위의 `up --check`와 `doctor`를 사용하세요.
 
 ```sh
 python3 -B -m unittest discover -s tests -v

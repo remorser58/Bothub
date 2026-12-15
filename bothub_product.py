@@ -1,6 +1,7 @@
 """Unified Bot Hub product initialization (`init --all`), supervisor (`up`), and service generators."""
 from __future__ import annotations
 
+from concurrent.futures import Future, TimeoutError as StartupTimeout
 import json
 import os
 import secrets
@@ -9,12 +10,16 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 from core import Hub, PRODUCTS, Problem, Routes, require
+from onboarding import _command, inspect_route
+from providers import _read_json
+from sources import SourceError, resolve_sources
 
 REPO_ROOT = Path(__file__).resolve().parent
 _SIBLING_SPEC = {
@@ -33,41 +38,59 @@ def _port_open(port: int) -> bool:
         return False
 
 
-def plan_managed_siblings(home: Path, discovered: dict[str, str]) -> list[dict[str, Any]]:
-    """Build launch specifications for enabled local sibling servers under Option #2 supervisor."""
-    cfg_path = Path(home) / "config.json"
-    if not cfg_path.is_file():
-        return []
-    try:
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
+def plan_managed_siblings(home: Path, discovered: dict[str, str], *, routes: Routes | None = None) -> list[dict[str, Any]]:
+    """Plan launches from the same ports and state directories used by the Hub."""
+    if routes is None:
+        cfg_path = Path(home) / "config.json"
+        if not cfg_path.is_file():
+            return []
+        routes = Routes(_read_json(cfg_path.read_bytes()))
     plans: list[dict[str, Any]] = []
     for name, (prod_script, home_env, default_port) in _SIBLING_SPEC.items():
-        entry = cfg.get(name)
-        if not isinstance(entry, dict) or not entry.get("enabled"):
+        entry = routes.settings.get(name)
+        if not isinstance(entry, dict) or entry.get("enabled") is not True:
             continue
+        port = entry.get("port", default_port)
+        require(type(port) is int and 0 < port <= 65535, "invalid_port")
+        already_up = _port_open(port)
+        inspection = inspect_route(routes, name) if already_up else {}
+        if already_up:
+            require(inspection["owner_api"], "wrong_provider", 503)
         repo_str = discovered.get(name)
         if not repo_str:
             continue
         repo = Path(repo_str)
-        port = int(entry.get("port") or default_port)
-        key_file = entry.get("key_file")
-        state_dir = Path(key_file).expanduser().parent if isinstance(key_file, str) and key_file else (Path.home() / f".{name}mation")
-        already_up = _port_open(port)
-        has_product_cfg = (state_dir / "api-product.json").is_file()
-        has_ledger = (state_dir / "jobs.sqlite3").is_file() and (state_dir / "owner.key").is_file()
+        key_file = Path(entry.get("key_file", f"~/.{PRODUCTS[name]}/owner.key")).expanduser()
+        state_dir = key_file.parent
+        saved = state_dir / "api-product.json"
+        initialized = (key_file.is_absolute() and ".." not in key_file.parts and key_file.name == "owner.key"
+                       and key_file.is_file() and (state_dir / "jobs.sqlite3").is_file())
         argv: list[str] = []
         mode = "uninitialized"
-        if has_product_cfg and (repo / prod_script).is_file():
-            argv = [sys.executable, "-B", str(repo / prod_script), "--home", str(state_dir), "serve"]
-            mode = "api_product"
-        elif has_ledger and (repo / "server.py").is_file():
+        if initialized and os.path.lexists(saved):
+            if saved.is_file() and not saved.is_symlink() and (repo / prod_script).is_file():
+                argv = [sys.executable, "-B", str(repo / prod_script), "--home", str(state_dir), "serve",
+                        "--port", str(port)]
+                mode = "api_product"
+        elif initialized and (repo / "server.py").is_file():
+            require(port < 65535, "connect_port_collision")
             argv = [sys.executable, "-B", str(repo / "server.py"), "serve",
                     "--port", str(port), "--worker-port", str(port + 1)]
             mode = "server"
+        if already_up:
+            state = inspection.get("error") or inspection["state"]
+            hint = f"python3 -B bothub.py doctor --only {name}"
+        elif argv:
+            state = "stopped"
+            hint = "python3 -B bothub.py up"
+        else:
+            state = "setup_required"
+            hint = f"python3 -B bothub.py connect --only {name} --prepare"
         plans.append({
             "name": name,
+            "provider_state": state,
+            "provider_ready": inspection.get("provider_ready") if already_up else False,
+            "next_command": hint,
             "repo": str(repo),
             "state_dir": str(state_dir),
             "home_env": home_env,
@@ -83,14 +106,17 @@ def plan_managed_siblings(home: Path, discovered: dict[str, str]) -> list[dict[s
 class SiblingSupervisor:
     """Supervise enabled local sibling provider servers with backoff restart and clean shutdown."""
 
-    def __init__(self, plans: list[dict[str, Any]], stop: threading.Event):
+    def __init__(self, plans: list[dict[str, Any]], stop: threading.Event, *, routes: Routes | None = None):
         self.plans = plans
         self.stop = stop
+        self.routes = routes
         self._lock = threading.Lock()
         self._procs: dict[str, subprocess.Popen] = {}
         self._threads: list[threading.Thread] = []
 
     def start(self) -> None:
+        started = []
+        deadline = time.monotonic() + 20.0
         for plan in self.plans:
             name = plan["name"]
             if plan["already_listening"]:
@@ -98,31 +124,62 @@ class SiblingSupervisor:
                                  ensure_ascii=False), file=sys.stderr, flush=True)
                 continue
             if not plan["ready_to_spawn"]:
-                print(json.dumps({"sibling": name, "event": "not_initialized", "state_dir": plan["state_dir"]},
+                print(json.dumps({"sibling": name, "event": "not_initialized", "state_dir": plan["state_dir"],
+                                  "next_command": plan.get("next_command")},
                                  ensure_ascii=False), file=sys.stderr, flush=True)
                 continue
-            t = threading.Thread(target=self._watch, args=(plan,), daemon=True, name=f"bothub-sibling-{name}")
+            ready = Future()
+            t = threading.Thread(target=self._watch, args=(plan, ready), daemon=True, name=f"bothub-sibling-{name}")
             self._threads.append(t)
+            started.append(ready)
             t.start()
+        if self.routes is not None:
+            # Pending jobs must not reach dispatch before their local owner APIs have started.
+            try:
+                for ready in started:
+                    ready.result(timeout=max(0.0, deadline - time.monotonic()))
+            except StartupTimeout:
+                raise Problem(503, "preflight_unavailable") from None
 
-    def _watch(self, plan: dict[str, Any]) -> None:
+    def _watch(self, plan: dict[str, Any], ready: Future) -> None:
+        with tempfile.TemporaryDirectory() as cache:
+            try:
+                self._supervise(plan, ready, cache)
+            except (Problem, SourceError) as exc:
+                print(json.dumps({"sibling": plan["name"], "event": "refused", "reason": str(exc)},
+                                 ensure_ascii=False), file=sys.stderr, flush=True)
+                with self._lock:
+                    proc = self._procs.pop(plan["name"], None)
+                if proc is not None:
+                    self._terminate([proc])
+                if not ready.done():
+                    ready.set_exception(Problem(503, "managed_source_mismatch") if isinstance(exc, SourceError) else exc)
+
+    def _supervise(self, plan: dict[str, Any], ready: Future, cache: str) -> None:
         name = plan["name"]
         backoff = 2.0
         while not self.stop.is_set():
+            argv = plan["argv"]
+            if self.routes is not None:
+                # Every launch, including a restart, uses the same pinned import path as connect.
+                repo = Path(plan["repo"])
+                checked = resolve_sources(repo.parent, [name])[name]
+                require(checked == repo, "managed_source_mismatch", 503)
+                _, _, script, *args = argv
+                argv = _command(checked, Path(script).name, cache) + args
             env = os.environ.copy()
             env[plan["home_env"]] = plan["state_dir"]
             env["LC_ALL"] = "C.UTF-8"
             started_at = time.monotonic()
             try:
-                proc = subprocess.Popen(
-                    plan["argv"],
-                    cwd=plan["repo"],
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
+                with self._lock:
+                    if self.stop.is_set():
+                        return
+                    proc = subprocess.Popen(
+                        argv, cwd=plan["repo"], env=env, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                    )
+                    self._procs[name] = proc
             except OSError as exc:
                 print(json.dumps({"sibling": name, "event": "spawn_failed", "reason": exc.__class__.__name__},
                                  ensure_ascii=False), file=sys.stderr, flush=True)
@@ -130,12 +187,13 @@ class SiblingSupervisor:
                     return
                 backoff = min(30.0, backoff * 2)
                 continue
-            with self._lock:
-                self._procs[name] = proc
-            # Wait briefly for readiness log
-            ready_deadline = time.monotonic() + 8.0
-            while not self.stop.is_set() and proc.poll() is None and time.monotonic() < ready_deadline:
+            # start() owns the deadline. Continue probing a live process until ready or stopped.
+            while not self.stop.is_set() and proc.poll() is None:
                 if _port_open(plan["port"]):
+                    if self.routes is not None:
+                        require(inspect_route(self.routes, name)["owner_api"], "wrong_provider", 503)
+                    if not ready.done():
+                        ready.set_result(None)
                     print(json.dumps({"sibling": name, "event": "ready", "port": plan["port"], "mode": plan["mode"]},
                                      ensure_ascii=False), file=sys.stderr, flush=True)
                     break
@@ -144,10 +202,10 @@ class SiblingSupervisor:
                 self.stop.wait(0.4)
             rc = proc.poll()
             with self._lock:
+                if self.stop.is_set():
+                    return
                 if self._procs.get(name) is proc:
                     del self._procs[name]
-            if self.stop.is_set():
-                return
             if time.monotonic() - started_at >= 30.0:
                 backoff = 2.0
             print(json.dumps({"sibling": name, "event": "restarting", "exit_code": rc, "delay": backoff},
@@ -161,6 +219,12 @@ class SiblingSupervisor:
         with self._lock:
             procs = list(self._procs.values())
             self._procs.clear()
+        self._terminate(procs)
+        for t in self._threads:
+            t.join(timeout=1.0)
+
+    @staticmethod
+    def _terminate(procs: list[subprocess.Popen]) -> None:
         for proc in procs:
             if proc.poll() is None:
                 try:
@@ -183,8 +247,7 @@ class SiblingSupervisor:
                         proc.kill()
                     except OSError:
                         pass
-        for t in self._threads:
-            t.join(timeout=1.0)
+                proc.wait(timeout=1.0)
 
 
 def _discover_siblings(home: Path, sibling_root: Optional[Path] = None) -> dict[str, str]:
@@ -366,9 +429,11 @@ def up(
     has_discord = (home / "discord" / "config.json").is_file()
     has_slack = (home / "slack" / "config.json").is_file()
     discovered = _discover_siblings(home)
-    managed_siblings = plan_managed_siblings(home, discovered) if start_siblings else []
+    hub, _, _ = api.load(home)
+    managed_siblings = plan_managed_siblings(home, discovered, routes=hub.routes) if start_siblings else []
     plan = {
         "ready": True,
+        "ready_scope": "hub_configuration",
         "home": str(home),
         "owner_url": f"http://127.0.0.1:{owner_port}",
         "peer_port": peer_port,
@@ -392,9 +457,7 @@ def up(
             pass
 
     stop = threading.Event()
-    supervisor = SiblingSupervisor(managed_siblings, stop) if managed_siblings else None
-    if supervisor is not None:
-        supervisor.start()
+    supervisor = SiblingSupervisor(managed_siblings, stop, routes=hub.routes) if managed_siblings else None
 
     def _wait_hub_ready(timeout: float = 15.0) -> bool:
         deadline = time.monotonic() + timeout
@@ -416,21 +479,14 @@ def up(
             print(json.dumps({"bridge": name, "event": "stopped", "error": getattr(exc, "code", exc.__class__.__name__)},
                              ensure_ascii=False), file=sys.stderr, flush=True)
 
-    if start_bridges and has_discord:
-        threading.Thread(
-            target=_run_bridge,
-            args=("discord", "discord_bridge"),
-            daemon=True,
-            name="bothub-up-discord",
-        ).start()
-    if start_bridges and has_slack:
-        threading.Thread(
-            target=_run_bridge,
-            args=("slack", "slack_bridge"),
-            daemon=True,
-            name="bothub-up-slack",
-        ).start()
     try:
+        if supervisor is not None:
+            supervisor.start()
+        if start_bridges:
+            for name, configured in (("discord", has_discord), ("slack", has_slack)):
+                if configured:
+                    threading.Thread(target=_run_bridge, args=(name, name + "_bridge"),
+                                     daemon=True, name="bothub-up-" + name).start()
         return api.start(home, public_host, keyless=keyless_chat)
     finally:
         stop.set()
