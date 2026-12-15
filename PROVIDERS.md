@@ -142,10 +142,28 @@ Reverse MCP로 연결된 작업자도 같은 방식으로 응답합니다. 역�
 
 ## Pickle(Picklimation)과 Keyring(Keyrimation) 연결 (`v0.2.0`)
 
-- **Pickle (`Picklimation` v0.2.0)**: 포트 `8085`(소유자) / `8086`(원격 커넥터), 키 파일 `~/.picklimation/owner.key`. 원격 MCP 커넥터 외에도 macOS Accessibility, Android ADB, DroidPod 및 Web Aside/CDP 브라우저 전송을 지원하며 결제·송금·예약 등 고위험 동작에는 소유자 승인 게이트가 적용됩니다.
-- **Keyring (`Keyrimation` v0.2.0)**: 포트 `8093`(소유자) / `8094`(원격 커넥터), 키 파일 `~/.keyrimation/owner.key`. Android ADB, DroidPod, macOS Accessibility, Web Aside/CDP로 Keyring 앱을 제어하며 기본 정책(`free_quota_only`)에서는 유료 젤리(Jelly) 소모 동작을 차단하고 `quota_exhausted`로 보류합니다(`allow-jelly`로 명시 해제 가능).
+| 대상 | 소유자 / 작업자 포트 | 소유자 키 파일 |
+|---|---|---|
+| Pickle | `8085` / `8086` | `~/.picklimation/owner.key` |
+| Keyring | `8093` / `8094` | `~/.keyrimation/owner.key` |
+
+각 제품의 저장소에서 먼저 연결 대상을 설정합니다. 대기 중인 작업을 정리하고 제품 서버를 종료한 상태에서 Bot Hub 폴더로 이동합니다. 소스는 `pins.json`에 고정된 커밋과 일치해야 합니다.
+
+```sh
+python3 -B bothub.py connect --only pickle
+# 키링만 연결할 때는 위 명령 대신 다음 명령을 사용합니다.
+python3 -B bothub.py connect --only keyring
+```
+
+- 명시적으로 선택한 연결은 이번 실행에 적용됩니다. 이후에도 사용하려면 `config.json`에서 해당 모델의 `enabled`를 `true`로 설정하세요. `connect`는 저장된 작업 폴더 권한을 사용하지 않습니다.
+- 커넥터 모드에서 모델을 직접 지정하면 작업자가 접속하기 전에도 큐에 등록할 수 있습니다. 자동 선택은 최근 60초 안에 접속한 활성 계정을 확인합니다.
+- 로컬 Android 전송은 대상 기기에 ADB Keyboard가 필요합니다. 웹 연결은 실험 기능입니다. 공식 홈페이지는 채팅 입력창이 없는 앱 소개 페이지입니다.
+- 키링의 기본 정책은 `free_quota_only`입니다. 전송 전에 정책이 바뀌면 요청을 중단합니다. 실제 차감 내역은 키링 앱에서 확인하세요.
+- `uncertain`은 전송 여부를 확정할 수 없다는 뜻입니다. 다시 제출하기 전에 원래 대화와 작업 기록을 확인하세요.
+
+## Dotomation 도구
+
 - **Dotomation (`dotomation` 툴킷)**: `subdots` 소켓(`~/.subdots/c.sock`)뿐만 아니라 `bothub.py dot ...`, `GET /v1/dots`, `POST /v1/dots/instructions`, Discord/Slack `@Bot dot`으로 `dotomation:assignment-rule` 블록을 보존한 채 Dot 개인 지침 조회·갱신·백업 복원을 수행합니다.
-- 두 경로 모두 `connect --only pickle|keyring --fetch` 또는 `init --all`로 구성합니다.
 
 ## 외부 피어 워커(Horon 등)와 스마트 라우팅(`auto`)
 

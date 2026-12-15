@@ -16,7 +16,7 @@ import threading
 import time
 import urllib.parse
 
-from core import GRANTS, HINTS, PRODUCTS, SINGLES, NAMES, ROLES, FINAL, UUID, Hub, Routes, Problem, error_body, require, valid_peer
+from core import DEVICE_MODELS, GRANTS, HINTS, PRODUCTS, SINGLES, NAMES, ROLES, FINAL, UUID, Hub, Routes, Problem, error_body, require, valid_peer
 from providers import account_configs, valid_account, _read_json, _secret
 from protocol import rpc, check, peer_spec
 from web import Endpoint, LIMIT
@@ -81,13 +81,13 @@ def piped(limit):
 
 
 def validate_settings(data: dict) -> None:
-    require((DEFAULTS.keys() - {"pickle", "keyring"}) <= data.keys() <= DEFAULTS.keys() | {"peers", "routing", "max_hops"},
+    require((DEFAULTS.keys() - set(DEVICE_MODELS)) <= data.keys() <= DEFAULTS.keys() | {"peers", "routing", "max_hops"},
             "config_fields")
     peers=data.get("peers",[])
     require(isinstance(peers,list) and len(peers)<=32 and all(valid_peer(n) for n in peers)
             and len(set(peers))==len(peers),"invalid_peer")
     for target in PRODUCTS:
-        if target in ("pickle","keyring") and target not in data:
+        if target in DEVICE_MODELS and target not in data:
             continue
         obj=data[target]
         require(type(obj) is dict and type(obj.get("enabled")) is bool,"invalid_route")
@@ -127,24 +127,28 @@ def credential_path(home: Path, name: str) -> Path:
     return home/("peer-"+name+".key")
 
 
-def load(home):
+def load(home, *, connecting=()):
     validate(home, True)
     path=home/"config.json"
     validate(path)
     data=_read_json(path.read_bytes())
     validate_settings(data)
-    for optional_route in ("pickle","keyring"):
+    for optional_route in DEVICE_MODELS:
         if optional_route not in data:
             data[optional_route]=dict(DEFAULTS[optional_route])
     tokens={}
     for name in ("owner",*PRODUCTS,*data.get("peers",[])):
         p=credential_path(home,name)
-        if name in ("pickle","keyring") and not data[name]["enabled"] and not p.exists():
+        if name in DEVICE_MODELS and not data[name]["enabled"] and not p.exists():
             continue
         validate(p)
         k=_secret(p)
         require(re.fullmatch(r"[a-zA-Z0-9_-]{43}",k) and k not in tokens.values(),"invalid_key")
         tokens[name]=k
+    # connect is owner-only. Explicitly selected optional routes need no new peer key or config edit.
+    for name in DEVICE_MODELS:
+        if name in connecting and not data[name]["enabled"]:
+            data[name] = {**DEFAULTS[name], **data[name], "enabled": True}
     backends=Routes(data)
     return Hub(home/"ledger.sqlite3",backends,data["edges"],data["dispatch_cap_5h"]),tokens,data["chat_wait"]
 
@@ -175,7 +179,7 @@ def explained(check):
 
 def doctor(home,targets=None):
     from onboarding import account_evidence, inspect_route
-    hub,_,_=load(home)
+    hub,_,_=load(home, connecting=targets or ())
     status=hub.status("owner")
     checks={}
     for name,cfg in hub.routes.settings.items():
@@ -208,7 +212,7 @@ def start(home,host,*,providers=None,keyless=False):
     if host:
         peer_spec(host)
     with exclusive(home),ExitStack() as stack:
-        hub,auth,chat_wait=load(home)
+        hub,auth,chat_wait=load(home, connecting=providers or ())
         owner=stack.enter_context(listener(owner_port,hub,{"owner":auth["owner"]},True,
                                            chat_wait=chat_wait,keyless=keyless))
         if providers is not None:
@@ -222,6 +226,7 @@ def start(home,host,*,providers=None,keyless=False):
                 if name not in providers:
                     hub.routes.settings[name]={"enabled":False}
             hub.edges.clear()
+            hub.peers = frozenset()
         services=[owner]
         if providers is None and (hub.edges or hub.peers):
             # Every agent key reaches its own results and threads. Delegation still needs an edge.

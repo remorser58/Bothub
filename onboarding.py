@@ -16,7 +16,7 @@ import tempfile
 import time
 import webbrowser
 
-from core import PRODUCTS, FINAL, SINGLES, Hub, Problem, Routes, remote, require
+from core import DEVICE_MODELS, PRODUCTS, FINAL, SINGLES, Hub, Problem, Routes, remote, require
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONNECT = ("duet", "muse")
@@ -28,7 +28,7 @@ LINKS = {"muse":"https://muse.ai/", "duet":"https://claude.ai/settings/usage",
 def arguments(commands):
     ap=commands.add_parser("connect",help="Muse · Duet · Pickle · Keyring 첫 연결 · 설정과 로컬 서버 시작")
     ap.add_argument("--wizard",action="store_true",help="한국어로 연결 방식을 안내받고 선택")
-    ap.add_argument("--only",choices=(*SINGLES,"all"),help="특정 서비스 또는 전체(all) 준비하고 시작")
+    ap.add_argument("--only",choices=(*SINGLES,"all"),help="선택한 서비스만 준비하고 실행 (all은 전체, 설정 변경 없음)")
     ap.add_argument("--parent",type=Path,default=ROOT.parent,help="저장소들이 있는 상위 폴더")
     ap.add_argument("--fetch",action="store_true",help="없는 저장소만 GitHub에서 고정판으로 받기")
     ap.add_argument("--prepare",action="store_true",help="설정만 준비하고 종료")
@@ -53,7 +53,7 @@ def inspect_route(routes,name):
     record={}
     status={"state":"blocked","owner_api":False,"check":"not_reached"}
     try:
-        routes.precheck(name,"none",record=record)
+        routes.precheck(name, "none", record=record, require_ready=name in DEVICE_MODELS)
     except Problem as exc:
         status["error"]=exc.code
     if not record:
@@ -74,6 +74,14 @@ def inspect_route(routes,name):
     if name=="duet":
         policy=record.get("duet_billing")
         status["billing"]=policy if policy in ("blocked","claude_plan_opt_in","duet_credits_only_verified") else "unknown"
+    if name == "keyring":
+        status["keyring_jelly_policy"] = record["keyring_jelly_policy"]
+    if "availability" in record:
+        idle, busy = record["availability"]
+        configured = set(routes.accounts(name) or record["worker_accounts"])
+        status["provider_ready"] = bool(configured & idle)
+        if configured.isdisjoint(idle | busy):
+            status["error"] = "accounts_unavailable"
     if "error" not in status:
         status["state"]=status["check"]
     return status
@@ -184,20 +192,20 @@ def _stop(proc):
         proc.stdout.close()
 
 
-def _run(stack,path,env,flags,cache,port,worker):
-    cmd=_command(path,"server.py",cache)+["serve","--require-idle",*flags]
+def _run(stack,path,env,flags,cache,port,worker,script="server.py"):
+    cmd=_command(path,script,cache)+["serve","--require-idle",*flags]
     proc=subprocess.Popen(cmd,env=env,cwd=path,stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE,start_new_session=True)
     stack.callback(_stop,proc)
     ready,_,_=select.select([proc.stdout],[],[],12)
     line=proc.stdout.readline() if ready else b""
-    if proc.poll() is not None or any(f"127.0.0.1:{n}".encode() not in line for n in (port,worker)):
+    if proc.poll() is not None or any(f"127.0.0.1:{n}".encode() not in line.split() for n in (port,worker)):
         raise SystemExit(f"{path.name} 시작 실패. 포트 충돌과 미완료 작업을 확인하세요.")
     return proc
 
 
 def _plan(api,home,names,options):
-    hub,_,_=api.load(home)
+    hub,_,_=api.load(home, connecting=names)
     settings=hub.routes.settings
     with hub.tx(write=False) as db:
         if db.execute("SELECT 1 FROM jobs WHERE state IN ('queued','sending','running') LIMIT 1").fetchone():
@@ -208,6 +216,7 @@ def _plan(api,home,names,options):
     for name in names:
         cfg=settings[name]
         require(cfg["enabled"],name+"_disabled")
+        require(isinstance(cfg["key_file"], str), "connect_requires_owner_key_path")
         path=Path(cfg["key_file"]).expanduser()
         require(path.is_absolute() and path.name=="owner.key" and ".." not in path.parts,
                 "connect_requires_owner_key_path")
@@ -225,8 +234,15 @@ def _plan(api,home,names,options):
         host=options.get(name+"_host")
         gadget=options.get("muse_gadget") if name=="muse" else None
         extra=["--muse-gadget",gadget] if gadget else []
-        result[name]=(env,port,worker,common+extra+(["--host",host] if host else []),
-                      common+extra+(["--public-host",host] if host else []))
+        script = "server.py"
+        setup = common+extra+(["--host",host] if host else [])
+        serve = common+extra+(["--public-host",host] if host else [])
+        saved = folder / "api-product.json"
+        if name in DEVICE_MODELS and os.path.lexists(saved):
+            api.validate(saved)
+            script = name + "2api.py"
+            serve.append("--no-workspace")
+        result[name] = env, port, worker, setup, serve, script
     return result
 
 
@@ -322,7 +338,7 @@ def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
     with ExitStack() as stack:
         cache=stack.enter_context(tempfile.TemporaryDirectory(dir=home))
         for name,path in paths.items():
-            env,port,worker,setup,_=plan[name]
+            env,port,worker,setup,_,_=plan[name]
             cmd=_command(path,"connect.py",cache)+["--prepare",*setup]
             try:
                 result=subprocess.run(cmd,cwd=path,env=env,stdin=subprocess.DEVNULL,timeout=25)
@@ -332,6 +348,9 @@ def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
                 raise SystemExit(f"{name} 설정을 확인하세요. 아직 서버를 시작하지 않았습니다.")
         _write_fragment(api,home)
         print("2/3  로컬 설정 완료  ·  계정으로 보낸 작업 없음",flush=True)
+        if any(name in DEVICE_MODELS for name in names):
+            print("설정에서 꺼진 Pickle·Keyring은 이번 연결에서만 활성화됩니다. "
+                  "doctor와 serve에서도 사용하려면 config.json의 해당 모델에 enabled를 true로 설정하세요.", flush=True)
         if open:
             for name in names:
                 with suppress(OSError,webbrowser.Error):
@@ -341,12 +360,16 @@ def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
             return {"prepared":names,"started":False,"account_verified":False}
         children={}
         for name,path in paths.items():
-            env,port,worker,_,serve=plan[name]
-            children[name]=_run(stack,path,env,serve,cache,port,worker)
+            env,port,worker,_,serve,script=plan[name]
+            children[name]=_run(stack,path,env,serve,cache,port,worker,script)
         for name,status in api.doctor(home,targets=names).items():
             require(status["owner_api"],name+"_local_check_failed")
-            print(f"{name}  로컬 API 확인  ·  "+("구독 보호로 전송 차단" if status.get("billing")=="blocked"
-                  else "계정 응답 미확인"),flush=True)
+            message = "계정 응답 미확인"
+            if status.get("billing") == "blocked":
+                message = "구독 보호로 전송 차단"
+            elif status.get("error"):
+                message = f"작업자 준비 안 됨 ({status['error']})"
+            print(f"{name}  로컬 API 확인  ·  {message}", flush=True)
         print("3/3  Bot Hub 시작  ·  종료 Ctrl+C  ·  연결 확인은 다른 터미널에서 python3 bothub.py doctor",
               flush=True)
         if options.get("muse_host"):
