@@ -299,16 +299,27 @@ def _write_fragment(api,home):
         if previous is not None and previous != content:
             try:
                 old = json.loads(previous)
-                args = old["mcpServers"]["bothub"]["args"]
+                saved = old["mcpServers"]["bothub"]
+                launch = spec["mcpServers"]["bothub"]
+                args = saved["args"]
                 if (not isinstance(args, list) or len(args) != 3 or not isinstance(args[1], str)
                         or not Path(args[1]).is_absolute() or Path(args[1]).name != "bothub.py"
                         or previous != (json.dumps(old, ensure_ascii=False, indent=2) + "\n").encode()):
                     raise ValueError
-                args[1] = spec["mcpServers"]["bothub"]["args"][1]
+                command = saved["command"]
+                if command != launch["command"]:
+                    if (not isinstance(command, str) or not os.path.isabs(command)
+                            or not os.path.samefile(command, launch["command"])):
+                        raise ValueError
+                    # Keep a working launcher spelling when only its alias changed.
+                    launch["command"] = command
+                    content = (json.dumps(spec, ensure_ascii=False, indent=2) + "\n").encode()
+                args[1] = launch["args"][1]
                 if old != spec:
                     raise ValueError
-            except (ValueError, KeyError, TypeError, RecursionError):
+            except (ValueError, KeyError, TypeError, RecursionError, OSError):
                 raise SystemExit(f"기존 {path}의 내용이 다릅니다. 백업하고 옮긴 뒤 다시 실행하세요.") from None
+        if previous is not None and previous != content:
             backup = home / ("bothub.omp.json." + hashlib.sha256(previous).hexdigest()[:16] + ".bak")
             if os.path.lexists(backup):
                 api.validate(backup)
