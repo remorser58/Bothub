@@ -291,13 +291,51 @@ def _write_fragment(api,home):
     spec=api.omp_config(home,"owner")
     content=(json.dumps(spec,ensure_ascii=False,indent=2)+"\n").encode()
     path=home/"bothub.omp.json"
-    if path.exists():
-        api.validate(path)
-        if path.read_bytes()!=content:
-            raise SystemExit(f"기존 {path}의 내용이 다릅니다. 백업하고 옮긴 뒤 다시 실행하세요.")
-    else:
-        with path.open("xb") as f:
-            f.write(content)
+    with api.exclusive(home):
+        previous = None
+        if os.path.lexists(path):
+            api.validate(path)
+            previous = path.read_bytes()
+        if previous is not None and previous != content:
+            try:
+                old = json.loads(previous)
+                args = old["mcpServers"]["bothub"]["args"]
+                if (not isinstance(args, list) or len(args) != 3 or not isinstance(args[1], str)
+                        or not Path(args[1]).is_absolute() or Path(args[1]).name != "bothub.py"
+                        or previous != (json.dumps(old, ensure_ascii=False, indent=2) + "\n").encode()):
+                    raise ValueError
+                args[1] = spec["mcpServers"]["bothub"]["args"][1]
+                if old != spec:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError, RecursionError):
+                raise SystemExit(f"기존 {path}의 내용이 다릅니다. 백업하고 옮긴 뒤 다시 실행하세요.") from None
+            backup = home / ("bothub.omp.json." + hashlib.sha256(previous).hexdigest()[:16] + ".bak")
+            if os.path.lexists(backup):
+                api.validate(backup)
+                if backup.read_bytes() != previous:
+                    raise SystemExit("기존 OMP 백업을 확인하세요. 설정은 변경하지 않았습니다.")
+            else:
+                with backup.open("xb") as out:
+                    out.write(previous)
+                    out.flush()
+                    os.fsync(out.fileno())
+            print("이전 실행 경로 백업", backup)
+        if previous != content:
+            with tempfile.NamedTemporaryFile(dir=home, delete=False) as out:
+                staged = Path(out.name)
+                try:
+                    out.write(content)
+                    out.flush()
+                    os.fsync(out.fileno())
+                    if previous is None:
+                        os.link(staged, path)
+                    else:
+                        api.validate(path)
+                        if path.read_bytes() != previous:
+                            raise SystemExit("설정이 변경되어 덮어쓰지 않았습니다.")
+                        os.replace(staged, path)
+                finally:
+                    staged.unlink(missing_ok=True)
     print(f"OMP 설정 조각  {path}  ·  기존 mcp.json은 변경하지 않았습니다.",flush=True)
 
 
