@@ -1,4 +1,4 @@
-"""Adapters for two existing local services. All requests are text only.
+"""Adapters for local services. All requests are text only.
 
 Each invocation owns its transport. A missing reply after a send never implies
 that it is safe to send again. Polling only reads the existing Dots message.
@@ -21,6 +21,7 @@ _LIMIT = 1024 * 1024
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 ACCOUNT_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _GEMINI_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_MODU_MODELS = {"skt/adot-all": "adot", "daum/eeumcube": "eeum", "kakao/talktalk": "talktalk"}
 _ROLES = {
     "worker": "Solve the requested task and return the answer.",
     "reviewer": "Independently review the supplied material and cite evidence for each finding.",
@@ -63,12 +64,31 @@ def _name(value):
 
 
 def valid_account(model, value):
+    if model == "modu":
+        return value in _MODU_MODELS.values()
     pattern = _GEMINI_ID if model == "gemini" else ACCOUNT_ID
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
+def _modu_pin(config):
+    # The gateway gives the account header priority over the model. Never let them disagree.
+    model = config.get("model", "modu/auto")
+    _require(isinstance(model, str))
+    pin = None
+    if model != "modu/auto":
+        pin = _MODU_MODELS.get(model, model.removeprefix("modu/"))
+        _require(valid_account("modu", pin))
+    if "account" in config:
+        _require(valid_account("modu", config["account"]) and pin in (None, config["account"]))
+        return config["account"]
+    return pin
+
+
 def account_configs(model, config):
     """Ordered explicit members. Legacy routes keep their original config and wire format."""
+    if model == "modu":
+        pin = _modu_pin(config)
+        _require(pin is None or "accounts" not in config or config["accounts"] == [pin])
     field = "agents" if model == "dots" else "accounts"
     if field not in config:
         return {}
@@ -103,9 +123,12 @@ def account_configs(model, config):
 
 
 def fixed_account(model, config):
-    """The one account a route without a pool names: Gemini's `account`. A hold on that account
-    applies to the route's jobs, so a pool that is turned back into one account keeps it."""
-    alias = config.get("account") if model == "gemini" and "accounts" not in config else None
+    """A fixed account keeps its hold even when a pool is reduced to that account."""
+    if "accounts" in config:
+        return None
+    if model == "modu":
+        return _modu_pin(config)
+    alias = config.get("account") if model == "gemini" else None
     return alias if isinstance(alias, str) and alias else None
 
 
@@ -172,8 +195,8 @@ def _deadline(sock, seconds):
 
 
 @contextmanager
-def _gateway(config):
-    port, timeout = config.get("port", 8083), config.get("timeout", 120)
+def _gateway(config, default_port=8083):
+    port, timeout = config.get("port", default_port), config.get("timeout", 120)
     _require(type(port) is int and 1 <= port <= 65535)
     _require(type(timeout) is int and 1 <= timeout <= 600)
     # The gateway serves one pool for the life of its process. The check and the send use one
@@ -184,7 +207,8 @@ def _gateway(config):
         yield conn
 
 
-def _http(conn, config, token, body=None, key=None, *, path="/v1/capabilities"):
+def _http(conn, config, token, body=None, key=None, *, path="/v1/capabilities",
+          account_header="X-Gemination-Account", no_fallback_header=None):
     _require(conn.sock is not None)
     timeout = config.get("timeout",120)
     headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
@@ -193,8 +217,10 @@ def _http(conn, config, token, body=None, key=None, *, path="/v1/capabilities"):
     else:
         method, target = "POST", "/v1/chat/completions"
         headers.update({"Content-Type": "application/json", "Idempotency-Key": key})
+        if no_fallback_header:
+            headers[no_fallback_header] = "1"
         if "account" in config:
-            headers["X-Gemination-Account"] = _name(config["account"])
+            headers[account_header] = _name(config["account"])
     conn.sock.settimeout(timeout)
     with _deadline(conn.sock, timeout):
         conn.request(method, target, body=body, headers=headers)
@@ -211,21 +237,67 @@ class GatewayAuthError(ValueError):
     """The gateway refused the local key. That stops every member of the route."""
 
 
-def gemini_pool(config):
+def _gateway_pool(config, model, kind, port):
     token = _secret(config["key_file"])
-    with _gateway(config) as conn:
+    with _gateway(config, port) as conn:
         status, _, data = _http(conn, config, token, path="/v1/pool")
-    if status in (401,403):
+    if status in (401, 403):
         raise GatewayAuthError()
-    _require(status == 200 and data.get("object") == "gemination.pool")
-    pool = data.get("id")
-    _require(valid_account("gemini", pool))
+    _require(status == 200 and data.get("object") == kind and "error" not in data)
+    return decode_pool(data, model)
+
+
+def decode_pool(data, model):
     rows = data.get("accounts")
     _require(isinstance(rows, list) and 1 <= len(rows) <= 32)
     ids = [_obj(row).get("id") for row in rows]
-    _require(all(valid_account("gemini", alias) for alias in ids) and len(set(ids)) == len(ids))
-    # A member the gateway keeps in cooldown is refused before dispatch until the wait ends.
-    return pool, {row["id"]: row.get("state") for row in rows}
+    _require(all(valid_account(model, alias) for alias in ids) and len(set(ids)) == len(ids))
+    if model == "modu":
+        _require(data.get("id") == "modu-providers" and "error" not in data
+                 and all(isinstance(row.get("state"), str) for row in rows))
+    return data.get("id"), {row["id"]: row.get("state") for row in rows}
+
+
+def gemini_pool(config):
+    pool, members = _gateway_pool(config, "gemini", "gemination.pool", 8083)
+    _require(valid_account("gemini", pool))
+    return pool, members
+
+
+def modu_pool(config):
+    return _gateway_pool(config, "modu", "modutomation.pool", 8790)
+
+
+def _chat_contract(cap):
+    _require(type(cap.get("contract_version")) is int and cap["contract_version"] == 1)
+    protocol = _obj(_obj(cap.get("protocols")).get("chat_completions"))
+    _require(protocol.get("supported") is True and protocol.get("path") == "/v1/chat/completions")
+    replay = _obj(cap.get("idempotency"))
+    _require(replay.get("supported") is True and replay.get("header") == "Idempotency-Key"
+             and replay.get("unknown_outcome") == "not_resent" and replay.get("replay_completed") is True)
+    return replay
+
+
+def _send_chat(conn, config, token, model, key, instruction, mark_sent, **headers):
+    body = json.dumps({"model": model, "stream": False, "user": key,
+                       "messages": [{"role": "user", "content": instruction}]},
+                      ensure_ascii=False, separators=(",", ":")).encode()
+    _require(conn.sock is not None)  # The gateway closed the connection after the check. Nothing is sent.
+    mark_sent()
+    return _http(conn, config, token, body, key, **headers)
+
+
+def _chat_output(data, token):
+    _require("error" not in data and data.get("object") == "chat.completion")
+    choices = data.get("choices")
+    _require(isinstance(choices, list) and len(choices) == 1)
+    choice = _obj(choices[0])
+    message = _obj(choice.get("message"))
+    _require(choice.get("finish_reason") == "stop" and message.get("role") == "assistant"
+             and not message.get("tool_calls") and not message.get("function_call"))
+    output = _text(message.get("content"))
+    _require(token not in output)
+    return {"state": "completed", "output": output}
 
 
 def _gemini(settings, key, instruction, mark_sent, *, token=None, pool=None, check_pool=False):
@@ -244,13 +316,8 @@ def _gemini_request(conn, config, token, pool, check_pool, key, instruction, mar
     if status in (401, 403):
         return {"state": "login_required", "error": "gemini_gateway_auth"}
     _require(status == 200 and cap.get("backend") == "browser"
-             and cap.get("object") == "gemination.capabilities"
-             and type(cap.get("contract_version")) is int and cap["contract_version"] == 1)
-    protocol = _obj(_obj(cap.get("protocols")).get("chat_completions"))
-    _require(protocol.get("supported") is True and protocol.get("path") == "/v1/chat/completions")
-    replay = _obj(cap.get("idempotency"))
-    _require(replay.get("supported") is True and replay.get("header") == "Idempotency-Key"
-             and replay.get("unknown_outcome") == "not_resent" and replay.get("replay_completed") is True)
+             and cap.get("object") == "gemination.capabilities")
+    replay = _chat_contract(cap)
     if check_pool or pool is not None:
         declared = _obj(cap.get("pooling", {}))
         if (not valid_account("gemini", declared.get("id"))
@@ -267,12 +334,7 @@ def _gemini_request(conn, config, token, pool, check_pool, key, instruction, mar
         _require("account" not in config)
     if mark_sent is None:
         return {"state":"ready", "check":"gateway_contract"}
-    body = json.dumps({"model": model, "stream": False, "user": key,
-                       "messages": [{"role": "user", "content": instruction}]},
-                      ensure_ascii=False, separators=(",", ":")).encode()
-    _require(conn.sock is not None)  # The gateway closed the connection after the check. Nothing is sent.
-    mark_sent()
-    status, headers, data = _http(conn, config, token, body, key)
+    status, headers, data = _send_chat(conn, config, token, model, key, instruction, mark_sent)
     receipt = headers.get_all("X-Gemination-Idempotency", [])
     if "unknown" in receipt or "unknown" in headers.get_all("X-Gemination-Dispatch", []):
         return {"state": "uncertain", "error": "gemini_unknown_delivery"}
@@ -296,16 +358,77 @@ def _gemini_request(conn, config, token, pool, check_pool, key, instruction, mar
     _require(receipt in (["recorded"], ["replayed"]))
     if "account" in config:
         _require(pins == [config["account"]])
-    _require("error" not in data and data.get("object") == "chat.completion" and data.get("model") == model)
-    choices = data.get("choices")
-    _require(isinstance(choices, list) and len(choices) == 1)
-    choice = _obj(choices[0])
-    message = _obj(choice.get("message"))
-    _require(choice.get("finish_reason") == "stop" and message.get("role") == "assistant"
-             and not message.get("tool_calls") and not message.get("function_call"))
-    output = _text(message.get("content"))
-    _require(token not in output)
-    return {"state": "completed", "output": output}
+    _require(data.get("model") == model)
+    return _chat_output(data, token)
+
+
+def _modu(settings, key, instruction, mark_sent, *, token=None, pool=None):
+    config = _obj(settings)
+    _require(config.get("enabled", True) is True)
+    _require(not config.keys() - {"enabled", "port", "timeout", "key_file", "model", "account"})
+    if token is None:
+        token = _secret(config["key_file"])
+    account = config.get("account")
+    if account and pool is None and mark_sent is not None:
+        pool, members = modu_pool(config)
+        _require(members.get(account) == "ready")
+    with _gateway(config, 8790) as conn:
+        return _modu_request(conn, config, token, pool, key, instruction, mark_sent)
+
+
+def _modu_request(conn, config, token, pool, key, instruction, mark_sent):
+    status, _, cap = _http(conn, config, token)
+    if status in (401, 403):
+        return {"state": "login_required", "error": "modu_gateway_auth"}
+    _require(status == 200 and cap.get("object") == "modutomation.capabilities"
+             and cap.get("backend", "http") == "http" and "error" not in cap)
+    replay = _chat_contract(cap)
+    declared = _obj(cap.get("pooling", {}))
+    if (declared.get("enabled") is not True or declared.get("id") != "modu-providers"
+            or (pool is not None and declared["id"] != pool)
+            or declared.get("account_header") != "X-Modutomation-Account"
+            or replay.get("account_pin_in_fingerprint") is not True
+            or replay.get("receipt_header") != "X-Modutomation-Idempotency"
+            or _obj(cap.get("fallback", {})).get("strict_no_fallback_header") != "X-Modutomation-No-Fallback"):
+        return {"state": "blocked", "error": "route_changed"}
+    if mark_sent is None:
+        return {"state": "ready", "check": "gateway_contract"}
+    model = config.get("model", "modu/auto")
+    account = config.get("account")
+    _require(pool is None or account is not None)
+    status, headers, data = _send_chat(conn, config, token, model, key, instruction, mark_sent,
+                                       account_header="X-Modutomation-Account",
+                                       no_fallback_header="X-Modutomation-No-Fallback")
+    receipt = headers.get_all("X-Modutomation-Idempotency", [])
+    if "unknown" in receipt:
+        return {"state": "uncertain", "error": "modu_unknown_delivery"}
+    pins = headers.get_all("X-Modutomation-Account", [])
+    if pins:
+        _require(pins == [account])
+    if status != 200:
+        code = _obj(data.get("error", {})).get("code")
+        if status in (401, 403):
+            if code == "login_required":
+                return {"state": "login_required", "error": "modu_login_required"}
+            return {"state": "login_required", "error": "modu_gateway_auth"}
+        if code in ("quota_exhausted", "quota_exceeded", "waiting_for_quota"):
+            return {"state": "quota_exhausted", "error": "modu_limit"}
+        if code in ("provider_busy", "browser_busy", "pool_unavailable", "session_busy"):
+            return {"state": "failed", "error": "modu_busy"}
+        if status == 429 or code in ("provider_cooldown", "pool_cooldown"):
+            return {"state": "failed", "error": "modu_cooldown"}
+        if status in (400, 404, 413, 422):
+            return {"state": "failed", "error": "modu_rejected"}
+        return {"state": "uncertain", "error": "modu_no_receipt"}
+    _require(receipt in (["recorded"], ["replayed"]))
+    provider = data.get("provider")
+    _require(valid_account("modu", provider))
+    if account is not None:
+        _require(pins == [account] and provider == account)
+    _require(data.get("model") == ("modu/" + account if account else model))
+    _require(headers.get_all("X-Modu-Provider", []) in ([], [provider]))
+    _require(headers.get_all("X-Modu-Fallback-Used", []) in ([], ["false"]))
+    return _chat_output(data, token)
 
 
 def _dots_route(config):
@@ -470,6 +593,8 @@ class Providers:
         if members:
             return members[account]
         _require(account is None)
+        if model == "modu" and (pin := fixed_account(model, config)):
+            return {**config, "account": pin}
         return config
 
     def probe(self,model, *, account=None):
@@ -478,7 +603,7 @@ class Providers:
             cfg = self._member(model, account)
             if model == "gemini" and account is not None:
                 return _gemini(cfg, None, None, None, check_pool=True)
-            fn={"dots":_dots_submit, "gemini":_gemini}[model]
+            fn={"dots":_dots_submit, "gemini":_gemini, "modu":_modu}[model]
             return fn(cfg,None,None,None)
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError,
                 OverflowError, RecursionError, RuntimeError):
@@ -501,6 +626,8 @@ class Providers:
                     pool, members = gemini_pool(cfg)
                     _require(account in members)
                 result = _gemini(cfg, key, instruction, mark_sent, token=token, pool=pool)
+            elif model == "modu":
+                result = _modu(cfg, key, instruction, mark_sent, token=token, pool=pool)
             else:
                 _require(model == "dots")
                 result = _dots_submit(cfg, key, instruction, mark_sent)

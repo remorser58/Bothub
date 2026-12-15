@@ -34,6 +34,16 @@ class Connection(TypedDict):
     changed: bool
 
 
+def require_unused(hub: Hub, new: list[str]) -> None:
+    reserved = set(new)
+    # A retired identity must stay reserved even if its key was removed.
+    with hub.tx(write=False) as db:
+        used = db.execute(f"SELECT 1 FROM jobs WHERE sender IN ({','.join('?'*len(new))}) "
+                          f"OR model IN ({','.join('?'*len(new))}) LIMIT 1", (*new, *new))
+        require(not used.fetchone() and all(reserved.isdisjoint(json.loads(row[0]))
+                                           for row in db.execute("SELECT members FROM threads")), "peer_identity_used", 409)
+
+
 def change(hub: Hub, args: argparse.Namespace) -> bool:
     data = hub.routes.settings
     peers = data.get("peers", [])
@@ -53,7 +63,7 @@ def change(hub: Hub, args: argparse.Namespace) -> bool:
 
     if args.action == "remove":
         name = args.name
-        require(valid_peer(name), "invalid_peer")
+        require(valid_peer(name, existing=True), "invalid_peer")
         require(name in peers, "invalid_peer", 404)
         require(not hub.jobs(name, active=True)["jobs"], "peer_busy", 409)
         require(not any(j["model"] == name for j in hub.jobs("owner", active=True)["jobs"]), "peer_busy", 409)
@@ -68,19 +78,14 @@ def change(hub: Hub, args: argparse.Namespace) -> bool:
                 data.pop("routing", None)
         # The unregistered key is no longer loaded. Keep it to reserve the identity.
         return True
-    names = [args.name] if args.action == "add" else [n for n in args.members if n not in PRODUCTS]
-    require(names and all(map(valid_peer, names)), "invalid_peer")
+    names = ([args.name] if args.action == "add" else
+             [n for n in args.members if n in peers or n not in PRODUCTS])
     new = [n for n in names if n not in peers]
+    require(names and all(map(valid_peer, new)), "invalid_peer")
     if not new:
         return False
     require(len(peers) + len(new) <= 32, "invalid_peer")
-    reserved = set(new)
-    # A retired identity must stay reserved even if its key was removed.
-    with hub.tx(write=False) as db:
-        used = db.execute(f"SELECT 1 FROM jobs WHERE sender IN ({','.join('?'*len(new))}) "
-                          f"OR model IN ({','.join('?'*len(new))}) LIMIT 1", (*new, *new))
-        require(not used.fetchone() and all(reserved.isdisjoint(json.loads(row[0]))
-                                           for row in db.execute("SELECT members FROM threads")), "peer_identity_used", 409)
+    require_unused(hub, new)
     data["peers"] = peers + new
     return True
 

@@ -20,6 +20,8 @@ from core import Hub, PRODUCTS, Problem, Routes, require
 from onboarding import _command, inspect_route
 from providers import _read_json
 from sources import SourceError, resolve_sources
+import stack_sources
+import stack_setup
 
 REPO_ROOT = Path(__file__).resolve().parent
 _SIBLING_SPEC = {
@@ -100,6 +102,7 @@ def plan_managed_siblings(home: Path, discovered: dict[str, str], *, routes: Rou
             "ready_to_spawn": bool(argv) and not already_up,
             "argv": argv,
         })
+    plans.extend(stack_setup.gateway_plans(home, routes, discovered, _port_open))
     return plans
 
 
@@ -145,7 +148,7 @@ class SiblingSupervisor:
         with tempfile.TemporaryDirectory() as cache:
             try:
                 self._supervise(plan, ready, cache)
-            except (Problem, SourceError) as exc:
+            except (Problem, SourceError, OSError, ValueError, KeyError) as exc:
                 print(json.dumps({"sibling": plan["name"], "event": "refused", "reason": str(exc)},
                                  ensure_ascii=False), file=sys.stderr, flush=True)
                 with self._lock:
@@ -153,23 +156,25 @@ class SiblingSupervisor:
                 if proc is not None:
                     self._terminate([proc])
                 if not ready.done():
-                    ready.set_exception(Problem(503, "managed_source_mismatch") if isinstance(exc, SourceError) else exc)
+                    ready.set_exception(exc if isinstance(exc, Problem) else Problem(503, "managed_source_mismatch"))
 
     def _supervise(self, plan: dict[str, Any], ready: Future, cache: str) -> None:
         name = plan["name"]
         backoff = 2.0
         while not self.stop.is_set():
             argv = plan["argv"]
-            if self.routes is not None:
-                # Every launch, including a restart, uses the same pinned import path as connect.
-                repo = Path(plan["repo"])
-                checked = resolve_sources(repo.parent, [name])[name]
-                require(checked == repo, "managed_source_mismatch", 503)
-                _, _, script, *args = argv
-                argv = _command(checked, Path(script).name, cache) + args
-            env = os.environ.copy()
-            env[plan["home_env"]] = plan["state_dir"]
-            env["LC_ALL"] = "C.UTF-8"
+            if name in stack_sources.GATEWAYS:
+                argv, env = stack_setup.gateway_command(plan)
+            else:
+                if self.routes is not None:
+                    repo = Path(plan["repo"])
+                    checked = resolve_sources(repo.parent, [name])[name]
+                    require(checked == repo, "managed_source_mismatch", 503)
+                    _, _, script, *args = argv
+                    argv = _command(checked, Path(script).name, cache) + args
+                env = os.environ.copy()
+                env[plan["home_env"]] = plan["state_dir"]
+                env["LC_ALL"] = "C.UTF-8"
             started_at = time.monotonic()
             try:
                 with self._lock:
@@ -191,7 +196,9 @@ class SiblingSupervisor:
             while not self.stop.is_set() and proc.poll() is None:
                 if _port_open(plan["port"]):
                     if self.routes is not None:
-                        require(inspect_route(self.routes, name)["owner_api"], "wrong_provider", 503)
+                        valid = (stack_setup.gateway_ready(self.routes, name) if name in stack_sources.GATEWAYS
+                                 else inspect_route(self.routes, name)["owner_api"])
+                        require(valid, "wrong_provider", 503)
                     if not ready.done():
                         ready.set_result(None)
                     print(json.dumps({"sibling": name, "event": "ready", "port": plan["port"], "mode": plan["mode"]},
@@ -253,6 +260,11 @@ class SiblingSupervisor:
 def _discover_siblings(home: Path, sibling_root: Optional[Path] = None) -> dict[str, str]:
     """Locate available sibling provider/toolkit directories without mutating them."""
     import sources
+    if sibling_root is None:
+        managed = stack_sources.active(home)
+        if managed:
+            stack_sources.verify_install(managed)
+            return {key: str((managed / name).resolve()) for key, name in stack_sources.FOLDERS.items()}
     roots = [
         Path(sibling_root) if sibling_root is not None else None,
         home / "sources",
@@ -318,6 +330,11 @@ def init_all(
                 json.dump(cfg, fh, indent=2)
                 fh.write("\n")
 
+        # A 1.6 peer may have owned this name even after its key was retired.
+        if not os.path.lexists(home / "modu.key"):
+            import peer_setup
+            require(not os.path.lexists(home / "peer-modu.key"), "peer_identity_used", 409)
+            peer_setup.require_unused(Hub(db_path, Routes(cfg)), ["modu"])
         for name in ("owner", *PRODUCTS):
             kp = home / f"{name}.key"
             if not kp.exists():
@@ -451,10 +468,8 @@ def up(
 
     if start_subdots and "dots" in discovered:
         import dotomation_bridge
-        try:
-            dotomation_bridge.ensure_subdots_hub(home, toolkit_root=Path(discovered["dots"]), start=True)
-        except Problem:
-            pass
+        dots = dotomation_bridge.ensure_subdots_hub(home, toolkit_root=Path(discovered["dots"]), start=True)
+        require(dots["ok"], "dotomation_not_configured", 503)
 
     stop = threading.Event()
     supervisor = SiblingSupervisor(managed_siblings, stop, routes=hub.routes) if managed_siblings else None

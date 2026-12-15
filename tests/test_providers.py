@@ -754,3 +754,75 @@ class GeminiTests(Fixtures):
         self.key.chmod(0o644)
         self.assertEqual(self.submit()["state"], "failed")
         self.assertFalse(self.api.calls)
+
+
+class ModuTests(Fixtures):
+    def setUp(self):
+        super().setUp()
+        self.key = self.home / "modu.key"
+        self.key.write_text(TOKEN + "\n")
+        self.key.chmod(0o600)
+        self.api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BrowserFixture)
+        self.api.preflight = (200, {}, {
+            "contract_version": 1, "object": "modutomation.capabilities", "backend": "http",
+            "protocols": {"chat_completions": {"supported": True, "path": "/v1/chat/completions"}},
+            "idempotency": {"supported": True, "header": "Idempotency-Key",
+                            "receipt_header": "X-Modutomation-Idempotency",
+                            "unknown_outcome": "not_resent", "replay_completed": True,
+                            "account_pin_in_fingerprint": True},
+            "pooling": {"enabled": True, "id": "modu-providers",
+                        "account_header": "X-Modutomation-Account"},
+            "fallback": {"strict_no_fallback_header": "X-Modutomation-No-Fallback"}})
+        self.api.pool = (200, {}, {
+            "object": "modutomation.pool", "id": "modu-providers",
+            "accounts": [{"id": "adot", "state": "ready"},
+                         {"id": "eeum", "state": "ready"},
+                         {"id": "talktalk", "state": "login_required"}]})
+        self.api.completion = (200, {"X-Modutomation-Idempotency": "recorded"}, {
+            "object": "chat.completion", "model": "modu/auto", "provider": "adot", "choices": [
+                {"finish_reason": "stop", "message": {"role": "assistant", "content": "모두응답"}}]})
+        self.run_fixture(self.api)
+        self.cfg = {"port": self.api.server_port, "key_file": str(self.key), "model": "modu/auto"}
+
+    def submit(self):
+        return Providers({"modu": self.cfg}).submit("modu", JOB, "hello", "worker")
+
+    def test_probe_never_posts_and_submit_pins_idempotency(self):
+        self.assertEqual(Providers({"modu": self.cfg}).probe("modu")["state"], "ready")
+        self.assertEqual([a[:2] for a in self.api.calls], [("GET", "/v1/capabilities")])
+        self.api.calls.clear()
+        self.api.peers.clear()
+        self.assertEqual(self.submit(), {"state": "completed", "output": "모두응답"})
+        self.assertEqual([a[:2] for a in self.api.calls],
+                         [("GET", "/v1/capabilities"), ("POST", "/v1/chat/completions")])
+        _, _, headers, body = self.api.calls[-1]
+        self.assertEqual(headers["Idempotency-Key"], "bothub-" + JOB)
+        self.assertEqual(headers["X-Modutomation-No-Fallback"], "1")
+        self.assertEqual(json.loads(body)["model"], "modu/auto")
+        self.assertEqual(len(set(self.api.peers)), 1)
+
+    def test_error_mapping_and_pool_pinning(self):
+        self.api.completion = (401, {}, {"error": {"code": "login_required"}})
+        self.assertEqual(self.submit(), {"state": "login_required", "error": "modu_login_required"})
+        self.api.completion = (429, {}, {"error": {"code": "provider_cooldown"}})
+        self.assertEqual(self.submit(), {"state": "failed", "error": "modu_cooldown"})
+        self.api.completion = (409, {"X-Modutomation-Idempotency": "unknown"},
+                               {"error": {"code": "unknown_delivery"}})
+        self.assertEqual(self.submit(), {"state": "uncertain", "error": "modu_unknown_delivery"})
+        self.api.preflight = (401, {}, {"error": {"code": "invalid"}})
+        self.assertEqual(self.submit(),
+                         {"state": "login_required", "error": "modu_gateway_auth", "unsent": True})
+
+    def test_pooled_hub_routes_and_skips_unready_accounts(self):
+        self.cfg.update(enabled=True, accounts=["adot", "eeum", "talktalk"])
+        hub = Hub(self.home / "hub.db", Routes({"modu": self.cfg}), edges=["dots>modu"], create=True)
+        def receipt(headers):
+            pin = headers["X-Modutomation-Account"]
+            return 200, {"X-Modutomation-Idempotency": "replayed", "X-Modutomation-Account": pin}, {
+                "object": "chat.completion", "model": f"modu/{pin}", "provider": pin, "choices": [
+                    {"finish_reason": "stop", "message": {"role": "assistant", "content": pin}}]}
+        self.api.completion = receipt
+        j1, _ = hub.submit("owner", "one", {"model": "modu", "prompt": "hi"})
+        self.assertEqual(j1["account"], "adot")
+        self.assertTrue(hub.step("modu", "adot"))
+        self.assertEqual(hub.get("owner", j1["id"])["output"], "adot")

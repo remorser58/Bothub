@@ -1,4 +1,5 @@
 """SQLite is the decision point. External I/O never holds a database lock."""
+import atexit
 import hashlib
 import http.client
 import json
@@ -17,10 +18,10 @@ from contextlib import closing, contextmanager, nullcontext
 import conversation
 
 from providers import (ACCOUNT_ID, GatewayAuthError, Providers, account_configs, dots_ready, fixed_account,
-                       gemini_pool, valid_account, _secret, _deadline, _read_json)
+                       gemini_pool, modu_pool, valid_account, _secret, _deadline, _read_json)
 
 PRODUCTS = {"duet":"duetomation", "muse":"musemation", "pickle":"picklimation", "keyring":"keyrimation",
-            "dots":"dotomation","gemini":"gemination"}
+            "dots":"dotomation","gemini":"gemination","modu":"modutomation"}
 NAMES = {v:k for k,v in PRODUCTS.items()} | {k:k for k in PRODUCTS} | {"auto":"auto"}
 NAMES.update({alias: name for name in PRODUCTS for alias in (name+"2api", name.title()+"2api")})
 DEVICE_MODELS = ("pickle", "keyring")
@@ -43,7 +44,8 @@ EVENTS_PAGE = 50
 GRANTS = ("none","read","write","exec")
 ROLES = ("worker", "reviewer", "researcher")
 HOLDS = {"uncertain","quota_exhausted","login_required"}
-ACCOUNT_HOLDS = {"upstream_account_paused","gemini_cooldown","dots_not_active","dots_needs_attention","unknown_account"}
+ACCOUNT_HOLDS = {"upstream_account_paused","gemini_cooldown","modu_cooldown","dots_not_active","dots_needs_attention","unknown_account"}
+_GATEWAY_AUTH = ("gemini_gateway_auth", "modu_gateway_auth")
 FINAL = HOLDS | {"completed","expired","cancelled","failed","blocked"}
 ACTIVE = ("queued","sending","running")
 ALLOWED_BILLING = ("duet_credits_only_verified", "claude_plan_opt_in")
@@ -130,7 +132,7 @@ HINTS = {
     "invalid_peer": "Use a unique lower-case peer ID starting with a letter, up to 32 letters, digits, - or _.",
     "peer_busy": "Finish or cancel this peer's outstanding jobs before removing it.",
     "peer_identity_used": "Choose a new peer ID. An earlier key, job or thread already belongs to this name.",
-    "account_pool_fixed": "Replace the fixed Gemini account with a pool in config.json. For an active Dots route, "
+    "account_pool_fixed": "Replace the fixed Gemini or Modu account with a pool in config.json. For an active Dots route, "
                           "add its existing agent, dot, project and socket as the first member.",
     "account_pool_last": "Add another member before removing the last explicit pool member.",
     "account_pool_busy": "Finish or cancel affected jobs before changing the pool or removing a peer.",
@@ -140,7 +142,7 @@ HINTS = {
     "unauthorized": "Use the Bearer key issued for this listener.",
     "invalid_idempotency_key": "Send Idempotency-Key with 1 to 96 characters from a-z, A-Z, 0-9 and ._:-.",
     "idempotency_conflict": "This key already holds a different request. Use a new key for a new request.",
-    "unknown_model": "Use dots, duet, muse, pickle, keyring, gemini, auto, a registered peer worker, "
+    "unknown_model": "Use dots, duet, muse, pickle, keyring, gemini, modu, auto, a registered peer worker, "
                      "or an alias listed by GET /v1/models.",
     "route_paused": "Check the job and account at the provider, then resume the route.",
     "accounts_paused": "Check the pool members in owner status. Resume a member after resolving its hold.",
@@ -150,10 +152,11 @@ HINTS = {
                             "Nothing was stored.",
     "unknown_account": "Check the configured pool and the provider's registered accounts.",
     "invalid_account_pool": "Configure 1 to 32 different account aliases using lower-case letters, digits, _ or -. "
+                            "Modu accepts adot, eeum and talktalk. A fixed model must match its account. "
                             "Give each Dots member its registered agent, dot, project and control socket.",
     "upstream_account_paused": "Check this member's limit or pause at the provider, then resume the member.",
     "accounts_unavailable": "Check the worker connection, account holds in /v1/accounts and the device or "
-                            "browser status in /v1/readiness.",
+                            "browser status in /v1/readiness. For Modu, check /v1/pool.",
     "queue_full": "Wait for queued jobs on this route to finish.",
     "not_configured": "Enable and configure this route in config.json, then restart the hub.",
     "preflight_unavailable": "Start the provider's local server, then try again with the same key.",
@@ -222,6 +225,15 @@ HINTS = {
     "gemini_cooldown": "Wait for the gateway's cooldown and resume any member hold before sending a new job.",
     "gemini_busy": "The gateway refused the request because its browser was busy. Send it again later.",
     "gemini_rejected": "The gateway rejected the request as invalid. Change it before sending again.",
+    "modu_gateway_auth": "The Modutomation gateway refused the local key. Check the key file, then resume the route.",
+    "modu_login_required": "Sign in to the selected Modutomation provider, then resume any hold on it.",
+    "modu_pool_requires_account": "The gateway pools providers. Set modu.accounts or modu.account. Nothing was sent.",
+    "modu_unknown_delivery": "Modutomation could not confirm whether the request went out. Check it there, then resume the held account or route.",
+    "modu_no_receipt": "Check the selected Modutomation provider for this job before resuming its hold.",
+    "modu_limit": "Modutomation reported a provider quota limit. Wait for it to clear, then resume the held account or route.",
+    "modu_cooldown": "Wait for the Modutomation provider cooldown and resume any member hold before sending a new job.",
+    "modu_busy": "Modutomation refused the request because the provider was busy. Send it again later.",
+    "modu_rejected": "Modutomation rejected the request as invalid. Change it before sending again.",
     "shared_context_workspace_denied": "Thread posts never reach a job with file access. Send share=false.",
     "workspace_unsupported": "Only Duet, Muse, Pickle and Keyring connectors support workspace access.",
     "write_scope_denied": "Write and exec access require role=worker.",
@@ -305,7 +317,7 @@ HINTS = {
     "config_fields": "Keep the fields created by init. Only peers is optional.",
     "invalid_route": "Set enabled to true or false in each product's config.json entry.",
     "invalid_options": "Use the fields init wrote for the route. Dots accepts agents, and the other routes "
-                       "accept accounts. Gemini also accepts a single account.",
+                       "accept accounts. Gemini and Modu also accept a single account.",
     "incomplete_config": "An enabled route in config.json lacks one of the fields init wrote for it. "
                          "Restore them, or set enabled to false.",
     "invalid_peer_route": "Link a registered bot or built-in product to another distinct built-in product or "
@@ -373,7 +385,7 @@ HINTS = {
                               "file that setup wrote.",
     "discord_invalid_owner": "The owner id must be your own Discord user, not the bot's id.",
     "discord_invalid_models": "Each bot needs one or more distinct targets out of dots, duet, muse, pickle, "
-                              "keyring, gemini or auto.",
+                              "keyring, gemini, modu or auto.",
     "discord_duplicate_bot": "Each bot may be configured once.",
     "discord_duplicate_token": "Two bots share one token. Each bot needs its own.",
     "discord_unsafe_directory": "The hub's home and its discord folder must be yours, with mode 700.",
@@ -503,7 +515,7 @@ HINTS = {
     "slack_invalid_bot_count": "Configure 1 to 4 Slack bots in slack/config.json.",
     "slack_invalid_config": "A bot entry in slack/config.json has missing or unknown fields. Restore the file setup wrote.",
     "slack_invalid_owner": "owner_id must be your own Slack user ID, not the bot user ID.",
-    "slack_invalid_models": "Each bot needs one or more distinct targets out of dots, duet, muse, pickle, keyring, gemini or auto.",
+    "slack_invalid_models": "Each bot needs one or more distinct targets out of dots, duet, muse, pickle, keyring, gemini, modu or auto.",
     "slack_duplicate_bot": "Each Slack bot user ID may be configured once.",
     "slack_duplicate_token": "Two Slack bots share one token. Each bot needs its own.",
     "slack_unsafe_directory": "The hub's home and its slack folder must be yours, with mode 700.",
@@ -584,8 +596,9 @@ def digest(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",",":")).encode()).hexdigest()
 
 
-def valid_peer(name: str) -> bool:
-    return (isinstance(name,str) and name != "owner" and name not in NAMES
+def valid_peer(name: str, *, existing=False) -> bool:
+    # These names were legal peers before the Modu adapter shipped. Never reassign their history.
+    return (isinstance(name,str) and name != "owner" and (name not in NAMES or existing and NAMES[name] == "modu")
             and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}",name) is not None)
 
 
@@ -598,6 +611,7 @@ def normalize(request, peers=()):
     else:
         require(isinstance(name, str) and name in NAMES, "unknown_model")
         model = NAMES[name]
+        require(model not in peers, "unknown_model")
     prompt = valid_text(request.get("prompt"), PROMPT_BYTES)
     role = request.get("role", "worker")
     ttl = request.get("ttl_seconds", 3600)
@@ -608,7 +622,7 @@ def normalize(request, peers=()):
     require(ws in ("none", "read") or role == "worker", "write_scope_denied", 403)
     fields = model, prompt, role, ttl, ws
     if "account" in request:
-        require(model in PRODUCTS and valid_account(model, request["account"]), "unknown_account")
+        require(model not in peers and model in PRODUCTS and valid_account(model, request["account"]), "unknown_account")
         return (*fields, request["account"])
     return fields
 
@@ -668,6 +682,13 @@ class _HTTPPool:
         self._lock = threading.Lock()
         self._idle = {}
 
+    def close(self):
+        with self._lock:
+            idle, self._idle = self._idle, {}
+        for connections in idle.values():
+            for connection in connections:
+                connection.close()
+
     def acquire(self, port, timeout):
         with self._lock:
             bucket = self._idle.get(port)
@@ -698,6 +719,7 @@ class _HTTPPool:
 
 
 _POOL = _HTTPPool()
+atexit.register(_POOL.close)
 
 
 def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None, device_transport=None,
@@ -809,6 +831,19 @@ class Routes:
             return True
         return account not in stops or stops[account] is not None
 
+    @staticmethod
+    def _modu_ready(states, known):
+        """Both admission and dispatch must see an explicitly ready provider."""
+        ready = [alias for alias in known if states[alias] == "ready"]
+        if known and not ready:
+            reasons = {states[alias] for alias in known}
+            if reasons == {"login_required"}:
+                raise Problem(409, "modu_login_required")
+            if reasons == {"cooldown"}:
+                raise Problem(409, "modu_cooldown")
+            raise Problem(409, "accounts_unavailable")
+        return ready
+
     def admission(self, name, ws, members, *, require_ready=False):
         """The route's binding and the members that can take a new job now, as groups in order of
         preference, each in config order.
@@ -830,11 +865,14 @@ class Routes:
                     require(stops.keys() == registered, "preflight_unavailable", 503)
                     ready = [a for a in known if whole is None and stops[a] is None]
                 require(ready or later or not known,"accounts_unavailable",409)
-            elif name=="gemini":
+            elif name in ("gemini", "modu"):
                 states = record["worker_accounts"]
                 known = [a for a in members if a in states]
-                ready = [a for a in known if states[a]!="cooldown"]
-                require(ready or not known,"gemini_cooldown",409)
+                if name == "modu":
+                    ready = self._modu_ready(states, known)
+                else:
+                    ready = [a for a in known if states[a] != "cooldown"]
+                    require(ready or not known, "gemini_cooldown", 409)
             else:
                 known = ready = dots_ready(members)
                 require(ready,"dots_not_active",409)
@@ -867,7 +905,7 @@ class Routes:
 
     def _destination(self, name, account=None):
         cfg = self.settings[name]
-        token = _secret(cfg["key_file"]) if name in (*SINGLES,"gemini") else None
+        token = _secret(cfg["key_file"]) if name in (*SINGLES, "gemini", "modu") else None
         binding = self._base(name, cfg, token)
         if account is not None:
             member = account_configs(name, cfg).get(account)
@@ -975,16 +1013,19 @@ class Routes:
         cfg = self.settings.get(name,{})
         require(cfg and cfg.get("enabled",True) is True,"not_configured",503)
         try:
-            identity = self.binding(name, account)
             fixed = fixed_account(name, cfg)
-            if name=="gemini" and ("accounts" in cfg or fixed):
-                # A named account lives in one pool. The pool's id stays with the job, so a gateway
-                # that serves another pool under the same alias gets nothing.
-                pool, members = gemini_pool(cfg)
+            if name == "modu":
+                require("accounts" in cfg or fixed, "modu_pool_requires_account", 409)
+            identity = self.binding(name, account)
+            if name in ("gemini", "modu") and ("accounts" in cfg or fixed):
+                # Keep the pool with the job so a gateway serving another pool gets nothing.
+                pool, members = modu_pool(cfg) if name == "modu" else gemini_pool(cfg)
                 if record is not None:
                     record["worker_accounts"] = members
                 named = account or fixed
                 require(named is None or named in members,"unknown_account",409)
+                if name == "modu" and named is not None:
+                    self._modu_ready(members, [named])
                 return identity + ":" + pool
             if name not in SINGLES:
                 return identity
@@ -1022,7 +1063,9 @@ class Routes:
         except Problem:
             raise
         except GatewayAuthError:
-            raise Problem(503,"gemini_gateway_auth") from None
+            if name == "modu":
+                raise Problem(503, "modu_gateway_auth") from None
+            raise Problem(503, "gemini_gateway_auth") from None
         except Exception:
             raise Problem(503,"preflight_unavailable") from None
 
@@ -1039,8 +1082,8 @@ class Routes:
         account = row["account"]
         token = self._credential(row)
         if model not in SINGLES:
-            # A Gemini job that names an account carries its pool after the colon.
-            pool = row["route"].partition(":")[2] or None if model=="gemini" else None
+            # A Gemini or Modu job that names an account carries its pool after the colon.
+            pool = row["route"].partition(":")[2] or None if model in ("gemini", "modu") else None
             return self.backends.submit(model,row["id"],row["prompt"],row["role"],
                                         account=account, token=token, pool=pool)
         body = {k:row[k] for k in ("role","prompt","workspace")}
@@ -1774,7 +1817,8 @@ class Hub:
         require(isinstance(members,list) and 1<=len(members)<=len(PRODUCTS)+len(self.peers)
                 and all(isinstance(m,str) and (m in NAMES or m in self.peers) and m != "auto" for m in members),
                 "invalid_members")
-        names=sorted({NAMES.get(m,m) for m in members})
+        require(not any(m not in self.peers and NAMES.get(m) in self.peers for m in members), "invalid_members")
+        names=sorted({m if m in self.peers else NAMES.get(m,m) for m in members})
         require(len(names)==len(members),"invalid_members")
         with self.tx() as db:
             require(db.execute("SELECT count(*) FROM threads").fetchone()[0]<THREADS,"thread_limit",429)
@@ -2226,10 +2270,10 @@ class Hub:
             require(binding==(row["route"] if send else row["route"].split(":")[0]),"route_changed")
         except Exception as exc:
             code=exc.code if isinstance(exc,Problem) else "route_unavailable"
-            if send and code=="gemini_gateway_auth":
-                # Nothing was sent. The refused key stops every member, so the route is held.
+            if send and (code in _GATEWAY_AUTH or code == "modu_login_required"):
+                # A refused gateway key stops every member. A provider login affects its member only.
+                refused=code in _GATEWAY_AUTH
                 result={"state":"login_required","error":code}
-                refused=True
             else:
                 result={"state":"blocked" if send else "uncertain","error":code}
         else:
@@ -2250,7 +2294,7 @@ class Hub:
                             wire_row = sending
                     result=self.routes.submit(wire_row) if send else self._read(row)
                     # The gateway can also refuse the key at the check on the send's own connection.
-                    refused=send and result.get("unsent") is True and result.get("error")=="gemini_gateway_auth"
+                    refused=send and result.get("unsent") is True and result.get("error") in _GATEWAY_AUTH
                 require(result["state"] in FINAL|{"running"})
                 if result["state"]=="running":
                     valid_text(result["handle"],512)
@@ -2294,7 +2338,7 @@ class Hub:
                         result.get("error"),now if state in FINAL else None,row["id"],expected)).rowcount
             if changed and state in HOLDS:
                 # A refused gateway key and a stop of a whole sibling are common to every member.
-                shared=result.get("route_wide") or result.get("error")=="gemini_gateway_auth"
+                shared=result.get("route_wide") or result.get("error") in _GATEWAY_AUTH
                 self._hold(db,model,state,None if shared else row["account"])
             elif changed and row["account"] is not None and result.get("error") in ACCOUNT_HOLDS:
                 self._hold(db,model,result["error"],row["account"])

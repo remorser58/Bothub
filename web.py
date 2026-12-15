@@ -345,14 +345,15 @@ class Handler(BaseHTTPRequestHandler):
         if not post:
             if path=="/v1/models":
                 return self.send(200,{"object":"list","data":[{"id":m,"object":"model",
-                    "created":0,"owned_by":v,"aliases":sorted(a for a,n in NAMES.items() if n==m and a!=m)}
-                    for m,v in PRODUCTS.items()]})
+                    "created":0,"owned_by":v,"aliases":sorted(a for a,n in NAMES.items() if n==m and a!=m and a not in hub.peers)}
+                    for m,v in PRODUCTS.items() if m not in hub.peers]})
             if path=="/v1/quota":
                 return self.send(200,hub.status(user))
             if path=="/v1/capabilities":
                 return self.send(200,{"object":"bothub.capabilities","version":VERSION,
                     "fallback":False,"chat":"text_only","stream":"buffered_sse",
-                    "tools":False,"duet":"upstream_attestation_required","models":PRODUCTS,
+                    "tools":False,"duet":"upstream_attestation_required",
+                    "models":{k:v for k,v in PRODUCTS.items() if k not in hub.peers},
                     "responses":True,"routing":"explicit_auto_only","smart_routing_model":"auto",
                     "idempotency":{"header":"Idempotency-Key","unknown_outcome":"not_resent"},
                     "chat_wait_seconds":self.server.chat_wait,"prompt_bytes":PROMPT_BYTES,

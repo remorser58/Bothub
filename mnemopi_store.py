@@ -321,7 +321,7 @@ def _utc_iso(ts=None):
 
 def valid_bot(name):
     return isinstance(name, str) and (name in PRODUCTS or name in ("shared", "owner") or (
-        MEMORY_BOT.fullmatch(name) is not None and (valid_peer(name) or name == "shared")
+        MEMORY_BOT.fullmatch(name) is not None and valid_peer(name, existing=True)
     ))
 
 

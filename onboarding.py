@@ -143,14 +143,22 @@ def account_evidence(routes, name, accounts):
     """Read provider-side state for only the aliases configured by the owner. No generation or send."""
     if name == "dots":
         return {alias: routes.backends.probe(name, account=alias) for alias in accounts}
-    gemini = name == "gemini"
-    path, kind, field, identity = (("/v1/pool", "gemination.pool", "accounts", "id") if gemini else
-                                  ("/v1/accounts", "list", "data", "account"))
+    gateway = name in ("gemini", "modu")
+    if gateway:
+        path, kind, field, identity = "/v1/pool", PRODUCTS[name] + ".pool", "accounts", "id"
+        states = (("ready", "cooldown", "login_required") if name == "modu" else
+                  ("ready", "busy", "egress_busy", "cooldown", "waiting_interval"))
+        delay_field = "cooldown_remaining_sec" if name == "modu" else "retry_after_seconds"
+    else:
+        path, kind, field, identity = ("/v1/accounts", "list", "data", "account")
     unavailable = {alias: {"state": "unknown", "error": "preflight_unavailable"} for alias in accounts}
     observed = {}
     try:
         code, body = remote(routes.settings[name], path)
         require(code == 200 and isinstance(body, dict) and body.get("object") == kind)
+        if name == "modu":
+            from providers import decode_pool
+            decode_pool(body, name)
         rows = body.get(field)
         require(isinstance(rows, list) and len(rows) <= 32)
         for row in rows:
@@ -159,10 +167,10 @@ def account_evidence(routes, name, accounts):
             if alias not in unavailable:
                 continue
             require(alias not in observed)
-            if gemini:
+            if gateway:
                 state = row.get("state")
-                info = {"state": state if state in ("ready", "busy", "egress_busy", "cooldown", "waiting_interval") else "unknown"}
-                delay = row.get("retry_after_seconds")
+                info = {"state": state if state in states else "unknown"}
+                delay = row.get(delay_field)
                 if type(delay) is int and delay >= 0:
                     info["retry_after_seconds"] = delay
             else:
@@ -256,8 +264,9 @@ def _run(stack,path,env,flags,cache,port,worker,script="server.py"):
     return proc
 
 
-def _plan(api,home,names,options):
-    hub,_,_=api.load(home, connecting=names)
+def _plan(api,home,names,options,*,hub=None):
+    if hub is None:
+        hub,_,_=api.load(home, connecting=names)
     settings=hub.routes.settings
     with hub.tx(write=False) as db:
         if db.execute("SELECT 1 FROM jobs WHERE state IN ('queued','sending','running') LIMIT 1").fetchone():
@@ -299,10 +308,13 @@ def _plan(api,home,names,options):
 
 
 def _write_fragment(api,home):
-    spec=api.omp_config(home,"owner")
-    content=(json.dumps(spec,ensure_ascii=False,indent=2)+"\n").encode()
-    path=home/"bothub.omp.json"
-    with api.exclusive(home):
+    _save_launcher(api, home / "bothub.omp.json", "bothub", api.omp_config(home,"owner"))
+
+
+def _save_launcher(api, path, name, spec):
+    home = path.parent
+    content = (json.dumps(spec, ensure_ascii=False, indent=2) + "\n").encode()
+    with api.exclusive(home, filename="hub.lock" if name == "bothub" else "server.lock"):
         previous = None
         if os.path.lexists(path):
             api.validate(path)
@@ -310,11 +322,11 @@ def _write_fragment(api,home):
         if previous is not None and previous != content:
             try:
                 old = json.loads(previous)
-                saved = old["mcpServers"]["bothub"]
-                launch = spec["mcpServers"]["bothub"]
+                saved = old["mcpServers"][name]
+                launch = spec["mcpServers"][name]
                 args = saved["args"]
                 if (not isinstance(args, list) or len(args) != 3 or not isinstance(args[1], str)
-                        or not Path(args[1]).is_absolute() or Path(args[1]).name != "bothub.py"
+                        or not Path(args[1]).is_absolute() or Path(args[1]).name != Path(launch["args"][1]).name
                         or previous != (json.dumps(old, ensure_ascii=False, indent=2) + "\n").encode()):
                     raise ValueError
                 command = saved["command"]
@@ -323,15 +335,23 @@ def _write_fragment(api,home):
                             or not os.path.samefile(command, launch["command"])):
                         raise ValueError
                     # Keep a working launcher spelling when only its alias changed.
-                    launch["command"] = command
+                    if name == "bothub":
+                        launch["command"] = command
+                    else:
+                        saved["command"] = launch["command"]
                     content = (json.dumps(spec, ensure_ascii=False, indent=2) + "\n").encode()
                 args[1] = launch["args"][1]
+                if name != "bothub":
+                    port = name.upper()+"_PORT"
+                    if not re.fullmatch(r"[0-9]{1,5}", saved["env"][port]) or not 0 < int(saved["env"][port]) <= 65535:
+                        raise ValueError
+                    saved["env"][port] = launch["env"][port]
                 if old != spec:
                     raise ValueError
             except (ValueError, KeyError, TypeError, RecursionError, OSError):
                 raise SystemExit(f"기존 {path}의 내용이 다릅니다. 백업하고 옮긴 뒤 다시 실행하세요.") from None
         if previous is not None and previous != content:
-            backup = home / ("bothub.omp.json." + hashlib.sha256(previous).hexdigest()[:16] + ".bak")
+            backup = home / (path.name + "." + hashlib.sha256(previous).hexdigest()[:16] + ".bak")
             if os.path.lexists(backup):
                 api.validate(backup)
                 if backup.read_bytes() != previous:
@@ -419,6 +439,26 @@ def guide(only,options):
     return only
 
 
+def prepare_providers(paths, plan, cache, *, relocate=None):
+    for name,path in paths.items():
+        env,port,worker,setup,_,_=plan[name]
+        # These two pinned connectors predate path migration. Preserve custom launchers.
+        if relocate is not None and name in ("muse", "duet"):
+            product = PRODUCTS[name]
+            fragment = Path(env[product.upper()+"_HOME"]) / "omp.json"
+            if os.path.lexists(fragment):
+                command = _command(path, "config.py", cache) + ["omp"]
+                spec = json.loads(subprocess.check_output(command, cwd=path, env=env, timeout=10))
+                _save_launcher(relocate, fragment, product, spec)
+        cmd=_command(path,"connect.py",cache)+["--prepare",*setup]
+        try:
+            result=subprocess.run(cmd,cwd=path,env=env,stdin=subprocess.DEVNULL,timeout=25)
+        except subprocess.TimeoutExpired:
+            raise SystemExit(f"{name} 준비 시간이 초과됐습니다.") from None
+        if result.returncode:
+            raise SystemExit(f"{name} 설정을 확인하세요. 아직 서버를 시작하지 않았습니다.")
+
+
 def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
     from sources import resolve_sources,SourceError
     if wizard:
@@ -438,15 +478,7 @@ def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
     plan=_plan(api,home,names,options)
     with ExitStack() as stack:
         cache=stack.enter_context(tempfile.TemporaryDirectory(dir=home))
-        for name,path in paths.items():
-            env,port,worker,setup,_,_=plan[name]
-            cmd=_command(path,"connect.py",cache)+["--prepare",*setup]
-            try:
-                result=subprocess.run(cmd,cwd=path,env=env,stdin=subprocess.DEVNULL,timeout=25)
-            except subprocess.TimeoutExpired:
-                raise SystemExit(f"{name} 준비 시간이 초과됐습니다.") from None
-            if result.returncode:
-                raise SystemExit(f"{name} 설정을 확인하세요. 아직 서버를 시작하지 않았습니다.")
+        prepare_providers(paths, plan, cache)
         _write_fragment(api,home)
         print("2/3  로컬 설정 완료  ·  계정으로 보낸 작업 없음",flush=True)
         if any(name in DEVICE_MODELS for name in names):

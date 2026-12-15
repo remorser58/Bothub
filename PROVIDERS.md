@@ -1,4 +1,4 @@
-# Dots, Gemini, Pickle, Keyring 및 외부 피어 연결
+# Dots, Gemini, Modu, Pickle, Keyring 및 외부 피어 연결
 
 내장 어댑터와 외부 피어 워커 연결 방법을 설명합니다. 호스트 파일이나 커넥터에 소유자 키 또는 제어 소켓을 공유하지 마세요.
 
@@ -28,6 +28,14 @@
     "model": "gemini-web",
     "timeout": 120
   },
+  "modu": {
+    "enabled": false,
+    "port": 8790,
+    "key_file": "~/.config/modutomation/owner.key",
+    "model": "modu/auto",
+    "accounts": ["adot", "eeum", "talktalk"],
+    "timeout": 120
+  },
   "routing": {
     "worker": ["duet", "muse", "horon"],
     "reviewer": ["dots", "duet"]
@@ -46,6 +54,7 @@
 |---|---|
 | Muse · Duet | `"accounts": ["default", "team"]` |
 | Gemini | `"accounts": ["alpha", "beta"]` |
+| Modu | `"accounts": ["adot", "eeum", "talktalk"]` |
 | Dots | `"agents": [{"account":"red", "agent":"writer-a", "dot":"TEAM-A"}, {"account":"blue", "agent":"writer-b", "dot":"TEAM-B"}]` |
 
 - Muse와 Duet은 각 서버의 `server.py account-add team`으로 작업자 키를 만든 뒤 서버를 다시 시작합니다. 계정마다 해당 키를 커넥터의 인증란에 등록합니다. 기존 작업자 키의 별칭은 `default`입니다.
@@ -65,9 +74,9 @@ python3 -B bothub.py accounts remove muse team
 ```
 
 - `add`는 목록 끝에 구성원을 추가합니다. 풀이 없던 경로에서는 첫 `add`가 그 구성원 하나뿐인 풀을 만들고, 그때부터 허브는 풀에 있는 계정에만 배정합니다. 지금 쓰는 계정도 계속 쓰려면 그 별칭(Muse·Duet은 `default`)을 먼저 넣거나 `sync`로 등록된 계정을 모두 넣으세요. 이미 같은 값으로 있으면 아무것도 바꾸지 않고 `"changed": false`를 돌려줍니다. Dots 구성원에는 `--agent`와 `--dot`이 필요하고, `--project`와 `--socket`으로 경로와 다른 값을 지정합니다. 다른 경로에 이 옵션을 주면 `invalid_options`로 거절합니다.
-- `sync`는 `duet`, `muse`, `gemini`에 씁니다. 그 서버나 게이트웨이에 등록된 계정을 읽어 풀에 없는 것만 추가합니다. 서버가 실행 중이 아니면 503 `preflight_unavailable`입니다.
+- `sync`는 `duet`, `muse`, `gemini`, `modu`에 씁니다. 그 서버나 게이트웨이에 등록된 계정을 읽어 풀에 없는 것만 추가합니다. 서버가 실행 중이 아니면 503 `preflight_unavailable`입니다.
 - `remove`는 마지막 구성원(409 `account_pool_last`), 끝나지 않은 작업이 있는 구성원(409 `account_pool_busy`), 보류가 걸린 구성원(409 `account_pool_held`)을 빼지 않습니다. 보류는 먼저 `resume <경로> --account <계정>`으로 풉니다.
-- 풀이 없던 경로에 첫 구성원을 넣을 때 끝나지 않은 작업이 있으면 409 `account_pool_busy`입니다. `gemini.account`로 계정 하나를 고정한 경로는 409 `account_pool_fixed`로 거절합니다. 풀로 바꾸려면 설정에서 `account`를 `accounts` 목록으로 바꾸세요. 사용 중인 Dots 경로의 첫 구성원은 그 경로의 agent·dot·project·socket 값과 같아야 합니다.
+- 풀이 없던 경로에 첫 구성원을 넣을 때 끝나지 않은 작업이 있으면 409 `account_pool_busy`입니다. `gemini.account`나 `modu.account`로 계정 하나를 고정한 경로는 409 `account_pool_fixed`로 거절합니다. 풀로 바꾸려면 설정에서 `account`를 `accounts` 목록으로 바꾸세요. 사용 중인 Dots 경로의 첫 구성원은 그 경로의 agent·dot·project·socket 값과 같아야 합니다.
 
 ```sh
 python3 -B bothub.py doctor
@@ -84,6 +93,7 @@ python3 -B bothub.py resume muse --account team
 |---|---|---|
 | Muse · Duet | `GET /v1/accounts`에서 정지됐거나 계정 상한에 닿은 계정, 등록되지 않은 계정 | `accounts_unavailable` |
 | Gemini | 게이트웨이가 `cooldown`으로 알린 계정, 풀에 없는 계정 | `gemini_cooldown` |
+| Modu | 게이트웨이가 `ready`로 알리지 않은 제공자 | `modu_cooldown`, `modu_login_required`, `accounts_unavailable` 또는 `unknown_account` |
 | Dots | 등록되지 않았거나 대기하고 있지 않은 작업자 | `dots_not_active` |
 
 받을 구성원이 없으면 작업을 받지 않습니다. 저장한 것도 보낸 것도 없습니다. 제공자 전체에 걸린 정지와 상한은 어느 구성원으로도 우회하지 않습니다.
@@ -91,7 +101,7 @@ python3 -B bothub.py resume muse --account team
 - 브라우저로 보내는 Muse·Duet 풀은 `GET /v1/readiness`가 알려 주는 프로필 상태로 고릅니다. 준비된 프로필을 먼저 씁니다. 방금 답을 마쳤거나(`provider_busy`) 창이 화면에 보이지 않는(`browser_window_hidden`) 프로필은 준비된 프로필이 없을 때만 씁니다. 창이 보이지 않는 프로필에 맡긴 작업은 그 서버가 창을 보이게 한 뒤에 보냅니다. 창이 계속 가려져 있으면 작업은 대기열에서 기다립니다. 허브 마감 때 제품 서버가 작업을 취소하거나 만료시키고 전송을 시작하지 않았다고 확인하면 허브는 보류 없이 `expired`로 끝냅니다. 전송 여부를 확인할 수 없으면 `uncertain`으로 기록하고 배정을 보류합니다. 로그인이나 본인 확인을 기다리는 프로필에는 배정하지 않습니다. Duet은 창이 보이지 않으면 계정을 확인하지 못하므로 그 프로필에도 배정하지 않습니다.
 - Muse·Duet 서버가 경로 전체를 멈춘 뒤 보낸 거절은 구성원 보류로 남기지 않습니다. 그 계정 자체가 정지된 경우에만 구성원을 보류합니다. 한도·로그인·결과 불명으로 경로 전체가 멈췄으면 풀이 없을 때처럼 허브의 경로를 보류합니다.
 - 서버는 거절에 멈춘 범위를 `error.scope`(`route` 또는 `account`)로 적고, `GET /v1/accounts`의 `paused`로 경로 전체의 정지를 알립니다. 허브는 경로가 멈춘 동안 어느 구성원에게도 배정하지 않습니다. `scope`를 보내지 않는 이전 서버의 거절은 계정 목록을 다시 읽어 판단합니다.
-- Gemini의 `accounts`를 `account` 하나로 바꿔도 그 계정에 걸려 있던 보류는 남습니다. `status`에 그 계정이 보이고 `resume gemini --account <별칭>`으로 풉니다.
+- Gemini나 Modu의 `accounts`를 `account` 하나로 바꿔도 그 계정에 걸려 있던 보류는 남습니다. `status`에 그 계정이 보이고 `resume <경로> --account <별칭>`으로 풉니다.
 - 풀을 없애 경로가 계정을 지정하지 않게 됐는데 이전 구성원의 보류가 남아 있으면, 그 경로는 새 작업을 `account_hold_unnamed`로 거절하고 대기 중인 작업도 보내지 않습니다. 소유자의 `status`와 상태 화면이 그 계정을 `unnamed_holds`로 보여 줍니다. `resume <경로> --account <계정>`으로 풉니다. 설정에 없는 계정에 새 보류를 걸 수는 없습니다.
 - 계정 하나를 고정한 Gemini(`account`)의 작업도 게이트웨이의 풀 ID를 기록합니다. 보내기 직전에 같은 연결에서 풀 ID를 다시 확인하고, 다르면 `route_changed`로 끝냅니다. 1.4.0이 풀 ID 없이 대기열에 넣은 작업은 보낼 때 읽은 풀 ID로 같은 확인을 거칩니다.
 - 게이트웨이가 키를 거절하면 작업 하나만 `login_required`로 끝나고 경로가 보류됩니다. 같은 때 보내려던 다른 구성원의 작업은 보내지 않았으므로 대기열로 돌아갑니다. 전송 요청 자체가 거절된 작업은 대기열로 돌아가지 않습니다.
@@ -139,6 +149,13 @@ Reverse MCP로 연결된 작업자도 같은 방식으로 응답합니다. 역�
 - 단일 계정 게이트웨이에는 `account`를 생략합니다. 풀 게이트웨이에는 고정 `account` 하나 또는 `accounts` 목록을 지정하세요. 허브는 실제 요청에 배정된 별칭을 보내고 응답에 같은 별칭이 있는지 확인합니다.
 - 실제 등록된 모델의 ID를 사용하세요. `POST /v1/chat/completions`에 작업마다 독립된 user와 Idempotency-Key를 부여합니다. 비스트리밍 텍스트 결과를 한 번 요청합니다. `timeout`은 1~600초이고 기본값은 120초입니다. Bothub의 작업 기한은 이보다 길게 잡으세요.
 - 게이트웨이가 응답 기록을 확인하고 정상 종료한 텍스트만 반환합니다. `gemini_gateway_auth`는 로컬 게이트웨이의 키를, `gemini_browser_login`은 브라우저 프로필의 로그인 상태를 확인하세요. `gemini_cooldown`은 일시적인 대기 상태이며 남은 쿼터를 나타내지 않습니다. 도구 호출이나 부분 결과를 실행하지 않습니다. 브라우저 사용 중과 할당량 소진은 구분합니다. 오류의 의미를 확인할 수 없으면 자동 재시도하지 않습니다.
+
+## Modutomation 게이트웨이 (`modu`)
+
+- `python3 -B bothub.py setup`은 허브 홈의 `gateways/modu/owner.key`를 설정합니다. 별도로 실행 중인 Modutomation을 연결하려면 `key_file`에 그 설정 폴더의 `owner.key` 경로를 지정하세요. 위 예시는 기본 설정 폴더를 사용합니다. 기본 주소는 `127.0.0.1:8790`입니다.
+- `model`이 `modu/auto`이면 `accounts` 목록 또는 `"account": "eeum"`처럼 제공자 하나를 지정하세요. `modu/adot`, `modu/eeum`, `modu/talktalk`로 모델을 고정하면 해당 제공자만 사용합니다. `GET /v1/pool`에서 준비 상태를 확인한 뒤 배정하고, 보낼 때 다시 확인합니다.
+- `GET /v1/capabilities`에서 계약 v1과 중복 방지 기능을 확인한 뒤 같은 연결에서 `POST /v1/chat/completions`를 한 번 보냅니다. 요청에는 작업별 `Idempotency-Key`, 배정된 `X-Modutomation-Account`와 `X-Modutomation-No-Fallback: 1`을 넣습니다.
+- `X-Modutomation-Idempotency: unknown`이면 `modu_unknown_delivery`로 기록합니다. 응답을 잃거나 제공자가 일치하지 않아도 자동으로 다시 보내지 않습니다. 해당 제공자에서 작업을 확인한 뒤 보류를 푸세요.
 
 ## Pickle(Picklimation)과 Keyring(Keyrimation) 연결 (`v0.2.0`)
 
