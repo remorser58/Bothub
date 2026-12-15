@@ -74,7 +74,7 @@
   },
   "keyring": {
     "repo": "Keyrimation",
-    "commit": "dafbb45770090f27166adff0bae1fd09dd412b31",
+    "commit": "c4dac56baf67eaf591512c9df3eeb485e21bb923",
     "files": {
       "api_product.py": "cef93d63ff115c06a900f150955f1d559e107d8b49f8d5078851b992ca89deb8",
       "browser_bridge.py": "13454a442b594f245a963c1cbf3ead291f01fa4c0808832bf6ee01c17d79b526",
@@ -83,7 +83,7 @@
       "client.py": "38e50ba16c8e6dc05ecbedc69a1d3c36fabd9b96738f6f65059c78bcbbd805e6",
       "config.py": "fb84729f03edb99de7d46996aba191f565b90c520f73a5ea37d33527463b129d",
       "connect.py": "ef10da0aa48c3148fd90fe8ebcadf668031310422ed2994505eedd66f9806419",
-      "device_bridge.py": "ef8bc4f4a37e7b61a428553ed43d3a1537454788e9b1668defbc30e2189c93dd",
+      "device_bridge.py": "b0385a92834012605bed890924e78df1930dff5d85855ac76dfe02f79b18814a",
       "device_queue.py": "bf54ac8a203c3d186eb907d9d36b8b752a62e561ff782e740b1a53ef4873dc05",
       "keyring2api.py": "70fd0b5423ea0880694a8b13f8fff269b9504d7c4fa73f8df7e3e53037e81296",
       "ledger.py": "b6765aae1f93b82fe5465f3a9660d721c7bc550db42afc64e9b427b148b334b9",
@@ -95,7 +95,7 @@
       "server.py": "c7d65d5ef94973e91f03e78d21e0d8309d3b78670c105a7aa4cd9d354f39483a",
       "targets.py": "249cdaad354093196ed2983c8f674876ccf51932c6460cfe1dddefed29187a38",
       "tools/build_release.py": "1509c82c98b9de0f3e9837ab6a99c02f280b5194d65848eb467e45af1852ff1e",
-      "web_turn.py": "6c39a884d9fab736266c785dbed38524dad8b71da587ad848630524ee9fd2a3b",
+      "web_turn.py": "51f24fc614bff5f3bf2b635048d148a404b82ad8d7f493d82055ca0a1c57c4e9",
       "worker.py": "a2d1bcd53006f9b2f8bb99029ae760db5c32bb777722eecd93b1dc06f38b5be5",
       "workspace.py": "97791f5d0dfa1c91c1083202c7861d38cccb2387c226c48e00530f5eb92f385d"
     }
