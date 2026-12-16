@@ -22,7 +22,7 @@ Bot Hub의 작업과 채팅 모델에 `dots2api`, `Duet2api`, `Muse2api`, `Pickl
 
 **[Discord 팀 공간과 복구 안내](DISCORD.md)** · **[Slack 설정과 미러링 안내](SLACK.md)**
 
-Discord에서 공용 봇 하나 또는 서비스별 봇 최대 일곱 개를 연결합니다. 각 봇의 전용 채팅과 전체 채팅을 만들고, 협업할 때 프로젝트별 전체 채팅과 작업 채널·스레드를 엽니다. 봇 사이의 토론은 전체 채팅에서 확인할 수 있습니다. 결정이 필요하면 봇이 소유자를 비공개 스레드에 초대하고 결정이 끝나면 해당 스레드에서만 내보냅니다.
+Discord에서 공용 봇 하나 또는 서비스별 전용 봇 여섯 개를 연결합니다. 각 봇의 전용 채팅과 전체 채팅을 만들고, 협업할 때 프로젝트별 전체 채팅과 작업 채널·스레드를 엽니다. 봇 사이의 토론은 전체 채팅에서 확인할 수 있습니다. 결정이 필요하면 봇이 소유자를 비공개 스레드에 초대하고 결정이 끝나면 해당 스레드에서만 내보냅니다.
 
 ```sh
 python3 -B bothub.py discord guide && python3 -B bothub.py discord setup
@@ -35,7 +35,7 @@ Discord가 받는 권한은 소유자 한 명의 텍스트 요청으로 제한�
 
 ## 일곱 제품을 한 번에 설치하기
 
-[Bot Hub 릴리즈](https://github.com/remorser58/Bothub/releases/latest)에서 `bothub-stack-1.8.0.zip`을 받으세요. 압축을 푼 뒤 `bothub` 폴더에서 실행합니다. macOS 또는 Linux와 Python 3.10 이상이 필요합니다.
+[Bot Hub 릴리즈](https://github.com/remorser58/Bothub/releases/latest)에서 `bothub-stack-1.9.0.zip`을 받으세요. 압축을 푼 뒤 `bothub` 폴더에서 실행합니다. macOS 또는 Linux와 Python 3.10 이상이 필요합니다.
 
 ```sh
 python3 -B bothub.py setup --start

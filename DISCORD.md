@@ -6,13 +6,15 @@ QA 전용 `BOTHUB_HOME`을 초기화하고 그 안의 `discord/config.json`에 Q
 
 기존 봇을 다른 홈에서 사용할 때는 운영 서버와 다른 서버를 지정하세요. 같은 봇과 서버의 중복 실행은 차단합니다. 이 경우 아래 복구 명령에서도 `discord` 다음에 `--bot-home ~/.bothub`를 넣으세요. 예를 들어 `python3 -B bothub.py discord --bot-home ~/.bothub status`처럼 실행합니다. `recover`와 `reconcile`도 같은 순서입니다.
 
+기존 봇과 QA 전용 봇을 함께 등록하려면 `--bot-home`을 지정하고 QA 전용 봇의 항목에만 `"local_token": true`를 추가하세요. 이 봇의 `<bot_id>.key`는 QA 홈의 `discord` 폴더에서 읽습니다. 기존 홈과 같은 ID를 로컬 키로 덮어쓸 수 없습니다.
+
 개인 Discord 서버의 텍스트 채널에서 봇을 멘션하면 Bot Hub가 지정한 서비스 한 곳에 요청하고 원문에 답글을 올립니다. **처음에는 `@Bot status`로 모델 사용량 없이 송수신을 확인하세요.** 이후 모델명과 질문을 함께 보내면 해당 계정의 사용량이 발생할 수 있습니다.
 
 | 봇 구성 | Discord에 보낼 메시지 | 동작 |
 |---|---|---|
 | 공용 봇 1개 | `@Bot muse 이 문장을 더 짧게 써 줘. 오늘 중에 회신 부탁드립니다.` | 멘션 뒤의 모델명으로 대상을 고릅니다. |
 | `auto`를 추가한 봇 | `@Bot auto 오늘 할 일을 세 가지로 정리해 줘.` | 허브가 `worker` 정책의 순서대로 서비스를 고릅니다. |
-| 전용 봇 4개 또는 7개 | `@Muse “오늘 중에 회신 부탁드립니다”를 더 짧게 써 줘.` | 해당 봇에 지정한 서비스만 사용합니다. |
+| 전용 봇 6개 | `@Muse “오늘 중에 회신 부탁드립니다”를 더 짧게 써 줘.` | 해당 봇에 지정한 서비스만 사용합니다. |
 | 두 구성 공통 | `@Bot help` 또는 `@Bot status` | 허용된 모델이나 현재 허브 설정을 확인합니다. |
 
 표의 봇 이름은 예시입니다. Discord에서 `@`를 입력하고 목록에서 실제 봇을 선택해 메시지 맨 앞에 넣으세요. 슬래시 명령은 사용하지 않습니다.
@@ -20,7 +22,7 @@ QA 전용 `BOTHUB_HOME`을 초기화하고 그 안의 `discord/config.json`에 Q
 ## 1. Discord에서 봇 준비하기
 
 1. 본인과 봇만 접근할 수 있는 **일반 텍스트 채널**을 만드세요. 지정한 사용자 ID의 요청만 처리하지만 채널에 접근할 수 있는 사람은 요청과 답변을 볼 수 있습니다.
-2. [Discord Developer Portal](https://discord.com/developers/applications)에서 **New Application**으로 앱을 만드세요. 공용 봇 하나 또는 서비스별로 최대 일곱 개를 등록할 수 있습니다. 전용 봇끼리 채널을 공유할 수 있습니다.
+2. [Discord Developer Portal](https://discord.com/developers/applications)에서 **New Application**으로 앱을 만드세요. 공용 봇 하나 또는 서비스별 전용 봇 여섯 개를 등록할 수 있습니다. 전용 봇끼리 채널을 공유할 수 있습니다.
 3. 각 앱의 **Installation**에서 **Guild Install**을 사용하세요. **General Information**의 **Application ID**를 기록합니다. **Bot**에서 Privileged Gateway Intents는 모두 꺼 둡니다. 봇 토큰은 비밀번호 관리자에 보관하세요. **Reset Token**은 이전 토큰을 무효화합니다.
 4. Discord 사용자 설정의 **고급 → 개발자 모드**를 켜고 본인 계정, 서버, 채널의 메뉴에서 각각 ID를 복사하세요. 이름 대신 숫자 ID가 필요합니다.
 
@@ -34,7 +36,7 @@ python3 -B bothub.py discord guide
 python3 -B bothub.py discord setup
 ```
 
-- 직접 조작하는 터미널에서 `1`, `4` 또는 `7`를 선택합니다. 소유자와 서버 ID를 입력하고, 각 봇의 Application ID와 채널 ID를 지정합니다. 두 번째 봇부터 채널 입력란에서 Enter로 직전 채널을 재사용할 수 있습니다.
+- 직접 조작하는 터미널에서 공용 봇 `1` 또는 팀 봇 `6`을 선택합니다. 팀 구성은 dots, duet, muse, pickle, keyring, modu 순입니다. Gemini는 공용 봇에서 선택할 수 있는 모델입니다. 기존 `4` 설정은 이전 모델 순서를 유지합니다. 소유자와 서버 ID를 입력하고, 각 봇의 Application ID와 채널 ID를 지정합니다. 두 번째 봇부터 채널 입력란에서 Enter로 직전 채널을 재사용할 수 있습니다.
 - 매핑을 확인하고 `SAVE`를 입력한 뒤 각 봇의 숨김 입력란에 **봇 토큰만** 붙여넣습니다. `Bot ` 접두어, 사용자 토큰, 계정 비밀번호는 사용하지 않습니다. 토큰을 채팅, 명령줄 인자, 저장소에 넣지 마세요.
 - 설정 결과의 `authenticated=false`는 로컬 저장까지만 수행했다는 뜻입니다. `invites`의 봇별 URL을 열고 서버와 권한을 확인한 뒤 초대를 승인하세요. 단일 채널용 초대 범위는 `bot`이며 **채널 보기, 메시지 보내기, 메시지 기록 보기**만 요청합니다. 서버에서 다른 채널에 접근할 수 있는지도 확인해 제한하세요.
 

@@ -8,6 +8,7 @@ import os
 import re
 import ssl
 import threading
+import time
 from urllib.parse import urlsplit
 
 from providers import _deadline, unique_fields
@@ -34,7 +35,9 @@ class DiscordError(Exception):
 def _connect():
     # A socket timeout alone cannot bound getaddrinfo. Dial workers have no bot
     # token or request body, so even late DNS success cannot send a message.
-    if not _DIALS.acquire(blocking=False):
+    # Gateways and room scans start together. Queue within the original dial budget.
+    deadline = time.monotonic() + _DIAL_SECONDS
+    if not _DIALS.acquire(timeout=_DIAL_SECONDS):
         raise TimeoutError
     future = Future()
 
@@ -73,7 +76,7 @@ def _connect():
         _DIALS.release()
         raise OSError from None
     try:
-        conn = future.result(timeout=_DIAL_SECONDS)
+        conn = future.result(timeout=max(0, deadline - time.monotonic()))
     except (FutureTimeout, KeyboardInterrupt):
         if not future.cancel() and future.result() is not None:
             future.result().close()
