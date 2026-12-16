@@ -53,7 +53,8 @@ function connect(name: string) {
   if (!selected().includes(name) || !['omo','codex'].includes(name)) throw Error('select client first');
   const args = [realpathSync(process.argv[1]), '--mcp', name];
   const command = process.execPath;
-  const env = Object.fromEntries(['OMATION_MEMORY_AGENT_DIR','OMATION_MEMORY_CWD'].flatMap(key => process.env[key] ? [[key, process.env[key]]] : []));
+  const homeKey = name === 'codex' ? 'CODEX_HOME' : 'OMO_AGENT_DIR';
+  const env = Object.fromEntries(['OMATION_MEMORY_AGENT_DIR','OMATION_MEMORY_CWD',homeKey].flatMap(key => process.env[key] ? [[key, process.env[key]]] : []));
   if (name === 'codex') {
     const flags = Object.entries(env).flatMap(([key,value]) => ['--env', key+'='+value]);
     const options = {env:{...process.env, CODEX_HOME:clientHome(name)}};
@@ -62,7 +63,8 @@ function connect(name: string) {
     const existing = JSON.parse(list.stdout.toString()).find((s:any) => s.name === 'omation-memory');
     if (existing) {
       if (existing.transport?.command !== command || JSON.stringify(existing.transport.args) !== JSON.stringify(args)) throw Error('MCP name occupied');
-      return;
+      if (Object.entries(env).every(([k,v]) => existing.transport.env?.[k] === v)) return;
+      if (Object.keys(existing.transport.env ?? {}).some(k => !(k in env))) throw Error('existing MCP environment differs');
     }
     if (!Bun.spawnSync(['codex','mcp','add','omation-memory',...flags,'--',command,...args],options).success) throw Error('codex registration');
   } else {
@@ -71,7 +73,12 @@ function connect(name: string) {
     const doc = existsSync(file) ? JSON.parse(readFileSync(file,'utf8')) : {};
     const servers = doc.mcpServers ??= {};
     const entry = {type:'stdio',command,args,env};
-    if (Object.hasOwn(servers,'omation-memory') && JSON.stringify(servers['omation-memory']) !== JSON.stringify(entry)) throw Error('MCP name occupied');
+    if (Object.hasOwn(servers,'omation-memory')) {
+      const old = servers['omation-memory'];
+      if (old.command !== command || JSON.stringify(old.args) !== JSON.stringify(args) || old.type !== 'stdio') throw Error('MCP name occupied');
+      servers['omation-memory'] = {...old, env:{...old.env, ...env}};
+      return save(file,doc);
+    }
     servers['omation-memory'] = entry;
     save(file, doc);
   }
