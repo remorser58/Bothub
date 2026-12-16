@@ -15,7 +15,8 @@ from providers import _read_json
 
 
 MODELS = ("dots", "duet", "muse", "gemini")
-ALLOWED_MODELS = (*MODELS, "pickle", "keyring", "modu", "auto")
+TEAM_MODELS = ("dots", "duet", "muse", "pickle", "keyring", "modu")
+ALLOWED_MODELS = (*TEAM_MODELS, "gemini", "auto")
 PORTAL = "https://discord.com/developers/applications"
 PERMISSIONS = (1 << 10) | (1 << 11) | (1 << 16)
 _FIELDS = {"bot_id", "owner_id", "guild_id", "channel_id", "models"}
@@ -48,7 +49,7 @@ def guide() -> dict:
         "portal": PORTAL,
         "steps": [
             "개인용 비공개 서버에 일반 텍스트 채널을 만드세요. 채널을 볼 수 있는 사람에게 답변이 보입니다.",
-            "Developer Portal의 New Application에서 공용 봇 1개 또는 모델별 봇 4개 또는 7개를 만드세요.",
+            "Developer Portal의 New Application에서 공용 봇 1개 또는 팀 봇 6개를 만드세요.",
             "Installation에서 Guild Install을 사용하세요. General Information의 Application ID가 봇 ID입니다.",
             "Bot 탭의 봇 토큰은 비밀번호 관리자에 보관하세요. Reset Token은 기존 토큰을 무효화합니다.",
             "Privileged Gateway Intents는 모두 꺼 두세요. 지정된 소유자가 직접 멘션한 메시지만 처리합니다.",
@@ -86,11 +87,13 @@ def _token(value):
     return value
 
 
-def _validate(records, get_token):
+def _validate(records, get_token, *, local_token=None):
     require(type(records) is list and 1 <= len(records) <= 7, "discord_invalid_bot_count")
     result = []
     for item in records:
-        require(type(item) is dict and _FIELDS <= item.keys() <= (_FIELDS | _OPTIONAL_FIELDS), "discord_invalid_config")
+        optional = _OPTIONAL_FIELDS | ({"local_token"} if local_token else set())
+        require(type(item) is dict and _FIELDS <= item.keys() <= (_FIELDS | optional), "discord_invalid_config")
+        require(type(item.get("local_token", False)) is bool, "discord_invalid_config")
         for key in ("bot_id", "owner_id", "guild_id", "channel_id"):
             _snowflake(item[key])
         if item.get("ops_channel_id") is not None:
@@ -109,7 +112,8 @@ def _validate(records, get_token):
                 "discord_invalid_models")
         bot_id = item["bot_id"]
         require(all(b.bot_id != bot_id for b in result), "discord_duplicate_bot")
-        token = _token(get_token(bot_id))
+        read = local_token if item.get("local_token") else get_token
+        token = _token(read(bot_id))
         require(all(b.token != token for b in result), "discord_duplicate_token")
         result.append(Bot(
             bot_id, item["owner_id"], item["guild_id"], item["channel_id"],
@@ -154,20 +158,26 @@ def load(home: Path, *, bot_home: Path | None = None) -> list[Bot]:
             data = _read_json(_read(folder, "config.json", 16384))
             require(data.keys() == {"bots"}, "discord_invalid_config")
 
-            if bot_home is not None:
-                # Reuse an existing installation without copying its token or its owner mapping.
-                available = {bot.bot_id: bot for bot in load(bot_home)}
-                def configured(bot_id):
-                    require(bot_id in available, "discord_unknown_bot")
-                    return available[bot_id].token
-                bots = _validate(data["bots"], configured)
-                for bot in bots:
-                    require(bot.guild_id != available[bot.bot_id].guild_id, "discord_wrong_channel")
-                return bots
-
             def read_token(bot_id):
                 value = _read(folder, bot_id + ".key", 258).decode("ascii")
                 return value.removesuffix("\r\n") if value.endswith("\r\n") else value.removesuffix("\n")
+
+            if bot_home is not None:
+                available = {bot.bot_id: bot for bot in load(bot_home)}
+
+                def configured(bot_id):
+                    require(bot_id in available, "discord_unknown_bot")
+                    return available[bot_id].token
+
+                def local(bot_id):
+                    require(bot_id not in available, "discord_duplicate_bot")
+                    return read_token(bot_id)
+
+                bots = _validate(data["bots"], configured, local_token=local)
+                for bot in bots:
+                    if bot.bot_id in available:
+                        require(bot.guild_id != available[bot.bot_id].guild_id, "discord_wrong_channel")
+                return bots
 
             return _validate(data["bots"], read_token)
     except (ValueError, OSError, RecursionError):
@@ -192,13 +202,15 @@ def _secret_input(bot_id):
 def _collect():
     print("Discord 개인 봇 설정", PORTAL, file=sys.stderr)
     print("봇 토큰은 이 기기에 평문 0600으로 보관됩니다. 사용자 토큰은 입력하지 마세요.", file=sys.stderr)
-    print(f"기본 대상은 {', '.join(MODELS)}입니다. discord/config.json의 models에서 {', '.join(ALLOWED_MODELS)} 중 선택할 수 있습니다.", file=sys.stderr)
-    count = input("공용 봇 1개 또는 모델별 봇 4개 또는 7개를 선택하세요 [1/4/7]  ").strip()
-    require(count in ("1", "4", "7"), "discord_invalid_bot_count")
+    print(f"공용 봇의 기본 대상은 {', '.join(MODELS)}입니다. discord/config.json의 models에서 {', '.join(ALLOWED_MODELS)} 중 선택할 수 있습니다.", file=sys.stderr)
+    count = input("공용 봇 1개 또는 팀 봇 6개를 선택하세요 [1/6, 기존 구성 4]  ").strip()
+    require(count in ("1", "4", "6"), "discord_invalid_bot_count")
     owner = _snowflake(input("본인 Discord 사용자 ID  ").strip())
     guild = _snowflake(input("Discord 서버 ID  ").strip())
     records = []
-    for targets in ([MODELS] if count == "1" else [(m,) for m in ALLOWED_MODELS[:int(count)]]):
+    # Keep the original four-route preset for existing installations.
+    selected = TEAM_MODELS if count == "6" else MODELS
+    for targets in ([selected] if count == "1" else [(m,) for m in selected]):
         label = ", ".join(targets)
         bot = _snowflake(input(f"{label} 봇의 Application ID  ").strip())
         previous = records[-1]["channel_id"] if records else ""

@@ -388,7 +388,7 @@ HINTS = {
     "discord_invalid_id": "Discord ids are numbers of 15 to 20 digits. Copy them with Developer Mode on.",
     "discord_invalid_bot_token": "That does not have the shape of a Discord bot token. Copy it again from "
                                  "the Developer Portal.",
-    "discord_invalid_bot_count": "Choose 1, 4 or 7 in setup, or configure one to seven bots in discord/config.json.",
+    "discord_invalid_bot_count": "Choose 1, 4 or 6 in setup, or configure one to seven bots in discord/config.json.",
     "discord_space_scope": "Check the bot, project members, room parent and owner permissions. Use discord spaces for setup.",
     "discord_space_name": "Use 1–40 letters, digits, underscores or hyphens for project and task names.",
     "discord_space_pending": "Verify the previous creation in Discord and repeat the original spaces, project or task command.",
