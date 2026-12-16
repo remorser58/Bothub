@@ -16,6 +16,7 @@ import uuid
 from contextlib import closing, contextmanager, nullcontext
 
 import conversation
+from omation_memory import ConversationMemory
 
 from providers import (ACCOUNT_ID, GatewayAuthError, Providers, account_configs, dots_ready, fixed_account,
                        gemini_pool, modu_pool, valid_account, _clear_refusal, _secret, _deadline, _read_json)
@@ -1273,6 +1274,8 @@ class Hub:
                 db.execute("ALTER TABLE jobs ADD COLUMN account TEXT")
             for statement in (*ADDED_SCHEMA,*conversation.SCHEMA):
                 db.execute(statement)
+        self.conversations = ConversationMemory(self)
+        self.conversations.flush()
 
     @contextmanager
     def _connection(self):
@@ -1698,6 +1701,8 @@ class Hub:
             if sender == "owner" and key.startswith("discord."):
                 # Discord prompts and results must never silently cross rooms via model memory.
                 db.execute("INSERT INTO discord_jobs(job) VALUES(?)", (uid,))
+            else:
+                self.conversations.stage(db, uid, prompt, thread or sender)
             if candidates_auto is not None:
                 db.execute("INSERT INTO auto_routes(job,remaining,history) VALUES(?,?,?)",
                            (uid, json.dumps(remaining), json.dumps(history)))
@@ -1842,6 +1847,8 @@ class Hub:
             if outcome in HOLDS:
                 state = outcome
                 self._hold(db, peer, state)
+        if outcome == "completed":
+            self.conversations.flush()
         if outcome == "completed" and output and (self.path.parent / "memories").is_dir():
             try:
                 import mnemopi_store
@@ -1940,6 +1947,7 @@ class Hub:
             if sender != "owner" and to is not None and to != "owner":
                 require(hops <= limit, "bot_hop_limit_reached", 429)
             seq=self._append(db,thread,sender,"note",None,None,text,int(time.time()))
+            self.conversations.note(db, seq)
             if key is not None:
                 db.execute("INSERT INTO addresses(seq,recipient,reply_to,author,idem) VALUES(?,?,?,?,?)",
                            (seq,to,reply_to,sender,idem))
@@ -1949,6 +1957,7 @@ class Hub:
         if to is not None:
             with self.inboxes[to]:
                 self.inboxes[to].notify_all()
+        self.conversations.flush()
         result = {"thread":thread,"seq":seq}
         if to is not None or reply_to is not None:
             result["hops"] = hops
@@ -2495,6 +2504,8 @@ class Hub:
             self._cancel_external({**row,"handle":result["handle"]})
         if changed and (send or state in FINAL):
             self.notify()
+        if changed and state == "completed":
+            self.conversations.flush()
         if changed and state == "completed" and result.get("output") and (self.path.parent / "memories").is_dir():
             with self.tx(write=False) as db:
                 if db.execute("SELECT 1 FROM discord_jobs WHERE job=?", (row["id"],)).fetchone():
