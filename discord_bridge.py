@@ -38,6 +38,8 @@ SAFE_ERRORS = {
     "connector_requires_worker": "연결된 작업자가 없습니다. 커넥터를 시작하세요.",
     "dots_not_active": "등록된 Dots 작업자가 연결되어 있지 않습니다.",
     "provider_preflight": "서비스 연결에 실패했습니다. 작업자와 로컬 서버를 확인하세요.",
+    "gemini_agent_billing_disabled": "Gemini Agent 서버의 과금 실행이 비활성 상태입니다 (`GEMINATION_AGENTS_ALLOW_PAID=1` 설정 필요).",
+    "gemini_agent_not_configured": "Gemini Agent 서버의 `GEMINI_API_KEY` 및 도구 설정을 확인하세요.",
     "routing_not_configured": "auto 정책이 없어 요청을 보내지 않았습니다. 허브를 멈춘 뒤 `python3 -B bothub.py routing set worker <대상...>`로 순서를 설정하세요.",
     "no_healthy_route": "auto로 보낼 수 있는 서비스가 없습니다. `python3 -B bothub.py routing list`로 worker 순서를, `@Bot status`로 연결 설정과 일시 정지 여부를 확인하세요.",
     "thread_not_found": "해당 스레드를 찾을 수 없습니다.",
@@ -53,6 +55,7 @@ _ROUTE_REASONS = {
     "dots_not_active": "작업자 미연결", "connector_requires_worker": "작업자 미연결",
     "billing_guard": "유료 전환 차단", "modu_gateway_auth": "연결 키 확인 필요",
     "gemini_gateway_auth": "연결 키 확인 필요", "gemini_browser_login": "로그인 필요",
+    "gemini_agent_billing_disabled": "과금 비활성", "gemini_agent_not_configured": "설정 필요",
     "gemini_busy": "사용 중", "upstream_account_paused": "계정 보류",
 }
 _JOB_STOPS = {

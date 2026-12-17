@@ -331,10 +331,11 @@ def init_all(
                 fh.write("\n")
 
         # A 1.6 peer may have owned this name even after its key was retired.
-        if not os.path.lexists(home / "modu.key"):
-            import peer_setup
-            require(not os.path.lexists(home / "peer-modu.key"), "peer_identity_used", 409)
-            peer_setup.require_unused(Hub(db_path, Routes(cfg)), ["modu"])
+        for opt_name in ("modu", "gemini-agent"):
+            if not os.path.lexists(home / f"{opt_name}.key"):
+                import peer_setup
+                require(not os.path.lexists(home / f"peer-{opt_name}.key"), "peer_identity_used", 409)
+                peer_setup.require_unused(Hub(db_path, Routes(cfg)), [opt_name])
         for name in ("owner", *PRODUCTS):
             kp = home / f"{name}.key"
             if not kp.exists():

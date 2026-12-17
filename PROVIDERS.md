@@ -32,7 +32,7 @@
     "enabled": false,
     "port": 8084,
     "key_file": "~/.bothub/gemini-agent.key",
-    "model": "gemini-agent",
+    "model": "gemini-agents",
     "timeout": 600
   },
   "modu": {
@@ -55,16 +55,17 @@
 
 ## Gemini Agent
 
-`gemini-agent`는 Gemination의 별도 OpenAI 호환 Gemini Agent 트랙(기본 포트 8084)을 호출합니다.
+`gemini-agent`는 Gemination의 별도 OpenAI 호환 Gemini Agent 트랙(기본 포트 8084, 기본 모델 `gemini-agents`, 이전 별칭 `gemini-agent`도 허용)을 호출합니다.
 
 ```sh
+python3 -B bothub.py init  # 기존 ~/.bothub 환경에 gemini-agent.key가 없으면 43자 URL-safe 토큰(0600)을 보충
 export GEMINI_API_KEY=...
 export GEMINATION_AGENTS_ALLOW_PAID=1
-export GEMINATION_AGENTS_API_KEY="$(cat ~/.bothub/gemini-agent.key)"
-bun run src/cli.ts agents serve --port 8084
+export GEMINATION_AGENT_WAIT_MS=540000
+bun run src/cli.ts agents serve --port 8084 --key-file ~/.bothub/gemini-agent.key --local-mcp
 ```
 
-Bot Hub 설정에서 `gemini-agent.enabled`를 `true`로 바꾸면 `ask gemini-agent`, `submit gemini-agent`, 채팅 API, 대화방 참여와 `edges` 양방향 위임을 사용할 수 있습니다. 같은 `gemini-agent.key`로 `GEMINATION_BOTHUB_PEER_KEY_FILE`과 `GEMINATION_BOTHUB_MCP_URL=https://<public-host>/mcp`를 Gemination에 넘기면 실행 중인 Gemini Agent가 `hub_thread_post`, `hub_thread_read`, `hub_delegate`, `hub_result` 도구로 다른 봇과 직접 소통합니다.
+Bot Hub는 `~/.bothub/gemini-agent.key`가 43자 `secrets.token_urlsafe(32)` 형식(`0600` 권한)인지 검사합니다. 기존 `~/.bothub` 환경에서는 `python3 -B bothub.py init`(또는 `init --all`)을 한 번 실행해 규격에 맞는 키 파일을 생성하세요. Bot Hub 설정에서 `gemini-agent.enabled`를 `true`로 바꾸면 `ask gemini-agent`, `submit gemini-agent`, 채팅 API, 대화방 참여와 `edges` 양방향 위임을 사용할 수 있습니다. 같은 `gemini-agent.key`로 `GEMINATION_BOTHUB_PEER_KEY_FILE`과 `GEMINATION_BOTHUB_MCP_URL=https://<public-host>/mcp`를 Gemination에 넘기면 실행 중인 Gemini Agent가 `hub_thread_post`, `hub_thread_read`, `hub_delegate`, `hub_result` 도구로 다른 봇과 직접 소통합니다.
 
 ```sh
 python3 -B bothub.py peers connect dots gemini-agent --title '에이전트 협업'

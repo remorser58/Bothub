@@ -355,7 +355,7 @@ def _gemini_agent(settings, key, instruction, mark_sent, *, token=None):
 
 
 def _gemini_request(conn, config, token, pool, check_pool, key, instruction, mark_sent, *, expected_backend="browser"):
-    model = _name(config.get("model", "gemini-web"))
+    model = _name(config.get("model", "gemini-agents" if expected_backend == "agent" else "gemini-web"))
     status, _, cap = _http(conn, config, token)
     if status in (401, 403):
         return {"state": "login_required", "error": "gemini_gateway_auth"}
@@ -386,28 +386,34 @@ def _gemini_request(conn, config, token, pool, check_pool, key, instruction, mar
     if pins:
         _require(pins == [config.get("account")])
     if status != 200:
+        declined = not receipt and not headers.get_all("X-Gemination-Dispatch", [])
+        if expected_backend == "agent" and status == 401 and data.get("error") == "unauthorized" and declined:
+            return {"state": "login_required", "error": "gemini_gateway_auth", "rejected": True}
         code = _obj(data.get("error", {})).get("code")
         # A known, completed generation (even a failed one) has a receipt.
         if not _clear_refusal(data):
             return {"state": "uncertain", "error": "gemini_unknown_delivery"}
-        declined = not receipt and not headers.get_all("X-Gemination-Dispatch", [])
+        if expected_backend == "agent" and status == 403 and code == "agent_billing_disabled":
+            return {"state": "failed", "error": "gemini_agent_billing_disabled", **({"rejected": True} if declined else {})}
+        if expected_backend == "agent" and status == 503 and code in ("GEMINI_API_KEY_required", "invalid_agent_configuration"):
+            return {"state": "failed", "error": "gemini_agent_not_configured", **({"rejected": True} if declined else {})}
         if status in (401, 403):
             reason = "gemini_browser_login" if code == "browser_login_required" else "gemini_gateway_auth"
-            if declined and code in ("browser_login_required", "invalid_api_key"):
+            if declined and code in ("browser_login_required", "invalid_api_key", "unauthorized"):
                 return {"state": "login_required", "error": reason, "rejected": True}
             return {"state": "login_required", "error": reason}
         if declined and status == 429:
             if code in ("pool_cooldown", "google_sorry_cooldown", "gemini_error_cooldown"):
                 return {"state": "failed", "error": "gemini_cooldown", "rejected": True}
-            if code in ("quota_exhausted", "quota_exceeded", "waiting_for_quota"):
+            if code in ("quota_exhausted", "quota_exceeded", "waiting_for_quota", "google_agent_http_429"):
                 return {"state": "quota_exhausted", "error": "gemini_limit", "rejected": True}
-            if code in ("browser_busy", "journal_busy", "pool_unavailable"):
+            if code in ("browser_busy", "journal_busy", "pool_unavailable", "agent_busy"):
                 return {"state": "failed", "error": "gemini_busy", "rejected": True}
         if code in ("pool_cooldown", "google_sorry_cooldown", "gemini_error_cooldown"):
             return {"state": "failed", "error": "gemini_cooldown"}
-        if code in ("quota_exhausted", "quota_exceeded", "waiting_for_quota"):
+        if code in ("quota_exhausted", "quota_exceeded", "waiting_for_quota", "google_agent_http_429"):
             return {"state": "quota_exhausted", "error": "gemini_limit"}
-        if code in ("browser_busy", "pool_unavailable", "journal_busy"):
+        if code in ("browser_busy", "pool_unavailable", "journal_busy", "agent_busy"):
             return {"state": "failed", "error": "gemini_busy"}
         if status in (400, 404, 413, 422):
             return {"state": "failed", "error": "gemini_rejected"}

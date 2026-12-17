@@ -23,7 +23,7 @@ TOOLS=[
          "workspace access. With thread, the request and its outcome are posted there; share (default true "
          "without workspace) also gives the target earlier thread messages.",
          {"model":{"type":"string","minLength":1,"maxLength":64,
-                   "description":"Target model (duet, muse, pickle, keyring, dots, gemini, modu), 'auto', or a registered peer ID."},
+                   "description":"Target model (duet, muse, pickle, keyring, dots, gemini, gemini-agent, modu), 'auto', or a registered peer ID."},
           "account":{"type":"string","minLength":1,"maxLength":64,
                      "description":"Owner only. Use this configured member without fallback."},
           "prompt":{"type":"string","minLength":1,"maxLength":32768},

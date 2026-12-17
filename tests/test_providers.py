@@ -16,7 +16,7 @@ import unittest
 import uuid
 
 from providers import Providers
-from core import Hub, Routes, Problem
+from core import Hub, Routes, Problem, NAMES
 
 
 JOB = "a4eea0ad-5d5a-4dda-9a18-9949f3228e1a"
@@ -769,15 +769,18 @@ class GeminiAgentTests(Fixtures):
             "idempotency": {"supported": True, "header": "Idempotency-Key",
                             "unknown_outcome": "not_resent", "replay_completed": True}})
         self.api.completion = (200, {"X-Gemination-Idempotency": "recorded"}, {
-            "object": "chat.completion", "model": "gemini-agent", "choices": [
+            "object": "chat.completion", "model": "gemini-agents", "choices": [
                 {"finish_reason": "stop", "message": {"role": "assistant", "content": "에이전트 완료"}}]})
         self.run_fixture(self.api)
-        self.cfg = {"port": self.api.server_port, "key_file": str(self.key), "model": "gemini-agent"}
+        self.cfg = {"port": self.api.server_port, "key_file": str(self.key), "model": "gemini-agents"}
 
-    def submit(self):
-        return Providers({"gemini-agent": self.cfg}).submit("gemini-agent", JOB, "hello", "worker")
+    def submit(self, cfg=None):
+        target = self.cfg if cfg is None else cfg
+        return Providers({"gemini-agent": target}).submit("gemini-agent", JOB, "hello", "worker")
 
     def test_probe_and_agent_contract_single_post(self):
+        self.assertEqual(NAMES["gemini-agents"], "gemini-agent")
+        self.assertEqual(NAMES["geminiagents"], "gemini-agent")
         self.assertEqual(Providers({"gemini-agent": self.cfg}).probe("gemini-agent")["state"], "ready")
         self.assertEqual([a[:2] for a in self.api.calls], [("GET", "/v1/capabilities")])
         self.api.calls.clear()
@@ -787,12 +790,34 @@ class GeminiAgentTests(Fixtures):
         _, _, headers, body = self.api.calls[-1]
         self.assertEqual(headers["Idempotency-Key"], "bothub-" + JOB)
         self.assertEqual(headers["Authorization"], "Bearer " + TOKEN)
-        self.assertEqual(json.loads(body)["model"], "gemini-agent")
+        self.assertEqual(json.loads(body)["model"], "gemini-agents")
+
+        # Omitted model defaults to gemini-agents; legacy gemini-agent and custom suffix work.
+        omitted_cfg = {"port": self.api.server_port, "key_file": str(self.key)}
+        self.assertEqual(self.submit(omitted_cfg), {"state": "completed", "output": "에이전트 완료"})
+        for custom_model in ("gemini-agent", "gemini-agents:custom"):
+            self.api.completion = (200, {"X-Gemination-Idempotency": "recorded"}, {
+                "object": "chat.completion", "model": custom_model, "choices": [
+                    {"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]})
+            self.assertEqual(self.submit({**self.cfg, "model": custom_model}), {"state": "completed", "output": "ok"})
 
     def test_error_mapping_and_unknown_delivery(self):
         self.api.completion = (409, {"X-Gemination-Idempotency": "unknown"},
                                {"error": {"code": "idempotency_outcome_unknown"}})
         self.assertEqual(self.submit(), {"state": "uncertain", "error": "gemini_unknown_delivery"})
+        for code, reason, expected_state, expected_error in (
+            (403, "agent_billing_disabled", "failed", "gemini_agent_billing_disabled"),
+            (503, "GEMINI_API_KEY_required", "failed", "gemini_agent_not_configured"),
+            (429, "agent_busy", "failed", "gemini_busy"),
+            (429, "google_agent_http_429", "quota_exhausted", "gemini_limit"),
+            (401, "unauthorized", "login_required", "gemini_gateway_auth"),
+        ):
+            self.api.completion = (code, {}, {"error": {"code": reason}})
+            self.assertEqual(self.submit(), {"state": expected_state, "error": expected_error, "rejected": True})
+
+        self.api.completion = (401, {}, {"error": "unauthorized"})
+        self.assertEqual(self.submit(), {"state": "login_required", "error": "gemini_gateway_auth", "rejected": True})
+
         self.api.preflight = (401, {}, {"error": {"code": "unauthorized"}})
         self.assertEqual(self.submit(),
                          {"state": "login_required", "error": "gemini_gateway_auth", "unsent": True})

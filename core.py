@@ -26,7 +26,11 @@ PRODUCTS = {"duet":"duetomation", "muse":"musemation", "pickle":"picklimation", 
             "dots":"dotomation","gemini":"gemination","gemini-agent":"gemination-agent","modu":"modutomation"}
 NAMES = {v:k for k,v in PRODUCTS.items()} | {k:k for k in PRODUCTS} | {"auto":"auto"}
 NAMES.update({alias: name for name in PRODUCTS for alias in (name+"2api", name.title()+"2api")})
-NAMES.update({"geminiagent":"gemini-agent", "geminiagent2api":"gemini-agent", "GeminiAgent2api":"gemini-agent"})
+NAMES.update({
+    "geminiagent": "gemini-agent", "geminiagent2api": "gemini-agent", "GeminiAgent2api": "gemini-agent",
+    "gemini-agents": "gemini-agent", "geminiagents": "gemini-agent",
+    "geminiagents2api": "gemini-agent", "GeminiAgents2api": "gemini-agent",
+})
 DEVICE_MODELS = ("pickle", "keyring")
 SINGLES = ("duet", "muse", *DEVICE_MODELS)
 JELLY_POLICIES = ("free_quota_only", "jelly_spend_opt_in")
@@ -237,6 +241,8 @@ HINTS = {
     "gemini_cooldown": "Wait for the gateway's cooldown and resume any member hold before sending a new job.",
     "gemini_busy": "The gateway refused the request because its browser was busy. Send it again later.",
     "gemini_rejected": "The gateway rejected the request as invalid. Change it before sending again.",
+    "gemini_agent_billing_disabled": "Set GEMINATION_AGENTS_ALLOW_PAID=1 on the Gemination agents server to allow billable runs, or choose another route.",
+    "gemini_agent_not_configured": "Set GEMINI_API_KEY and valid agent settings on the Gemination agents server, then send again.",
     "modu_gateway_auth": "The Modutomation gateway refused the local key. Check the key file, then resume the route.",
     "modu_login_required": "Sign in to the selected Modutomation provider, then resume any hold on it.",
     "modu_pool_requires_account": "The gateway pools providers. Set modu.accounts or modu.account. Nothing was sent.",

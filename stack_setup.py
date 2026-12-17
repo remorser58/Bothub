@@ -60,6 +60,15 @@ def diagnosis(home, name, check, cfg):
     if (name == 'gemini' and Path(cfg['key_file']).expanduser() == _gateway_config(home, name)[1]
             and stack_sources.active(home) and not _gateway_binding(home)):
         return {'state': 'setup_required', 'next_command': 'bothub.py setup --aside-profile ID --google-account EMAIL'}
+    if name == 'gemini-agent':
+        return {
+            'state': 'setup_required',
+            'error': check.get('error', 'provider_preflight'),
+            'next_command': (
+                f'GEMINI_API_KEY=... GEMINATION_AGENTS_ALLOW_PAID=1 '
+                f'gemination agents serve --port {cfg["port"]} --key-file {cfg["key_file"]} --local-mcp'
+            ),
+        }
     return check
 
 
