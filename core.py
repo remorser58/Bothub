@@ -23,9 +23,10 @@ from providers import (ACCOUNT_ID, GatewayAuthError, Providers, account_configs,
                        gemini_pool, modu_pool, valid_account, _clear_refusal, _secret, _deadline, _read_json)
 
 PRODUCTS = {"duet":"duetomation", "muse":"musemation", "pickle":"picklimation", "keyring":"keyrimation",
-            "dots":"dotomation","gemini":"gemination","modu":"modutomation"}
+            "dots":"dotomation","gemini":"gemination","gemini-agent":"gemination-agent","modu":"modutomation"}
 NAMES = {v:k for k,v in PRODUCTS.items()} | {k:k for k in PRODUCTS} | {"auto":"auto"}
 NAMES.update({alias: name for name in PRODUCTS for alias in (name+"2api", name.title()+"2api")})
+NAMES.update({"geminiagent":"gemini-agent", "geminiagent2api":"gemini-agent", "GeminiAgent2api":"gemini-agent"})
 DEVICE_MODELS = ("pickle", "keyring")
 SINGLES = ("duet", "muse", *DEVICE_MODELS)
 JELLY_POLICIES = ("free_quota_only", "jelly_spend_opt_in")
@@ -152,8 +153,8 @@ HINTS = {
     "unauthorized": "Use the Bearer key issued for this listener.",
     "invalid_idempotency_key": "Send Idempotency-Key with 1 to 96 characters from a-z, A-Z, 0-9 and ._:-.",
     "idempotency_conflict": "This key already holds a different request. Use a new key for a new request.",
-    "unknown_model": "Use dots, duet, muse, pickle, keyring, gemini, modu, auto, a registered peer worker, "
-                     "or an alias listed by GET /v1/models.",
+    "unknown_model": "Use dots, duet, muse, pickle, keyring, gemini, gemini-agent, modu, auto, "
+                     "a registered peer worker, or an alias listed by GET /v1/models.",
     "route_paused": "Check the job and account at the provider, then resume the route.",
     "accounts_paused": "Check the pool members in owner status. Resume a member after resolving its hold.",
     "account_hold_unnamed": "This route no longer names an account that is still held here, and its provider "
@@ -398,7 +399,7 @@ HINTS = {
                               "file that setup wrote.",
     "discord_invalid_owner": "The owner id must be your own Discord user, not the bot's id.",
     "discord_invalid_models": "Each bot needs one or more distinct targets out of dots, duet, muse, pickle, "
-                              "keyring, gemini, modu or auto.",
+                              "keyring, gemini, gemini-agent, modu or auto.",
     "discord_duplicate_bot": "Each bot may be configured once.",
     "discord_duplicate_token": "Two bots share one token. Each bot needs its own.",
     "discord_unsafe_directory": "The hub's home and its discord folder must be yours, with mode 700.",
@@ -936,7 +937,7 @@ class Routes:
 
     def _destination(self, name, account=None):
         cfg = self.settings[name]
-        token = _secret(cfg["key_file"]) if name in (*SINGLES, "gemini", "modu") else None
+        token = _secret(cfg["key_file"]) if name in (*SINGLES, "gemini", "gemini-agent", "modu") else None
         binding = self._base(name, cfg, token)
         if account is not None:
             member = account_configs(name, cfg).get(account)

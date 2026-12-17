@@ -344,12 +344,22 @@ def _gemini(settings, key, instruction, mark_sent, *, token=None, pool=None, che
         return _gemini_request(conn, config, token, pool, check_pool, key, instruction, mark_sent)
 
 
-def _gemini_request(conn, config, token, pool, check_pool, key, instruction, mark_sent):
+def _gemini_agent(settings, key, instruction, mark_sent, *, token=None):
+    config = _obj(settings)
+    _require(config.get("enabled", True) is True)
+    _require(not config.keys() - {"enabled", "port", "timeout", "key_file", "model"})
+    if token is None:
+        token = _secret(config["key_file"])
+    with _gateway(config, 8084) as conn:
+        return _gemini_request(conn, config, token, None, False, key, instruction, mark_sent, expected_backend="agent")
+
+
+def _gemini_request(conn, config, token, pool, check_pool, key, instruction, mark_sent, *, expected_backend="browser"):
     model = _name(config.get("model", "gemini-web"))
     status, _, cap = _http(conn, config, token)
     if status in (401, 403):
         return {"state": "login_required", "error": "gemini_gateway_auth"}
-    _require(status == 200 and cap.get("backend") == "browser"
+    _require(status == 200 and cap.get("backend") == expected_backend
              and cap.get("object") == "gemination.capabilities")
     replay = _chat_contract(cap)
     if check_pool or pool is not None:
@@ -665,7 +675,7 @@ class Providers:
             cfg = self._member(model, account)
             if model == "gemini" and account is not None:
                 return _gemini(cfg, None, None, None, check_pool=True)
-            fn={"dots":_dots_submit, "gemini":_gemini, "modu":_modu}[model]
+            fn={"dots":_dots_submit, "gemini":_gemini, "gemini-agent":_gemini_agent, "modu":_modu}[model]
             return fn(cfg,None,None,None)
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError,
                 OverflowError, RecursionError, RuntimeError):
@@ -688,6 +698,8 @@ class Providers:
                     pool, members = gemini_pool(cfg)
                     _require(account in members)
                 result = _gemini(cfg, key, instruction, mark_sent, token=token, pool=pool)
+            elif model == "gemini-agent":
+                result = _gemini_agent(cfg, key, instruction, mark_sent, token=token)
             elif model == "modu":
                 result = _modu(cfg, key, instruction, mark_sent, token=token, pool=pool)
             else:

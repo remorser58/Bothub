@@ -756,6 +756,52 @@ class GeminiTests(Fixtures):
         self.assertFalse(self.api.calls)
 
 
+class GeminiAgentTests(Fixtures):
+    def setUp(self):
+        super().setUp()
+        self.key = self.home / "gemini-agent.key"
+        self.key.write_text(TOKEN + "\n")
+        self.key.chmod(0o600)
+        self.api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BrowserFixture)
+        self.api.preflight = (200, {}, {
+            "contract_version": 1, "object": "gemination.capabilities", "backend": "agent",
+            "protocols": {"chat_completions": {"supported": True, "path": "/v1/chat/completions"}},
+            "idempotency": {"supported": True, "header": "Idempotency-Key",
+                            "unknown_outcome": "not_resent", "replay_completed": True}})
+        self.api.completion = (200, {"X-Gemination-Idempotency": "recorded"}, {
+            "object": "chat.completion", "model": "gemini-agent", "choices": [
+                {"finish_reason": "stop", "message": {"role": "assistant", "content": "에이전트 완료"}}]})
+        self.run_fixture(self.api)
+        self.cfg = {"port": self.api.server_port, "key_file": str(self.key), "model": "gemini-agent"}
+
+    def submit(self):
+        return Providers({"gemini-agent": self.cfg}).submit("gemini-agent", JOB, "hello", "worker")
+
+    def test_probe_and_agent_contract_single_post(self):
+        self.assertEqual(Providers({"gemini-agent": self.cfg}).probe("gemini-agent")["state"], "ready")
+        self.assertEqual([a[:2] for a in self.api.calls], [("GET", "/v1/capabilities")])
+        self.api.calls.clear()
+        self.assertEqual(self.submit(), {"state": "completed", "output": "에이전트 완료"})
+        self.assertEqual([a[:2] for a in self.api.calls],
+                         [("GET", "/v1/capabilities"), ("POST", "/v1/chat/completions")])
+        _, _, headers, body = self.api.calls[-1]
+        self.assertEqual(headers["Idempotency-Key"], "bothub-" + JOB)
+        self.assertEqual(headers["Authorization"], "Bearer " + TOKEN)
+        self.assertEqual(json.loads(body)["model"], "gemini-agent")
+
+    def test_error_mapping_and_unknown_delivery(self):
+        self.api.completion = (409, {"X-Gemination-Idempotency": "unknown"},
+                               {"error": {"code": "idempotency_outcome_unknown"}})
+        self.assertEqual(self.submit(), {"state": "uncertain", "error": "gemini_unknown_delivery"})
+        self.api.preflight = (401, {}, {"error": {"code": "unauthorized"}})
+        self.assertEqual(self.submit(),
+                         {"state": "login_required", "error": "gemini_gateway_auth", "unsent": True})
+        self.api.calls.clear()
+        self.cfg["account"] = "alpha"
+        self.assertEqual(self.submit()["state"], "failed")
+        self.assertFalse(self.api.calls)
+
+
 class ModuTests(Fixtures):
     def setUp(self):
         super().setUp()

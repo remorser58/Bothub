@@ -44,7 +44,7 @@ from sources import SourceError
 from bothub_native import native
 
 
-OPTIONAL_ROUTES = (*DEVICE_MODELS, "modu")
+OPTIONAL_ROUTES = (*DEVICE_MODELS, "gemini-agent", "modu")
 DEFAULTS = {
     "duet":{"enabled":True,"port":8087,"key_file":"~/.duetomation/owner.key"},
     "muse":{"enabled":True,"port":8089,"key_file":"~/.musemation/owner.key"},
@@ -54,6 +54,8 @@ DEFAULTS = {
             "dot":"REV","project":"bothub"},
     "gemini":{"enabled":False,"port":8083,"model":"gemini-web",
               "key_file":"~/.bothub/gemini.key","timeout":120},
+    "gemini-agent":{"enabled":False,"port":8084,"model":"gemini-agent",
+                    "key_file":"~/.bothub/gemini-agent.key","timeout":600},
     "modu":{"enabled":False,"port":8790,"model":"modu/auto",
             "key_file":"~/.config/modutomation/owner.key","timeout":120},
     "edges":[], "dispatch_cap_5h":25, "chat_wait":30

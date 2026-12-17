@@ -121,6 +121,9 @@ def _configure(api, home, root, record):
     ports = set(api.ports())
     for name in PRODUCTS:
         cfg = routes[name] = {**api.DEFAULTS[name], **routes[name]}
+        if name == 'gemini-agent':
+            # Optional externally managed Gemini Agent track; keep the owner's setting.
+            continue
         if name == 'dots':
             cfg['enabled'] = True
             continue
@@ -146,7 +149,7 @@ def _configure(api, home, root, record):
         if routes != _read_json(original):
             management._save(home, routes, [])
         stack_sources.activate(home, record)
-    return {'prepared': list(PRODUCTS), 'directory': str(root), 'version': record['version'],
+    return {'prepared': [name for name in PRODUCTS if name != 'gemini-agent'], 'directory': str(root), 'version': record['version'],
             'account_verified': False, 'gemini': 'configured' if _gateway_binding(home) else 'account_required',
             'next_command': 'python3 -B bothub.py up'}
 
