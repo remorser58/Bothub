@@ -46,7 +46,7 @@ Discord가 받는 권한은 소유자 한 명의 텍스트 요청으로 제한�
 
 ## 일곱 제품을 한 번에 설치하기
 
-[Bot Hub 릴리즈](https://github.com/remorser58/Bothub/releases/latest)에서 `bothub-stack-1.9.0.zip`을 받으세요. 압축을 푼 뒤 `bothub` 폴더에서 실행합니다. macOS 또는 Linux와 Python 3.10 이상이 필요합니다.
+[Bot Hub 릴리즈](https://github.com/remorser58/Bothub/releases/latest)에서 `bothub-stack-1.10.0.zip`을 받으세요. 압축을 푼 뒤 `bothub` 폴더에서 실행합니다. macOS 또는 Linux와 Python 3.10 이상이 필요합니다.
 
 ```sh
 python3 -B bothub.py setup --start

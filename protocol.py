@@ -3,7 +3,7 @@ import json
 from core import GRANTS, PRODUCTS, ROLES, UUID, Problem, error_body, require
 
 VERSIONS=("2025-11-25","2025-06-18","2025-03-26","2024-11-05")
-VERSION="1.9.0"
+VERSION="1.10.0"
 OWNER_ONLY={"hub_thread_open","hub_thread_delete","hub_thread_brief","hub_runs"}
 PEER_ONLY={"hub_work_reserve","hub_work_receive","hub_work_report"}
 
