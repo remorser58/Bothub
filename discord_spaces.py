@@ -169,6 +169,13 @@ class Spaces:
             thread = self._ensure(actor, 'work:'+key, task, [actor], channel, 12)
             return channel, thread
 
+    def dedicated(self, actor, channel, parent):
+        """Only verified personal channels and single-assignee tasks accept plain text."""
+        with self.lock:
+            return any(row['bots'] == [actor] and row['id'] in (channel, parent)
+                       and key.startswith(('bot:', 'bot-category:', 'task:', 'work:'))
+                       for key, row in self.rooms.items())
+
     def shared(self, channel):
         with self.lock:
             return next((r for k, r in self.rooms.items() if (k == 'all' or k.startswith('project:'))

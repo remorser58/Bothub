@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-/** Local-only, one turn per stdin. OMP owns its own bank. Other clients search an isolated local transcript archive. */
+/** Local-only. Single turns and bounded outbox batches use the same stable turn keys. */
 import {createHash} from 'node:crypto';
 import {readFileSync, writeFileSync, renameSync, existsSync, lstatSync, mkdirSync, realpathSync} from 'node:fs';
 import {homedir} from 'node:os';
@@ -127,7 +127,8 @@ async function ompBank(cwd:string, query:string, turn?:Turn) {
     authorId: 'omation', noEmbeddings: true, llm: false, reconcile: false, proactiveLinking: false});
   try {
     if (!turn) {
-      const results = await store.recall(query, 20, {source:'omation-chat'});
+      const results: readonly {id: string, content: string, source: string}[] =
+        await store.recall(query, 20, {source:'omation-chat'});
       return {bank,results:results.map(({id,content,source}) => ({id,content,source}))};
     }
     const {key,content,metadata} = turn;
@@ -206,12 +207,38 @@ async function main() {
     const banks = await Promise.all(names.map(name => lookup(name, root(process.cwd()), query)));
     return console.log(JSON.stringify(banks.length === 1 ? banks[0] : {banks}));
   }
-  if (action) throw Error('unknown option');
+  if (action && action !== '--batch') throw Error('unknown option');
   if (!names.length) return;
-  const input = JSON.parse(await Bun.stdin.text());
-  const cwd = root(input.cwd || process.cwd());
+  const data: unknown = JSON.parse(await Bun.stdin.text());
+  const turns = action === '--batch' ? data : [data];
+  if (!Array.isArray(turns) || !turns.length || turns.length > 16) throw new RangeError('invalid batch');
+  for (const input of turns) {
+    if (!isCapture(input)) throw new TypeError('invalid turn');
+    await record(input, root(input.cwd || process.cwd()), names);
+  }
+}
+
+type Capture = {
+  readonly bot: string;
+  readonly id: string;
+  readonly session?: string | null;
+  readonly user?: string | null;
+  readonly assistant?: string | null;
+  readonly cwd?: string | null;
+};
+
+function isCapture(input: unknown): input is Capture {
+  if (typeof input !== 'object' || !input || Array.isArray(input)) return false;
+  if (!('bot' in input) || typeof input.bot !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(input.bot)) return false;
+  if (!('id' in input) || typeof input.id !== 'string' || !input.id) return false;
+  return ['session', 'user', 'assistant', 'cwd'].every(field => {
+    const value: unknown = Reflect.get(input, field);
+    return value == null || typeof value === 'string';
+  });
+}
+
+async function record(input: Capture, cwd: string, names: readonly string[]) {
   const {bot, id, session} = input;
-  if (typeof bot !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(bot) || typeof id !== 'string' || !id) throw Error('invalid id');
   const user = clean(input.user ?? '');
   const assistant = clean(input.assistant ?? '');
   if (!user && !assistant) throw Error('empty turn');

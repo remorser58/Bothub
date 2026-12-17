@@ -16,6 +16,14 @@ if str(ROOT) not in sys.path:
 from protocol import VERSION  # noqa: E402
 
 INCLUDE_PATTERNS = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    "src/**/*.rs",
+    "native-cli/Cargo.toml",
+    "native-cli/build.rs",
+    "native-cli/src/**/*.rs",
+    "omation-memory.ts",
     "*.py",
     "inbox.mjs",
     "lead.mjs",
@@ -60,7 +68,7 @@ def build_release(out_dir: Path, *, version: str = VERSION, root: Path = ROOT) -
             entries.append({"path": rel, "bytes": len(data), "sha256": sha})
             zi = zipfile.ZipInfo(f"{prefix}/{rel}", date_time=FIXED_TIME)
             zi.compress_type = zipfile.ZIP_DEFLATED
-            zi.external_attr = (0o100644 & 0xFFFF) << 16
+            zi.external_attr = (0o100755 if rel == "omation-memory.ts" else 0o100644) << 16
             zf.writestr(zi, data)
 
     manifest = {"product": "bothub", "version": version, "files": entries}

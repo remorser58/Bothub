@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import suppress
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import time
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
+from bothub_native import native
 from core import Problem, require
 
 _WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -27,6 +29,8 @@ def _loopback_host(host: str) -> bool:
 def _mask_bytes(payload: bytes, key: bytes) -> bytes:
     if not payload:
         return b""
+    if native is not None:
+        return native.websocket_mask(payload, key)
     return bytes(b ^ key[i & 3] for i, b in enumerate(payload))
 
 
@@ -224,14 +228,17 @@ class WebSocketConnection:
         require(isinstance(doc, dict), "ws_protocol_error", 502)
         return doc
 
+    def interrupt(self) -> None:
+        """Wake recv() without closing its descriptor under the reader's poll on macOS."""
+        with suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+
     def close(self) -> None:
         if self.closed:
             return
         self.closed = True
-        try:
+        with suppress(OSError):
             self.sock.close()
-        except OSError:
-            pass
 
 
 class DiscordGateway:
@@ -279,15 +286,22 @@ class DiscordGateway:
             require(hello is not None and hello.get("op") == 10, "ws_protocol_error", 502)
             interval_ms = int((hello.get("d") or {}).get("heartbeat_interval") or 41250)
             interval = max(0.05, interval_ms / 1000.0)
+            acknowledged = threading.Event()
+            acknowledged.set()
 
             def heartbeat_loop() -> None:
                 # First beat jittered cleanly for small test intervals too.
                 if hb_stop.wait(min(interval, max(0.02, interval * random.uniform(0.1, 0.4)))):
                     return
                 while not hb_stop.is_set() and not self._stop.is_set():
+                    if not acknowledged.is_set():
+                        ws.interrupt()
+                        return
+                    acknowledged.clear()
                     try:
                         ws.send_json({"op": 1, "d": self.seq})
-                    except Exception:
+                    except (OSError, Problem):
+                        ws.interrupt()
                         return
                     if hb_stop.wait(interval):
                         return
@@ -311,7 +325,7 @@ class DiscordGateway:
                 })
 
             while not self._stop.is_set() and not ws.closed:
-                msg = ws.recv_json(timeout=0.5)
+                msg = ws.recv_json()
                 if msg is None:
                     continue
                 if msg.get("s") is not None:
@@ -319,6 +333,8 @@ class DiscordGateway:
                 op = msg.get("op")
                 if op == 1:
                     ws.send_json({"op": 1, "d": self.seq})
+                elif op == 11:
+                    acknowledged.set()
                 elif op in (7, 9):
                     if op == 9 and not msg.get("d"):
                         self.session_id = None
@@ -337,9 +353,14 @@ class DiscordGateway:
                         self._ready.set()
                     if isinstance(data, dict):
                         self.on_dispatch(ev_name, data)
+        except OSError:
+            if not self._stop.is_set():
+                raise
         finally:
+            self._ready.clear()
             hb_stop.set()
             ws.close()
+            self._ws = None
             if hb_thread is not None:
                 hb_thread.join(timeout=1.0)
 
@@ -356,8 +377,9 @@ class DiscordGateway:
 
     def stop(self) -> None:
         self._stop.set()
-        if self._ws is not None:
-            self._ws.close()
+        ws = self._ws
+        if ws is not None:
+            ws.interrupt()
 
     def wait_ready(self, timeout: float = 5.0) -> bool:
         return self._ready.wait(timeout)

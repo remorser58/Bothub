@@ -1,6 +1,7 @@
 """Small Discord REST v10 client. One HTTPS exchange per call, no redirects or retries."""
 from concurrent.futures import Future, InvalidStateError, TimeoutError as FutureTimeout
 from contextlib import closing, suppress
+from functools import cache
 import http.client
 import json
 import math
@@ -32,6 +33,16 @@ class DiscordError(Exception):
         self.uncertain = uncertain
 
 
+@cache
+def _tls_context() -> ssl.SSLContext:
+    """Share a read-only trust store. Every exchange still dials a fresh socket."""
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
+    tls.load_default_certs()
+    tls.set_alpn_protocols(["http/1.1"])
+    return tls
+
+
 def _connect():
     # A socket timeout alone cannot bound getaddrinfo. Dial workers have no bot
     # token or request body, so even late DNS success cannot send a message.
@@ -44,10 +55,7 @@ def _connect():
     def dial():
         conn = None
         try:
-            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            tls.minimum_version = ssl.TLSVersion.TLSv1_2
-            tls.load_default_certs()
-            tls.set_alpn_protocols(["http/1.1"])
+            tls = _tls_context()
             proxy = os.environ.get("BOTHUB_HTTPS_PROXY", "").strip()
             if proxy:
                 parsed = urlsplit(proxy)
@@ -87,8 +95,8 @@ def _connect():
 
 
 def _snowflake(value):
-    return (type(value) is str and re.fullmatch(r"[1-9][0-9]{0,19}", value) is not None
-            and int(value) < 2**64)
+    return (type(value) is str and 0 < len(value) <= 20 and value[0] != "0"
+            and value.isascii() and value.isdecimal() and int(value) < 2**64)
 
 
 def _input(ok):

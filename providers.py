@@ -16,6 +16,8 @@ import threading
 import uuid
 from contextlib import closing, contextmanager
 
+from bothub_native import native
+
 
 _LIMIT = 1024 * 1024
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -45,11 +47,25 @@ def unique_fields(pairs):
     return result
 
 
-def _read_json(raw):
-    _require(0 < len(raw) <= _LIMIT)
-    result = _obj(json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields))
+def decode_json(raw: bytes):
+    if native is None:
+        return _stdlib_json(raw)
+    try:
+        return native.decode(raw)
+    except ValueError:
+        # Preserve Python's arbitrary precision integers and nesting rules.
+        return _stdlib_json(raw)
+
+
+def _stdlib_json(raw: bytes):
+    result = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
     return result
+
+
+def _read_json(raw):
+    _require(0 < len(raw) <= _LIMIT)
+    return _obj(decode_json(raw))
 
 
 def _text(value, limit=65536):
@@ -201,6 +217,10 @@ def _gateway(config, default_port=8083):
     _require(type(timeout) is int and 1 <= timeout <= 600)
     # The gateway serves one pool for the life of its process. The check and the send use one
     # connection, so both reach the same process. A closed connection is never reopened.
+    if native is not None:
+        with closing(native.Gateway(port, min(5, timeout))) as conn:
+            yield conn
+        return
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=min(5,timeout))) as conn:
         conn.auto_open = False
         conn.connect()
@@ -209,7 +229,7 @@ def _gateway(config, default_port=8083):
 
 def _http(conn, config, token, body=None, key=None, *, path="/v1/capabilities",
           account_header="X-Gemination-Account", no_fallback_header=None):
-    _require(conn.sock is not None)
+    _require(conn.connected if native is not None else conn.sock is not None)
     timeout = config.get("timeout",120)
     headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
     if body is None:
@@ -221,6 +241,12 @@ def _http(conn, config, token, body=None, key=None, *, path="/v1/capabilities",
             headers[no_fallback_header] = "1"
         if "account" in config:
             headers[account_header] = _name(config["account"])
+    if native is not None:
+        status, evidence, raw = conn.exchange(target, headers, timeout, body)
+        fields = http.client.HTTPMessage()
+        for name, value in evidence:
+            fields[name] = value
+        return status, fields, _read_json(raw)
     conn.sock.settimeout(timeout)
     with _deadline(conn.sock, timeout):
         conn.request(method, target, body=body, headers=headers)
@@ -282,7 +308,7 @@ def _send_chat(conn, config, token, model, key, instruction, mark_sent, **header
     body = json.dumps({"model": model, "stream": False, "user": key,
                        "messages": [{"role": "user", "content": instruction}]},
                       ensure_ascii=False, separators=(",", ":")).encode()
-    _require(conn.sock is not None)  # The gateway closed the connection after the check. Nothing is sent.
+    _require(conn.connected if native is not None else conn.sock is not None)  # No reconnect after the check.
     mark_sent()
     return _http(conn, config, token, body, key, **headers)
 
