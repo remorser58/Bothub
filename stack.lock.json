@@ -1,7 +1,7 @@
 {
   "dots": {
-    "commit": "1c534f976c7ef4f2c57057a190913b2bb117ef3e",
-    "sha256": "f7042e46d2b4d486b8a80a78ddb129f3760bdf1d31c6aea8d362bf79d7e55aa8"
+    "commit": "3d7758d3a42e1620678c8be689a3b88b90e0ca29",
+    "sha256": "33798c3b140c929dfd516c02b13848defbd4d21d178828b7356914c152d33821"
   },
   "duet": {
     "commit": "f1369f68bb8810c5adc4a483f5aa462e8a5c1ff6",
@@ -9,10 +9,10 @@
   },
   "gemini": {
     "bun.lock": "8f919cf66b2735ad5c3de5b3acf32d539fc752dd856e0424ca03a00245754621",
-    "commit": "2b39c7a6e95dae18e55985b4d44c8c91873607e3",
-    "package.json": "e3a0c5a8490ec8fdff4221deae5cfc5d09cdcd867781e9c8a753534810d5b017",
-    "sha256": "6f0c0f4f3db216333c4d2de84445e37d6a7a936c1d9dbc31afecf53ab9032550",
-    "src": "ef662502de84280f605056ac54e0ae18fd5e25789f9feb5be9e29c19d208716f"
+    "commit": "ff4140cfe10c9a9693713ec7c06e505035f3a7f4",
+    "package.json": "5f6e84f391ba03c6be492af9f1eab8c3a6eb865c32448cf874ed0ee6a8a58091",
+    "sha256": "bd56beb423f8c67f84df018332e3130f4743edaf96b329b58318251a50b25bf6",
+    "src": "1075e87dac32e4b9e6792d0dd4bc2efe0084ab130b4012f675ccfdb11de4479f"
   },
   "keyring": {
     "commit": "ab55a2cc83ad90fa2a0543d82e8eda9a9617f4c6",
