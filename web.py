@@ -5,6 +5,7 @@ import re
 import socket
 import threading
 import time
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from urllib.parse import parse_qsl,urlsplit
 
@@ -13,7 +14,7 @@ from core import (BRIEF_BYTES, FINAL, LIST_JOBS, NAMES, NOTE_BYTES, PRODUCTS, PR
                   FAILURE_SECONDS, REPLAY_SECONDS, THREAD_POSTS, THREADS, UUID, Problem, error_body,
                   require)
 from protocol import VERSION, VERSIONS, rpc, invoke
-from providers import unique_fields, valid_account
+from providers import decode_json, unique_fields, valid_account
 import responses_api
 
 LIMIT=512*1024
@@ -87,6 +88,18 @@ class Handler(BaseHTTPRequestHandler):
     committed = False  # True once a held stream has sent its 200 and headers
     finished = False   # True once a whole response, or the last event of a held stream, was written
 
+    def handle(self):
+        # A keep-alive connection has one handler thread. Reuse its statements,
+        # while checking authorization and the ledger identity on every request.
+        with ExitStack() as self.resources:
+            self.session_open = False
+            super().handle()
+
+    def _open_session(self):
+        if not self.session_open:
+            self.resources.enter_context(self.server.store.session())
+            self.session_open = True
+
     def log_message(self, *args):
         pass
 
@@ -121,9 +134,7 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(size))
         require(len(raw) == int(size), "truncated_request")
         try:
-            obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
-            # Reject lone surrogates before any durable state change.
-            json.dumps(obj, ensure_ascii=False, allow_nan=False).encode()
+            obj = decode_json(raw)
         except (ValueError, UnicodeError, RecursionError):
             raise Problem(400, "malformed_json") from None
         require(isinstance(obj, dict))
@@ -653,13 +664,13 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     tpath = ""
                 if tpath.startswith("/p/"):
-                    with self.server.store.session():
-                        self._dispatch_portal(tpath)
+                    self._open_session()
+                    self._dispatch_portal(tpath)
                     return
             user=self.authenticate()
             body=self.read_object() if self.command=="POST" else None
-            with self.server.store.session():
-                self.route(user,body)
+            self._open_session()
+            self.route(user,body)
         except Problem as exc:
             self.fail(exc.status,error_body(exc.status,exc.code))
         except (ConnectionError,TimeoutError):

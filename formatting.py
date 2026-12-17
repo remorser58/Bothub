@@ -8,6 +8,7 @@ from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from core import Problem, require
+from utf16 import utf16_len, utf16_prefix
 
 _FENCE_RE = re.compile(r"^(```+|~~~+)([A-Za-z0-9_+-]*)\s*$")
 _ALIGN_CELL_RE = re.compile(r"^:?-{2,}:?$")
@@ -97,6 +98,8 @@ def _format_table_block(headers: list[str], aligns: list[str], rows: list[list[s
 def render_gfm_tables(text: str, max_width: int = 76) -> str:
     """Convert GFM Markdown tables outside code fences into CJK-aligned text tables or narrow cards."""
     lines = text.splitlines()
+    if "|" not in text:
+        return "\n".join(lines)
     out: list[str] = []
     in_fence: Optional[str] = None
     i = 0
@@ -133,17 +136,13 @@ def render_gfm_tables(text: str, max_width: int = 76) -> str:
     return "\n".join(out)
 
 
-def _utf16_len(text: str) -> int:
-    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
-
-
 def split_fence_safe(text: str, limit: int, *, utf16: bool = True, max_chunks: int = 40) -> list[str]:
     """Split text into chunks fitting `limit` (UTF-16 units or chars) while balancing open Markdown fences."""
-    measure = _utf16_len if utf16 else len
+    measure = utf16_len if utf16 else len
     stripped = text.strip()
     if not stripped:
         return []
-    if measure(stripped) <= limit:
+    if len(stripped) <= limit and measure(stripped) <= limit:
         return [stripped]
 
     chunks: list[str] = []
@@ -170,24 +169,30 @@ def split_fence_safe(text: str, limit: int, *, utf16: bool = True, max_chunks: i
             cur = []
             cur_len = 0
 
-    def close_reserve() -> int:
-        return measure(f"\n{fence_marker}") if fence_marker is not None else 0
-
     for line in stripped.splitlines(keepends=True):
         fm = _FENCE_RE.match(line.rstrip("\r\n"))
-        if measure(line) + close_reserve() <= limit:
-            if cur_len + measure(line) + close_reserve() > limit and cur:
+        # Fence markers are ASCII. Reserve their closing newline once per line.
+        room = limit - (len(fence_marker) + 1 if fence_marker else 0)
+        if len(line) <= room and (width := measure(line)) <= room:
+            if cur_len + width > room and cur:
                 flush()
             cur.append(line)
-            cur_len += measure(line)
+            cur_len += width
         else:
-            # Split long single line by characters.
-            for ch in line:
-                cw = measure(ch)
-                if cur_len + cw + close_reserve() > limit and cur:
+            start = 0
+            while start < len(line):
+                first = 2 if utf16 and ord(line[start]) > 0xFFFF else 1
+                if cur and cur_len + first > room:
                     flush()
-                cur.append(ch)
-                cur_len += cw
+                # As in the character loop, consume at least one code point after a flush.
+                available = max(first, room - cur_len)
+                piece = line[start:start + available]
+                count = used = len(piece)
+                if utf16 and not piece.isascii():
+                    count, used = utf16_prefix(piece, available)
+                cur.append(piece[:count])
+                start += count
+                cur_len += used
         if fm:
             marker = fm.group(1)
             lang = fm.group(2)

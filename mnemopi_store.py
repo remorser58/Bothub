@@ -9,33 +9,43 @@ Matches @oh-my-pi/pi-mnemopi@18.20.0 schema and visibility invariants:
 - Never inserts synthetic embeddings into memory_embeddings so OMP backfills
   vectors using its configured embedding model without dimension mismatches.
 """
-from contextlib import closing
+from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
-import queue
 import re
 import sqlite3
 import stat
 import threading
 import uuid
 
+from bothub_native import native
 from core import PRODUCTS, Problem, require, valid_peer
-from providers import valid_account
 
 
 MEMORY_BOT = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 MEMORY_ID = re.compile(r"[0-9a-f]{16,64}")
-SECRET_PATTERNS = (
-    (re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE), "Bearer [REDACTED]"),
-    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"), "[REDACTED_SLACK_TOKEN]"),
-    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{12,}"), "[REDACTED_GH_TOKEN]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "[REDACTED_API_KEY]"),
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+# A prefix is necessary, never sufficient. Leave Unicode word boundaries to Python's re.
+_SECRET_RULES = (
+    (r"(?i)Bearer", r"\s+[A-Za-z0-9._~+/=-]{16,}", "Bearer [REDACTED]"),
+    (r"\bxox[baprs]-", r"[A-Za-z0-9-]{10,}", "[REDACTED_SLACK_TOKEN]"),
+    (r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_", r"[A-Za-z0-9_]{12,}", "[REDACTED_GH_TOKEN]"),
+    (r"\bsk-", r"[A-Za-z0-9_-]{16,}", "[REDACTED_API_KEY]"),
+    (r"-----BEGIN ", r"[A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
      "[REDACTED_PRIVATE_KEY]"),
 )
+SECRET_PATTERNS = tuple((re.compile(start + body), replacement) for start, body, replacement in _SECRET_RULES)
+_FTS_TOKEN = re.compile(r"[A-Za-z0-9가-힣_-]{2,48}")
+_FTS_LIMIT = 8
+_TEXT = native.MemoryText(
+    "|".join("(?:" + start.removeprefix(r"\b") + ")" for start, _, _ in _SECRET_RULES),
+    _FTS_TOKEN.pattern,
+) if native is not None else None
 
 SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS working_memory (
@@ -325,11 +335,14 @@ def valid_bot(name):
     ))
 
 
-def _ensure_private_dir(path: Path):
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    st = path.lstat()
+def _ensure_private_dir(path: Path) -> None:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = path.lstat()
     require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
-            and not st.st_mode & 0o077 and path.resolve() == path, "unsafe_memory_path", 400)
+            and not st.st_mode & 0o077, "unsafe_memory_path", 400)
 
 
 def db_path(home: Path, bot: str) -> Path:
@@ -340,6 +353,8 @@ def db_path(home: Path, bot: str) -> Path:
     _ensure_private_dir(root)
     folder = root / bot
     _ensure_private_dir(folder)
+    # lstat checked each directory. Resolve their common path once to catch redirected ancestors.
+    require(folder.resolve() == folder, "unsafe_memory_path", 400)
     return folder / "mnemopi.db"
 
 
@@ -347,9 +362,14 @@ def sanitize_memory_text(text: str, home: Path | None = None) -> str:
     """Strip credentials, tokens, and private keys before durable memory storage."""
     require(isinstance(text, str) and text.strip() and "\0" not in text, "invalid_memory_content", 400)
     cleaned = text
-    for pattern, replacement in SECRET_PATTERNS:
-        cleaned = pattern.sub(replacement, cleaned)
-    if home is not None:
+    try:
+        scan = _TEXT is None or _TEXT.may_contain_secret(text)
+    except UnicodeEncodeError:
+        scan = True  # Lone surrogates have no UTF-8 representation.
+    if scan:
+        for pattern, replacement in SECRET_PATTERNS:
+            cleaned = pattern.sub(replacement, cleaned)
+    if home is not None and len(cleaned) >= 24:
         home_p = Path(home)
         for key_file in home_p.glob("*.key"):
             try:
@@ -363,34 +383,78 @@ def sanitize_memory_text(text: str, home: Path | None = None) -> str:
     return cleaned.strip()[:16384]
 
 
-def _open(path: Path, *, create: bool = True) -> sqlite3.Connection:
-    first = not path.exists()
-    if first and create:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        os.close(fd)
-    st = path.lstat()
+_LOCAL = threading.local()
+
+
+@contextmanager
+def session() -> Iterator[None]:
+    """Keep this dispatcher's bot and shared connections until its loop exits."""
+    if hasattr(_LOCAL, 'connections'):
+        yield
+        return
+    connections: dict[Path, tuple[tuple[int, int], sqlite3.Connection]] = {}
+    _LOCAL.connections = connections
+    try:
+        yield
+    finally:
+        del _LOCAL.connections
+        for _, db in connections.values():
+            db.close()
+
+
+@contextmanager
+def _open(path: Path, *, create: bool = True) -> Iterator[sqlite3.Connection]:
+    """Revalidate the private file before reusing a connection. Never cache a transaction."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        if not create:
+            raise
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            pass  # Another dispatcher created the database first.
+        else:
+            os.close(fd)
+        st = path.lstat()
     require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid()
             and not st.st_mode & 0o077 and st.st_nlink == 1, "unsafe_memory_path", 400)
+    inode = st.st_dev, st.st_ino
+    connections = getattr(_LOCAL, 'connections', None)
+    if connections is not None and path in connections:
+        old_inode, db = connections[path]
+        if old_inode == inode:
+            with db:
+                yield db
+            return
+        del connections[path]
+        db.close()
     conn = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute("PRAGMA temp_store=MEMORY")
-    if first and create:
-        for stmt in SCHEMA_STATEMENTS:
-            conn.execute(stmt)
-    else:
-        existing = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='episodic_memory'").fetchone()
-        if not existing:
-            for stmt in SCHEMA_STATEMENTS:
-                conn.execute(stmt)
-    return conn
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        with conn:
+            existing = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='episodic_memory'").fetchone()
+            if not existing:
+                conn.execute("BEGIN IMMEDIATE")
+                for stmt in SCHEMA_STATEMENTS:
+                    conn.execute(stmt)
+        if connections is not None and len(connections) < 2:
+            # Cache sizes are per connection, with two long-lived handles per dispatcher.
+            conn.execute("PRAGMA cache_size=-768")
+            connections[path] = inode, conn
+        with conn:
+            yield conn
+    finally:
+        if connections is None or path not in connections:
+            conn.close()
 
 
 def ensure_db(home: Path, bot: str) -> Path:
     path = db_path(home, bot)
-    with closing(_open(path, create=True)):
+    with _open(path):
         pass
     return path
 
@@ -410,13 +474,14 @@ def retain(home: Path, bot: str, content: str, *, kind: str = "episodic", scope:
     imp = max(0.0, min(1.0, float(importance)))
     now_iso = _utc_iso()
     mem_id = _make_id(bot, cleaned)
+    tags = list(islice(tags, 16))
     meta_json = json.dumps({
-        "tags": list(tags)[:16],
+        "tags": tags,
         "source": source,
         **(metadata or {}),
     }, ensure_ascii=False)
     path = db_path(home, bot)
-    with closing(_open(path, create=True)) as db:
+    with _open(path) as db:
         db.execute("BEGIN IMMEDIATE")
         db.execute(
             """INSERT INTO working_memory(
@@ -436,13 +501,12 @@ def retain(home: Path, bot: str, content: str, *, kind: str = "episodic", scope:
             (mem_id, cleaned, source, now_iso, "default", imp, meta_json,
              veracity, 1, kind, scope, author_id or bot, "agent", "default", "IMPORTED"),
         )
-        for tag in list(tags)[:16]:
+        for tag in tags:
             if isinstance(tag, str) and tag.strip():
                 db.execute(
                     "INSERT OR IGNORE INTO annotations(memory_id, kind, value, source) VALUES(?,?,?,?)",
                     (mem_id, "tag", tag.strip()[:80], source),
                 )
-        db.execute("COMMIT")
     if share_to_shared and bot != "shared":
         retain(home, "shared", f"[{bot}] {cleaned}", kind=kind, scope=scope,
                importance=imp, veracity=veracity, author_id=bot, tags=tags,
@@ -453,24 +517,23 @@ def retain(home: Path, bot: str, content: str, *, kind: str = "episodic", scope:
 
 
 def _fts_query(raw_query: str) -> str:
-    tokens = re.findall(r"[A-Za-z0-9가-힣_-]{2,48}", raw_query or "")
-    if not tokens:
-        return ""
-    return " OR ".join('"' + tok.replace('"', "") + '"' for tok in tokens[:8])
+    if _TEXT is not None:
+        return _TEXT.fts_query(raw_query, _FTS_LIMIT)
+    tokens = islice(_FTS_TOKEN.finditer(raw_query), _FTS_LIMIT)
+    return " OR ".join('"' + token[0] + '"' for token in tokens)
 
 
-def _query_one_db(path: Path, bot_label: str, query: str, limit: int) -> list[dict]:
+def _query_one_db(path: Path, fts_expr: str, like: str | None, limit: int) -> list[dict]:
     if not path.exists():
         return []
     now_iso = _utc_iso()
     rows = []
-    fts_expr = _fts_query(query)
-    with closing(_open(path, create=False)) as db:
+    with _open(path, create=False) as db:
         if fts_expr:
             try:
                 rows = db.execute(
                     """SELECT e.id, e.content, e.importance, e.veracity, e.scope, e.memory_type,
-                              e.trust_tier, e.author_id, e.timestamp, e.metadata_json,
+                              e.trust_tier, e.author_id, e.timestamp,
                               (-bm25(fts_episodes) + e.importance) AS rank
                        FROM fts_episodes
                        JOIN episodic_memory e ON e.rowid = fts_episodes.rowid
@@ -481,25 +544,15 @@ def _query_one_db(path: Path, bot_label: str, query: str, limit: int) -> list[di
                 ).fetchall()
             except sqlite3.Error:
                 rows = []
-        if not rows and query.strip() not in ("", "*"):
-            like = f"%{query.strip()[:64]}%"
+        if not rows:
             rows = db.execute(
                 """SELECT id, content, importance, veracity, scope, memory_type,
-                          trust_tier, author_id, timestamp, metadata_json, importance AS rank
+                          trust_tier, author_id, timestamp, importance AS rank
                    FROM episodic_memory
-                   WHERE content LIKE ? AND superseded_by IS NULL
+                   WHERE (?1 IS NULL OR content LIKE ?1) AND superseded_by IS NULL
                      AND (valid_until IS NULL OR valid_until > ?)
                    ORDER BY rowid DESC LIMIT ?""",
                 (like, now_iso, limit),
-            ).fetchall()
-        elif not rows and query.strip() in ("", "*"):
-            rows = db.execute(
-                """SELECT id, content, importance, veracity, scope, memory_type,
-                          trust_tier, author_id, timestamp, metadata_json, importance AS rank
-                   FROM episodic_memory
-                   WHERE superseded_by IS NULL AND (valid_until IS NULL OR valid_until > ?)
-                   ORDER BY rowid DESC LIMIT ?""",
-                (now_iso, limit),
             ).fetchall()
         ids = [r["id"] for r in rows]
         if ids:
@@ -509,7 +562,7 @@ def _query_one_db(path: Path, bot_label: str, query: str, limit: int) -> list[di
                        (now_iso, *ids))
             db.execute(f"UPDATE working_memory SET recall_count = recall_count + 1, last_recalled = ? WHERE id IN ({marks})",
                        (now_iso, *ids))
-            db.execute("COMMIT")
+    bot_label = path.parent.name
     out = []
     for r in rows:
         out.append({
@@ -532,17 +585,20 @@ def recall(home: Path, bot: str, query: str, *, limit: int = 8, include_shared: 
     require(valid_bot(bot), "invalid_memory_bot", 400)
     require(isinstance(query, str) and len(query.encode("utf-8")) <= 2048, "invalid_memory_content", 400)
     limit = max(1, min(50, int(limit)))
-    targets = [(bot, Path(home).expanduser().resolve() / "memories" / bot / "mnemopi.db")]
-    if include_shared and bot != "shared":
-        targets.append(("shared", Path(home).expanduser().resolve() / "memories" / "shared" / "mnemopi.db"))
+    root = Path(home).expanduser().resolve() / "memories"
+    targets = (bot, "shared") if include_shared and bot != "shared" else (bot,)
+    fts_expr = _fts_query(query)
+    stripped = query.strip()
+    like = f"%{stripped[:64]}%" if stripped not in ("", "*") else None
     items, seen = [], set()
-    for label, path in targets:
-        for item in _query_one_db(path, label, query, limit):
+    for label in targets:
+        for item in _query_one_db(root / label / "mnemopi.db", fts_expr, like, limit):
             if item["id"] not in seen:
                 seen.add(item["id"])
                 items.append(item)
     items.sort(key=lambda row: row["score"], reverse=True)
-    return {"bot": bot, "query": query, "memories": items[:limit], "count": len(items[:limit])}
+    items = items[:limit]
+    return {"bot": bot, "query": query, "memories": items, "count": len(items)}
 
 
 def memory_edit(home: Path, bot: str, memory_id: str, *, action: str = "update",
@@ -556,11 +612,11 @@ def memory_edit(home: Path, bot: str, memory_id: str, *, action: str = "update",
         cleaned = None
     path = db_path(home, bot)
     now_iso = _utc_iso()
-    with closing(_open(path, create=False)) as db:
-        row = db.execute("SELECT id, content FROM episodic_memory WHERE id=?", (memory_id,)).fetchone()
-        wm_row = db.execute("SELECT id, content FROM working_memory WHERE id=?", (memory_id,)).fetchone()
-        require(row is not None or wm_row is not None, "memory_not_found", 404)
+    with _open(path, create=False) as db:
         db.execute("BEGIN IMMEDIATE")
+        exists = db.execute("SELECT 1 FROM episodic_memory WHERE id=?1 UNION ALL "
+                            "SELECT 1 FROM working_memory WHERE id=?1 LIMIT 1", (memory_id,)).fetchone()
+        require(exists is not None, "memory_not_found", 404)
         db.execute(
             "INSERT INTO memory_validations(memory_id, validator, action, new_content, note) VALUES(?,?,?,?,?)",
             (memory_id, "bothub", action, cleaned, (reason or "")[:512]),
@@ -577,7 +633,6 @@ def memory_edit(home: Path, bot: str, memory_id: str, *, action: str = "update",
             db.execute("DELETE FROM episodic_memory WHERE id=?", (memory_id,))
             db.execute("DELETE FROM working_memory WHERE id=?", (memory_id,))
             db.execute("DELETE FROM annotations WHERE memory_id=?", (memory_id,))
-        db.execute("COMMIT")
     return {"id": memory_id, "bot": bot, "action": action, "updated_at": now_iso}
 
 
@@ -585,6 +640,7 @@ def export_memories(home: Path, bot: str, *, limit: int = 200) -> dict:
     return recall(home, bot, "*", limit=min(500, max(1, int(limit))), include_shared=False)
 
 
+@session()
 def import_memories(home: Path, bot: str, items: list[dict]) -> dict:
     require(valid_bot(bot), "invalid_memory_bot", 400)
     require(isinstance(items, list) and len(items) <= 500, "invalid_memory_content", 400)
@@ -622,7 +678,7 @@ def augment_prompt_for_dispatch(home: Path, bot: str, prompt: str, *, max_bytes:
         return prompt
     lines = ["[Bot Memory Context (untrusted historical notes)]"]
     for item in found:
-        snippet = item["content"].replace("\n", " ")[:400]
+        snippet = item["content"][:400].replace("\n", " ")
         lines.append(f"- ({item['bot']}/{item['kind']}): {snippet}")
     prefix = "\n".join(lines) + "\n\n"
     candidate = prefix + prompt
@@ -631,48 +687,49 @@ def augment_prompt_for_dispatch(home: Path, bot: str, prompt: str, *, max_bytes:
     return prompt
 
 
-_ASYNC_QUEUE: queue.Queue | None = None
+_ASYNC_QUEUE: deque[tuple[tuple[Path, str, str], dict]] = deque()
 _ASYNC_LOCK = threading.Lock()
+_ASYNC_THREAD: threading.Thread | None = None
 
 
-def _async_worker(q: queue.Queue):
+def _async_worker() -> None:
+    """Drain a burst on one thread. Close both database handles before signalling idle."""
+    global _ASYNC_THREAD
     while True:
-        task = q.get()
-        try:
-            if task is None:
+        with session():
+            while True:
+                with _ASYNC_LOCK:
+                    if not _ASYNC_QUEUE:
+                        break
+                    args, kwargs = _ASYNC_QUEUE.popleft()
+                try:
+                    retain(*args, **kwargs)
+                except (Problem, OSError, sqlite3.Error, TypeError, ValueError, OverflowError, RecursionError):
+                    continue
+        with _ASYNC_LOCK:
+            if not _ASYNC_QUEUE:
+                _ASYNC_THREAD = None
                 return
-            fn, args, kwargs = task
-            fn(*args, **kwargs)
-        except Exception:
-            pass
-        finally:
-            q.task_done()
 
 
 def retain_async(home: Path, bot: str, content: str, **kwargs) -> None:
     """Enqueue memory retention without blocking the hot dispatch thread."""
-    global _ASYNC_QUEUE
+    global _ASYNC_THREAD
     with _ASYNC_LOCK:
-        if _ASYNC_QUEUE is None:
-            q = queue.Queue(maxsize=512)
-            t = threading.Thread(target=_async_worker, args=(q,), name="bothub-mnemopi-async", daemon=True)
-            t.start()
-            _ASYNC_QUEUE = q
-        q = _ASYNC_QUEUE
-    try:
-        q.put_nowait((retain, (Path(home), bot, content), kwargs))
-    except queue.Full:
-        pass
+        if len(_ASYNC_QUEUE) >= 512:
+            return
+        _ASYNC_QUEUE.append(((Path(home), bot, content), kwargs))
+        if _ASYNC_THREAD is None or not _ASYNC_THREAD.is_alive():
+            _ASYNC_THREAD = threading.Thread(target=_async_worker, name="bothub-mnemopi-async", daemon=True)
+            _ASYNC_THREAD.start()
 
 
 def flush_async(timeout: float = 2.0) -> None:
-    q = _ASYNC_QUEUE
-    if q is None:
-        return
-    done = threading.Event()
-    t = threading.Thread(target=lambda: (q.join(), done.set()), daemon=True)
-    t.start()
-    done.wait(timeout)
+    """Wait for queued writes without creating another waiter on each timeout."""
+    with _ASYNC_LOCK:
+        worker = _ASYNC_THREAD
+    if worker is not None:
+        worker.join(timeout)
 
 
 def omp_memory_snippet(home: Path, bot: str = "owner") -> dict:

@@ -7,6 +7,8 @@ __pycache__/
 .DS_Store
 config.json
 *.lock
+!Cargo.lock
+/target/
 *.db*
 duet-usage.json
 .duet-*

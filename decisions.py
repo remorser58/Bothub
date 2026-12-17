@@ -6,16 +6,18 @@ import os
 import re
 import sqlite3
 import stat
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from core import Problem, require
 from formatting import sanitize_evidence_url
+import sqlite_session
 
 DECISION_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 _COMMENT_FORM_RE = re.compile(r"<!--\s*(?:bothub-form|cataly-ask)\s+(\{.*?\})\s*-->", re.DOTALL)
@@ -25,6 +27,8 @@ _DONE_URL_RE = re.compile(r"(?im)^\s*Done\s*=\s*url\s+(\S+)")
 
 WARN_SECONDS = 60
 AUTO_DECIDE_SECONDS = 180
+_TIMED_DECISIONS = "status='pending' AND (warned_60s_at IS NULL OR tier='routine')"
+_SCHEMA_LOCK = threading.Lock()
 
 
 def parse_ask_form(text: str) -> Optional[dict[str, Any]]:
@@ -148,16 +152,16 @@ class DecisionStore:
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.home, 0o700)
         self.path = self.home / "decisions.sqlite3"
-        fresh = not os.path.lexists(self.path)
-        if fresh:
+        # Another listener may have created the file. Validate the actual winner below.
+        with suppress(FileExistsError):
             self.path.touch(mode=0o600, exist_ok=False)
         st = self.path.lstat()
         require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1, "invalid_decision_id")
         os.chmod(self.path, 0o600)
         self.inode = (st.st_dev, st.st_ino)
-        with self.tx() as db:
+        # Simultaneous WAL conversions can return SQLITE_BUSY without waiting for the timeout.
+        with _SCHEMA_LOCK, self.tx() as db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.execute("PRAGMA synchronous=NORMAL")
             db.execute("PRAGMA busy_timeout=5000")
             db.execute("""CREATE TABLE IF NOT EXISTS decisions (
                 id TEXT PRIMARY KEY,
@@ -183,19 +187,13 @@ class DecisionStore:
                 settled_at INTEGER,
                 source TEXT
             )""")
+            db.execute("CREATE INDEX IF NOT EXISTS decision_timers ON decisions(created_at) WHERE " + _TIMED_DECISIONS)
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
-        st = self.path.lstat()
-        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and (st.st_dev, st.st_ino) == self.inode,
-                "decision_not_found")
-        db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=5)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+        require(sqlite_session.private_file(self.path, self.inode), "decision_not_found")
+        with sqlite_session.transaction(self.path, self.inode) as db:
+            yield db
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -404,12 +402,16 @@ class DecisionStore:
         warned: list[dict[str, Any]] = []
         auto_settled: list[dict[str, Any]] = []
         with self.tx() as db:
-            pending = db.execute("SELECT * FROM decisions WHERE status='pending' ORDER BY created_at").fetchall()
+            pending = db.execute("SELECT * FROM decisions WHERE " + _TIMED_DECISIONS +
+                                 " AND created_at<=? ORDER BY created_at",
+                                 (ts - min(WARN_SECONDS, AUTO_DECIDE_SECONDS),)).fetchall()
             for r in pending:
                 age = ts - int(r["created_at"])
                 if r["warned_60s_at"] is None and age >= WARN_SECONDS:
-                    db.execute("UPDATE decisions SET warned_60s_at=? WHERE id=? AND warned_60s_at IS NULL", (ts, r["id"]))
-                    warned.append(self._row_to_dict(db.execute("SELECT * FROM decisions WHERE id=?", (r["id"],)).fetchone()))
+                    changed = db.execute("""UPDATE decisions SET warned_60s_at=?
+                        WHERE id=? AND status='pending' AND warned_60s_at IS NULL""", (ts, r["id"])).rowcount
+                    if changed:
+                        warned.append(self._row_to_dict(db.execute("SELECT * FROM decisions WHERE id=?", (r["id"],)).fetchone()))
                 if r["tier"] == "routine" and age >= AUTO_DECIDE_SECONDS:
                     qs = json.loads(r["questions_json"])
                     default_opt = r["default_option"] or (qs[0]["options"][0] if qs and qs[0].get("options") else "Continue")

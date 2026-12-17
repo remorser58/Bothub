@@ -1,12 +1,13 @@
 """Private Discord channel bridge with Gateway mode, Cataly decisions/portal, dotomation controls & thread mirroring."""
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
+from functools import cached_property
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
-import stat
 import sys
 import threading
 import time
@@ -17,15 +18,13 @@ import decisions
 from discord_http import DiscordHTTP, DiscordError, _snowflake as ident
 import discord_setup
 import discord_spaces
-import discord_controls
-import dotomation_bridge
 import formatting
-import mnemopi_store
-import portal
+import sqlite_session
 
 DISCORD_EPOCH = 1420070400000
 PAGE = 100
 MAX_AGE = 600
+BACKFILL_SECONDS = 45
 SAFE_ERRORS = {
     "duet_credit_source_unverified": "전용 크레딧만 쓴다고 확인할 수 없어 전송을 차단했습니다.",
     "duet_consent_unbound": "과금 동의 상태를 검증할 수 없어 요청을 차단했습니다.",
@@ -34,6 +33,11 @@ SAFE_ERRORS = {
     "wrong_provider": "서버가 선택한 경로와 다릅니다.",
     "queue_full": "대기열이 가득 찼습니다.",
     "preflight_unavailable": "이 대상의 로컬 서버 연결을 확인하세요.",
+    "accounts_unavailable": "연결된 계정이 준비되지 않았습니다. 로그인과 채팅 입력창을 확인하세요.",
+    "accounts_paused": "사용 가능한 계정이 모두 보류 중입니다. 계정 상태를 확인하세요.",
+    "connector_requires_worker": "연결된 작업자가 없습니다. 커넥터를 시작하세요.",
+    "dots_not_active": "등록된 Dots 작업자가 연결되어 있지 않습니다.",
+    "provider_preflight": "서비스 연결에 실패했습니다. 작업자와 로컬 서버를 확인하세요.",
     "routing_not_configured": "auto 정책이 없어 요청을 보내지 않았습니다. 허브를 멈춘 뒤 `python3 -B bothub.py routing set worker <대상...>`로 순서를 설정하세요.",
     "no_healthy_route": "auto로 보낼 수 있는 서비스가 없습니다. `python3 -B bothub.py routing list`로 worker 순서를, `@Bot status`로 연결 설정과 일시 정지 여부를 확인하세요.",
     "thread_not_found": "해당 스레드를 찾을 수 없습니다.",
@@ -70,8 +74,8 @@ def _is_voice_attachments(bot, atts) -> bool:
                and a["content_type"].lower().startswith("audio/") for a in atts)
 
 
-def parse(bot, msg, *, bound_channels=()):
-    """Ignore non-owner, bot, webhook, edited or unmentioned messages before reading text."""
+def parse(bot, msg, *, bound_channels=(), dedicated=False):
+    """Allow plain owner chat only in dedicated spaces or explicitly bound threads."""
     allowed_channels = {bot.channel_id, *bound_channels}
     author = msg.get("author") if isinstance(msg, dict) else None
     mtype = msg.get("type", 0) if isinstance(msg, dict) else None
@@ -87,6 +91,23 @@ def parse(bot, msg, *, bound_channels=()):
     if not isinstance(body, str) or len(body) > 4000 or "\x00" in body:
         return None
     if not body.strip().startswith(("<@" + bot.bot_id + ">", "<@!" + bot.bot_id + ">")):
+        if dedicated:
+            raw = body.strip()
+            if (not raw or raw.startswith("<@") or msg.get("mention_everyone")
+                    or msg.get("mention_roles") or any(u.get("id") != bot.bot_id for u in msg.get("mentions", []))):
+                return None
+            if msg.get("attachments") or msg.get("sticker_items") or len(raw) > 3500:
+                return "help", "첨부 없이 3,500자 이내의 텍스트로 질문하세요."
+            # Commands which change state still require an explicit mention.
+            first, *rest = raw.split(maxsplit=1)
+            if first.lower() in ("help", "status") and not rest:
+                return first.lower(), ""
+            target = NAMES.get(first.lower())
+            if target and rest:
+                if target not in bot.models:
+                    return "help", "이 봇에 등록된 대상을 선택하세요."
+                return target, rest[0]
+            return bot.models[0], raw
         # Auto-route bound child-thread messages from owner even without explicit mention.
         ch_id = msg.get("channel_id")
         if ch_id and ch_id != bot.channel_id and ch_id in bound_channels:
@@ -154,6 +175,8 @@ def parse(bot, msg, *, bound_channels=()):
         return name, fields[1]
     if len(bot.models) == 1:
         return bot.models[0], raw
+    if len(bot.models) == 2 and "auto" in bot.models:
+        return next(model for model in bot.models if model != "auto"), raw
     return "help", "대상을 먼저 지정하세요."
 
 
@@ -205,18 +228,10 @@ class Journal:
                               prompt=NULL WHERE state IN ('submitting','posting')""")
 
     @contextmanager
-    def tx(self):
-        st = self.path.lstat()
-        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1
-                and not st.st_mode & 0o077 and (st.st_dev, st.st_ino) == self.inode,
-                "discord_unsafe_database")
-        db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=5)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        require(sqlite_session.private_file(self.path, self.inode), "discord_unsafe_database")
+        with sqlite_session.transaction(self.path, self.inode) as db:
+            yield db
 
     def position(self):
         with self.tx() as db:
@@ -252,10 +267,11 @@ class Journal:
             db.execute("INSERT OR IGNORE INTO owes(mid,scope,created_at,settled_at) VALUES(?,?,?,NULL)",
                        (mid, self.scope, int(time.time())))
 
-    def settle_owe(self, mid):
+    def question_threads(self) -> dict[str, dict[str, str]]:
+        """Read pending invitations and decisions in one snapshot for this bot and owner."""
         with self.tx() as db:
-            db.execute("UPDATE owes SET settled_at=? WHERE mid=? AND scope=? AND settled_at IS NULL",
-                       (int(time.time()), mid, self.scope))
+            return {k: json.loads(v) for k, v in db.execute(
+                "SELECT k,v FROM meta WHERE scope=? AND k IN ('inviting','questions')", (self.identity,))}
 
     def pending_owes(self):
         with self.tx() as db:
@@ -309,6 +325,9 @@ class Journal:
             updated = db.execute("UPDATE events SET " + assignments + " WHERE mid=? AND scope=? AND state=?",
                                  (*fields.values(), row["mid"], self.scope, row["state"])).rowcount
             require(updated == 1, "discord_stale_event")
+            if state == "done":
+                db.execute("UPDATE owes SET settled_at=? WHERE mid=? AND scope=? AND settled_at IS NULL",
+                           (int(time.time()), row["mid"], self.scope))
         row.update(fields)
 
     def summary(self):
@@ -364,6 +383,11 @@ class Bridge:
         self._refresh_at = 0.0
         self._dirty = set()
         self._dirty_lock = threading.Lock()
+        self._idle = False
+
+    @cached_property
+    def _decisions(self) -> decisions.DecisionStore:
+        return decisions.DecisionStore(self.home)
 
     def _bound_map(self) -> dict[str, str]:
         raw = self.store.get_meta("bound_threads")
@@ -380,6 +404,7 @@ class Bridge:
 
     def begin(self):
         channel = verify_bot(self.bot, self.http)
+        self._refresh_at = 0.0
         self._started = str((int(time.time() * 1000) - DISCORD_EPOCH) << 22)
         if self.spaces:
             self.allowed = self.spaces.allowed(self.bot.bot_id)
@@ -409,13 +434,7 @@ class Bridge:
             ev = self.call("hub_events", {"after_post": 0, "after_job": 0, "wait": 0})
             self.store.set_thread_cursor(ev.get("next_post", 0))
 
-    def _scan_spaces(self):
-        now = time.monotonic()
-        with self._dirty_lock:
-            changed, self._dirty = self._dirty, set()
-        refresh = now >= self._refresh_at
-        if not refresh and not changed:
-            return
+    def _scan_spaces(self, changed: set[str], refresh: bool) -> None:
         self.allowed = self.spaces.allowed(self.bot.bot_id)
         for room, info in self.allowed.items():
             if not refresh and room not in changed:
@@ -424,35 +443,49 @@ class Bridge:
                 continue
             last = self.store.get_meta("cursor:"+room, self._started)
             rows = self.http.messages(room, after=last, limit=PAGE)
+            if not rows:
+                continue
+            dedicated = self.spaces.dedicated(self.bot.bot_id, room, info.get("parent_id"))
             batch = []
-            for msg in sorted(rows, key=lambda m: int(m["id"])):
+            rows.sort(key=lambda m: int(m["id"]))
+            for msg in rows:
                 require(msg.get("channel_id") == room, "discord_wrong_channel")
-                # Explicit mention even in child threads. Never infer a recipient from arbitrary text.
-                if not (msg.get("content") or "").lstrip().startswith((f"<@{self.bot.bot_id}>", f"<@!{self.bot.bot_id}>")):
+                if not dedicated and not (msg.get("content") or "").lstrip().startswith((f"<@{self.bot.bot_id}>", f"<@!{self.bot.bot_id}>")):
                     continue
-                cmd = parse(self.bot, msg, bound_channels=(room,))
+                cmd = parse(self.bot, msg, bound_channels=(room,), dedicated=dedicated)
                 if cmd and -60 <= age(msg["id"]) <= MAX_AGE:
                     batch.append((msg["id"], *cmd, room))
-            if rows:
-                self.store.ingest(str(max(int(m["id"]) for m in rows)), batch, room=room)
+            self.store.ingest(rows[-1]["id"], batch, room=room)
             for mid, *_ in batch:
                 with suppress(DiscordError):
                     self.http.add_reaction(room, mid, "\U0001f440")
             if len(rows) == PAGE:
                 with self._dirty_lock:
                     self._dirty.add(room)
-        if refresh:
-            self._refresh_at = now + 45
 
-    def scan(self):
+    def scan(self, *, gateway: bool = False) -> None:
+        """Gateway events wake REST intake. Only a verified REST page advances a cursor."""
+        now = time.monotonic()
+        with self._dirty_lock:
+            changed, self._dirty = self._dirty, set()
+            refresh = now >= self._refresh_at
+            if refresh:
+                self._refresh_at = now + BACKFILL_SECONDS
+        if not refresh and not changed and (self.spaces or gateway and not self.follow_threads):
+            return
+        self._idle = False
         if self.spaces:
-            return self._scan_spaces()
+            self._scan_spaces(changed, refresh)
+            return
         last = self.store.position()
         require(ident(last), "discord_not_initialized")
         page = self.http.messages(self.channel, after=last, limit=PAGE)
         require(all(ident(m.get("id")) and m.get("channel_id") == self.channel for m in page),
                 "discord_bad_page")
-        bound = self._bound_map()
+        if len(page) == PAGE:
+            with self._dirty_lock:
+                self._dirty.add(self.channel)
+        bound = self._bound_map() if self.follow_threads else {}
         batch = []
         cursor = int(last)
         for m in sorted(page, key=lambda v: int(v["id"])):
@@ -468,8 +501,8 @@ class Bridge:
                         self.http.add_reaction(self.channel, mid, "👀")
         if cursor > int(last):
             self.store.ingest(str(cursor), batch)
-        if self.follow_threads and bound and hasattr(self.http, "messages"):
-            for th_id in list(bound):
+        if bound:
+            for th_id in bound:
                 tcursor = self.store.get_meta(f"th_cur:{th_id}") or last
                 with suppress(Exception):
                     tmsgs = self.http.messages(th_id, after=tcursor, limit=25)
@@ -517,9 +550,12 @@ class Bridge:
         return getattr(self.bot, "portal_base_url", None) or f"http://127.0.0.1:{os.environ.get('BOTHUB_PORT', '8091')}"
 
     def _ops_board_payload(self) -> tuple[str, list[dict]]:
+        import dotomation_bridge
+        import portal
+
         status = self.call("hub_status", {})
         jobs = self.call("hub_jobs", {"active": True})
-        pending_decs = decisions.DecisionStore(self.home).list(status="pending", limit=10)
+        pending_decs = self._decisions.list(status="pending", limit=10)
         dot_info = dotomation_bridge.subdots_status(self.home)
         owes_cnt = self.store.pending_owes()
         sup = autonomy.get_superkit(self.home, f"discord:{self.channel}")
@@ -600,7 +636,7 @@ class Bridge:
             try:
                 if self.spaces:
                     require(self._questions().get(dec_id) == ch_id, "discord_space_scope")
-                settled = decisions.DecisionStore(self.home).answer(
+                settled = self._decisions.answer(
                     dec_id, choice, actor_id=user_id, owner_id=self.bot.owner_id, source="discord_button"
                 )
                 txt = f"✅ 결정 완료: **{settled['title']}** → `{choice}`"
@@ -611,6 +647,8 @@ class Bridge:
             except Problem as exc:
                 reply = {"type": 4, "data": {"content": HINTS.get(exc.code, exc.code), "flags": 64}}
         elif custom_id.startswith("bh_dot_undo:"):
+            import dotomation_bridge
+
             _, alias, bid = (custom_id.split(":", 2) + ["", ""])[:3]
             try:
                 restored = dotomation_bridge.restore_dot_instructions(
@@ -652,7 +690,7 @@ class Bridge:
         return json.loads(self.store.get_meta("questions", "{}"))
 
     def ask_in_round(self, form, job, model, mid):
-        dec = decisions.DecisionStore(self.home).create(
+        dec = self._decisions.create(
             form["title"], form["questions"], summary=form["summary"], tier=form["tier"],
             author=model, owner_id=self.bot.owner_id, platform="discord", channel_id=self.channel,
             job_id=job["id"], portal_base_url=self._portal_base(), default_option=form["default_option"])
@@ -695,10 +733,9 @@ class Bridge:
         self.store.set_meta("inviting", json.dumps(inviting))
         return f"확인 요청 <#{tid}> · {dec['id'][:8]}"
 
-    def _invite_questions(self):
-        inviting = json.loads(self.store.get_meta("inviting", "{}"))
+    def _invite_questions(self, inviting: dict[str, str]) -> None:
         for did, tid in list(inviting.items()):
-            if decisions.DecisionStore(self.home).get(did)["status"] == "pending":
+            if self._decisions.get(did)["status"] == "pending":
                 thread = self.http.channel(tid)
                 require(thread.get("guild_id") == self.bot.guild_id and thread.get("owner_id") == self.bot.bot_id
                         and thread.get("type") == 12 and thread.get("parent_id") in self.allowed, "discord_space_scope")
@@ -709,13 +746,9 @@ class Bridge:
             del inviting[did]
             self.store.set_meta("inviting", json.dumps(inviting))
 
-    def _close_questions(self):
-        pending = self._questions()
-        if not pending:
-            return
-        store = decisions.DecisionStore(self.home)
+    def _close_questions(self, pending: dict[str, str]) -> None:
         for did, tid in list(pending.items()):
-            dec = store.get(did)
+            dec = self._decisions.get(did)
             if dec["status"] == "pending":
                 continue
             with self.store.tx() as db:
@@ -745,6 +778,8 @@ class Bridge:
             self.store.set_meta("questions", json.dumps(pending))
 
     def _team_command(self, row, model, prompt):
+        import discord_controls
+
         room = self.store.get_rich(row["mid"])[1] or self.channel
         uid = self.bot.bot_id
         if model == "manage":
@@ -804,6 +839,7 @@ class Bridge:
                 lines.append("`@Bot auto 질문`은 허브의 worker 순서대로 대상을 고릅니다. 전송됐거나 전달 여부가 불확실하면 자동 재전송하지 않습니다. 정책은 `python3 -B bothub.py routing list`로 확인하세요.")
             lines.append("status · dot · board · page · ask · approve · decide · superkit · memory · manage")
             if self.spaces:
+                lines.append(f"전용 채팅과 담당 작업에서는 멘션 없이 질문할 수 있습니다. 기본 경로는 {self.bot.models[0]}입니다.")
                 lines.append("project <이름> [봇ID,...] · task <프로젝트> <작업> · 전체 채팅에서 discuss <모델,모델> <주제>")
             else:
                 lines.append("팀 공간 설정은 python3 -B bothub.py discord spaces 를 사용하세요.")
@@ -811,6 +847,8 @@ class Bridge:
         if model == "status":
             status = self.call("hub_status", {})
             lines = []
+            if self.spaces:
+                lines.append(f"전용 채팅 기본 경로 · {self.bot.models[0]}")
             for name in self.bot.models:
                 if name == "auto":
                     order = worker_order(self.home, self.bot)
@@ -837,6 +875,8 @@ class Bridge:
                 lines.append(f"보류 {held}건 · 자동 재전송하지 않습니다. `python3 -B bothub.py discord{source} status`로 확인하세요.")
             return self.reply(row, "\n".join(lines) + "\n서버 설정 기준입니다. 로그인과 한도는 별도로 확인하세요.") or True
         if model == "dot":
+            import dotomation_bridge
+
             sync_live = "--live" in prompt
             clean_p = prompt.replace("--live", "").strip()
             try:
@@ -870,6 +910,8 @@ class Bridge:
             info = self.update_ops_board()
             return self.reply(row, f"#ops 라이브 보드를 {info['mode']} 했습니다 (msg={info['message_id']}).\n{info['text'][:1200]}") or True
         if model == "page":
+            import portal
+
             tokens = prompt.split()
             links = []
             for tok in tokens[1:]:
@@ -894,7 +936,7 @@ class Bridge:
         if model in ("ask", "approve"):
             if self.spaces:
                 self.store.move(row, "submitting", prompt=None)
-            store = decisions.DecisionStore(self.home)
+            store = self._decisions
             form = decisions.parse_ask_form(prompt)
             if model == "approve":
                 title, _, detail = prompt.partition("|")
@@ -920,7 +962,7 @@ class Bridge:
             return self.reply(row, f"[{dec['kind'].upper()} · `{dec['id'][:8]}` · tier={dec['tier']}]\n{dec['title']}\nPortal: {dec['portal_url']}") or True
         if model == "decide":
             tokens = prompt.split(maxsplit=2)
-            store = decisions.DecisionStore(self.home)
+            store = self._decisions
             if len(tokens) == 1:
                 items = store.list(status="pending", limit=10)
                 if self.spaces:
@@ -974,6 +1016,8 @@ class Bridge:
                     return self.reply(row, HINTS.get(exc.code, exc.code)) or True
             return self.reply(row, "팀 협업은 discord spaces로 전체 채팅을 설정한 뒤 사용하세요.") or True
         if model == "memory_cmd":
+            import mnemopi_store
+
             memory_owner = "discord_" + self.bot.bot_id if self.spaces else "owner"
             tokens = prompt.split(maxsplit=1)
             act = tokens[0].lower() if tokens else "recall"
@@ -1059,7 +1103,7 @@ class Bridge:
             job = self.call("hub_delegate", {"key": self.key(row["mid"]), **request})
         except Problem as exc:
             if exc.code in SAFE_ERRORS:
-                return self.reply(row, SAFE_ERRORS[exc.code])
+                return self.reply(row, self._unavailable(row, exc.code))
             return self.store.move(row, "held", prompt=None, error="hub_submission_unconfirmed")
         self.validate_job(row, job)
         self.store.move(row, "waiting", prompt=None, job=job["id"])
@@ -1081,6 +1125,8 @@ class Bridge:
 
     def _auto_summary(self, job):
         def name(model):
+            if self.spaces and self.bot.models[0] == "auto" and model in discord_setup.TEAM_MODELS:
+                return model
             return model if model in self.bot.models and model != "auto" else "비공개 서비스"
 
         steps = []
@@ -1094,8 +1140,16 @@ class Bridge:
         steps.append("대체 경로 없음" if exhausted else f"{name(job['model'])} 선택")
         return "auto → " + " → ".join(steps)
 
+    def _unavailable(self, row, code):
+        text = SAFE_ERRORS[code]
+        if self.spaces and row["model"] != "auto" and "auto" in self.bot.models:
+            text += " 전용 채팅에서 다른 서비스로 보내려면 `auto 질문`으로 새로 요청하세요."
+        return text
+
     def _stopped(self, row, job):
         reason = _JOB_STOPS.get(job["state"], "처리가 중단됐습니다.")
+        if job["state"] in ("failed", "blocked") and job.get("error") in SAFE_ERRORS:
+            reason = self._unavailable(row, job["error"])
         if job.get("error") in ("modu_gateway_auth", "gemini_gateway_auth"):
             reason = "로컬 게이트웨이 키를 확인하고 연결을 복구한 다음 허브의 경로 보류를 해제하세요."
         if row["model"] == "auto" and job["state"] == "blocked" and job.get("error") == "no_healthy_route":
@@ -1104,14 +1158,14 @@ class Bridge:
         return self.reply(row, f"{reason} 자동 재전송하지 않습니다.\n작업 확인 · `python3 -B bothub.py get {job['id']}`",
                           heading=heading)
 
-    def poll(self, row):
-        job = self.call("hub_result", {"id": row["job"], "wait": 0})
+    def poll(self, row, *, wait=0):
+        job = self.call("hub_result", {"id": row["job"], "wait": wait})
         self.validate_job(row, job)
         if job["state"] == "completed":
             out_text = str(job.get("output") or "")
             ask_form = decisions.parse_ask_form(out_text)
             if ask_form:
-                dec = decisions.DecisionStore(self.home).create(
+                dec = self._decisions.create(
                     ask_form["title"], ask_form["questions"], summary=ask_form["summary"],
                     tier=ask_form["tier"], author=row["model"], owner_id=self.bot.owner_id,
                     platform="discord", channel_id=self.channel, job_id=row["job"],
@@ -1131,7 +1185,9 @@ class Bridge:
             return self.reply(row, out_text, heading=heading)
         if job["state"] in FINAL:
             return self._stopped(row, job)
-        self.store.move(row, "waiting")
+        if not wait:
+            # Rotate a batch fairly. A single long-polling job is already journaled.
+            self.store.move(row, "waiting")
 
     def post(self, row):
         chunks = parts(row["model"], row["output"])
@@ -1157,14 +1213,16 @@ class Bridge:
         if not isinstance(receipt, dict) or not ident(receipt.get("id")):
             return self.store.move(row, "held", error="unconfirmed_posting")
         self.store.move(row, "confirm", sent=receipt["id"])
+        # Only this in-memory attempt can reuse the rendered parts. Recovery reads the journal.
+        row["chunks"] = chunks
 
     def confirm(self, row, mid=None):
         sent = mid or row["sent"]
         require(ident(sent), "discord_missing_receipt")
-        _, src_ch = self.store.get_rich(row["mid"])
+        rich, src_ch = self.store.get_rich(row["mid"])
         target_ch = src_ch or self.channel
         result = self.http.message(target_ch, sent)
-        chunks = parts(row["model"], row["output"])
+        chunks = row.pop("chunks", None) or parts(row["model"], row["output"])
         author = result.get("author") or {}
         origin = result.get("message_reference") or {}
         require(result.get("id") == sent and result.get("channel_id") == target_ch
@@ -1172,12 +1230,10 @@ class Bridge:
                 and origin.get("message_id") == row["mid"] and origin.get("channel_id", target_ch) == target_ch
                 and result.get("content") == chunks[row["part"]], "discord_receipt_mismatch")
         if row["part"] + 1 == len(chunks):
-            rich, _ = self.store.get_rich(row["mid"])
             if rich and rich.get("archive_after_reply"):
                 require(self.spaces and target_ch in self.spaces.allowed(self.bot.bot_id), "discord_space_scope")
                 self.http.modify_channel(target_ch, archived=True)
             self.store.move(row, "done", sent=sent, output=None, error=None)
-            self.store.settle_owe(row["mid"])
             if not (rich and rich.get("archive_after_reply")) and hasattr(self.http, "add_reaction"):
                 with suppress(Exception):
                     self.http.add_reaction(target_ch, row["mid"], "✅")
@@ -1216,10 +1272,13 @@ class Bridge:
     def tick_governance(self):
         if not (self.home / "decisions.sqlite3").exists():
             return
-        res = decisions.DecisionStore(self.home).tick()
+        res = self._decisions.tick()
         if self.spaces:
-            self._invite_questions()
-            self._close_questions()
+            threads = self.store.question_threads()
+            if threads.get("inviting"):
+                self._invite_questions(threads["inviting"])
+            if threads.get("questions"):
+                self._close_questions(threads["questions"])
             return
         for dec in res["auto_settled"]:
             if dec.get("platform") != "discord" or dec.get("channel_id") != self.channel:
@@ -1229,11 +1288,17 @@ class Bridge:
                 self.http.post(dec.get("channel_id") or self.channel, None,
                                f"⏱️ 180초 경과 자동 결정 (`{dec['id'][:8]}`): {dec['title']} -> `{dec['answers']}`", nonce)
 
-    def process(self, stop=None):
+    def process(self, stop=None, *, gateway=False):
         self.tick_governance()
-        steps = (("queued", self.submit), ("round", lambda row: discord_spaces.advance_round(self, row)),
-                 ("waiting", self.poll), ("reply", self.post), ("confirm", self.confirm))
         rows = self.store.pull()
+        # Only scan() can queue work while listen() holds the exclusive writer lease.
+        self._idle = not rows and not self.mirror_threads
+        # Wait on the hub's receipt notification instead of sleeping through a
+        # completed reply. Yield to new Gateway input within one second, and
+        # never serialize a batch behind its first unfinished job.
+        wait = 1 if gateway and len(rows) == 1 and not self.mirror_threads else 0
+        steps = (("queued", self.submit), ("round", lambda row: discord_spaces.advance_round(self, row)),
+                 ("waiting", lambda row: self.poll(row, wait=wait)), ("reply", self.post), ("confirm", self.confirm))
         if any(r["state"] == "waiting" for r in rows) and hasattr(self.http, "typing"):
             if time.monotonic() - self._last_typing >= 8.0:
                 self._last_typing = time.monotonic()
@@ -1266,6 +1331,7 @@ class Bridge:
                 self.store.move(row, "held", prompt=None, error="discord_validation_failed")
         if stop is None or not stop.is_set():
             self.mirror()
+        return bool(wait and rows[0]["state"] == "waiting")
 
 
 def show(bot, event, **fields):
@@ -1274,23 +1340,39 @@ def show(bot, event, **fields):
                      ensure_ascii=False), file=sys.stderr, flush=True)
 
 
-def listen(bridge, stop, interval):
+@sqlite_session.session()
+def listen(bridge, stop, interval, *, wake=None):
     ready = False
     delay = interval
-    wake = threading.Event()
+    if wake is None:
+        wake = threading.Event()
     gw = None
     if getattr(bridge.bot, "gateway", False) and hasattr(bridge.http, "gateway_bot"):
         import ws_client
 
         def on_dispatch(ev_name, data):
+            if ev_name in ("READY", "RESUMED"):
+                with bridge._dirty_lock:
+                    bridge._refresh_at = 0.0
+                wake.set()
+                return
             if data.get("guild_id") != bridge.bot.guild_id:
                 return
             if ev_name == "INTERACTION_CREATE":
                 with suppress(Problem, DiscordError):
                     bridge.handle_interaction(data)
-            elif ev_name == "MESSAGE_CREATE" and data.get("author", {}).get("id") == bridge.bot.owner_id:
+            elif ev_name == "MESSAGE_CREATE":
+                room = data.get("channel_id")
+                author = data.get("author")
+                if (not isinstance(author, dict) or author.get("id") != bridge.bot.owner_id
+                        or not ident(room) or not bridge.spaces and not bridge.follow_threads and room != bridge.channel):
+                    return
+                mentions = data.get("mentions")
+                if (not bridge.follow_threads and isinstance(mentions, list) and mentions
+                        and not any(isinstance(u, dict) and u.get("id") == bridge.bot.bot_id for u in mentions)):
+                    return
                 with bridge._dirty_lock:
-                    bridge._dirty.add(data.get("channel_id"))
+                    bridge._dirty.add(room)
             else:
                 return
             wake.set()
@@ -1299,6 +1381,7 @@ def listen(bridge, stop, interval):
         threading.Thread(target=gw.run_forever, daemon=True, name="discord-gw-" + bridge.bot.bot_id[-6:]).start()
     try:
         while not stop.is_set():
+            next_delay = interval
             try:
                 if not ready:
                     bridge.begin()
@@ -1306,14 +1389,22 @@ def listen(bridge, stop, interval):
                     ready = True
                 if stop.is_set():
                     return
-                bridge.scan()
+                online = gw is not None and gw.wait_ready(0)
+                bridge.scan(gateway=online)
                 if not stop.is_set():
-                    bridge.process(stop)
+                    if bridge._idle:
+                        bridge.tick_governance()
+                    else:
+                        started = time.monotonic()
+                        if bridge.process(stop, gateway=online):
+                            next_delay = max(.05, 1.0 - (time.monotonic() - started))
                 delay = interval
             except DiscordError as exc:
                 if exc.code in ("discord_unauthorized", "discord_forbidden", "discord_invalid_token"):
                     show(bridge.bot, exc.code)
                     return
+                with bridge._dirty_lock:
+                    bridge._refresh_at = 0.0
                 delay = max(exc.retry_after, min(60, 2 * delay)) if exc.retry_after else min(60, 2 * delay)
                 show(bridge.bot, exc.code, delay=delay)
             except Problem as exc:
@@ -1329,7 +1420,7 @@ def listen(bridge, stop, interval):
                 if delay > interval:
                     stop.wait(delay)
                 else:
-                    wake.wait(delay)
+                    wake.wait(next_delay)
                 wake.clear()
             else:
                 stop.wait(delay)
@@ -1437,6 +1528,14 @@ def execute(api, home, action, **args):
                 raise Problem(503, exc.code) from None
         call("hub_status", {})
         stop = threading.Event()
+        finished = threading.Semaphore(0)
+
+        def run(bridge: Bridge, wake: threading.Event) -> None:
+            try:
+                listen(bridge, stop, args["interval"], wake=wake)
+            finally:
+                finished.release()
+
         threads = []
         for bot in bots:
             if args.get("gateway") and not bot.gateway:
@@ -1448,16 +1547,19 @@ def execute(api, home, action, **args):
             bridge.spaces = teams.get(bot.guild_id)
             bridge.single_bot = sum(b.guild_id == bot.guild_id for b in bots) == 1
             bridge.shared_bot = bool(source)
-            threads.append(threading.Thread(target=listen, args=(bridge, stop, args["interval"]), daemon=True))
+            wake = threading.Event()
+            threads.append((threading.Thread(target=run, args=(bridge, wake), daemon=True), wake))
         try:
-            for t in threads:
+            for t, _ in threads:
                 t.start()
-            while any(t.is_alive() for t in threads):
-                time.sleep(0.4)
+            for _ in threads:
+                finished.acquire()
             raise Problem(503, "discord_listeners_stopped")
         finally:
             stop.set()
+            for _, wake in threads:
+                wake.set()
             until = time.monotonic() + 22
-            for t in threads:
+            for t, _ in threads:
                 if t.ident is not None:
                     t.join(max(0, until - time.monotonic()))

@@ -16,6 +16,7 @@ import uuid
 from contextlib import closing, contextmanager, nullcontext
 
 import conversation
+from bothub_native import native
 from omation_memory import ConversationMemory
 
 from providers import (ACCOUNT_ID, GatewayAuthError, Providers, account_configs, dots_ready, fixed_account,
@@ -658,6 +659,8 @@ def fingerprint(request, peers=()):
 
 
 def _fingerprint(fields, thread, share):
+    if native is not None:
+        return native.fingerprint(fields, thread, share)
     return digest(fields) if thread is None else digest([*fields, thread, share])
 
 
@@ -730,8 +733,8 @@ class _HTTPPool:
         conn.close()
 
 
-_POOL = _HTTPPool()
-atexit.register(_POOL.close)
+_POOL = _HTTPPool() if native is None else None
+atexit.register(_POOL.close if native is None else native.close_idle)
 
 
 def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None, device_transport=None,
@@ -761,6 +764,17 @@ def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None
     if key:
         headers["Idempotency-Key"] = key
     timeout = 6 + wait
+    if native is not None:
+        body = None if payload is None else json.dumps(payload).encode()
+        try:
+            status, raw = native.exchange(port, path, headers, timeout, body)
+        except ConnectionRefusedError:
+            if body is not None and path == "/v1/jobs":
+                raise Problem(503, "preflight_unavailable") from None
+            raise
+        data = _read_json(raw)
+        require(token not in json.dumps(data), "upstream_secret", 502)
+        return status, data
     # Only idempotent GET reads may evict and reopen a stale keep-alive socket. POSTs NEVER retry.
     for attempt in range(2 if payload is None else 1):
         try:
@@ -1243,6 +1257,7 @@ class Hub:
             for account in account_configs(m, routes.settings.get(m,{})):
                 self.wake[m,account] = threading.Event()
         self.cond = threading.Condition()
+        self.receipts = native.Receipts() if native is not None else None
         self.inboxes = {name:threading.Condition() for name in ("owner",*PRODUCTS,*self.peers)}
         self.local = threading.local()
         # Long status reads open on each sibling, and the dispatchers that found no slot free.
@@ -1275,7 +1290,7 @@ class Hub:
             for statement in (*ADDED_SCHEMA,*conversation.SCHEMA):
                 db.execute(statement)
         self.conversations = ConversationMemory(self)
-        self.conversations.flush()
+        self.conversations.replay()
 
     @contextmanager
     def _connection(self):
@@ -1366,14 +1381,15 @@ class Hub:
 
     def _view(self,db,row,sender):
         out=visible(row)
-        route=db.execute("SELECT history FROM auto_routes WHERE job=?", (row["id"],)).fetchone()
-        if route:
-            out.update(requested_model="auto", route_history=json.loads(route[0]))
+        history, thread = db.execute("""SELECT (SELECT history FROM auto_routes WHERE job=?1),
+                                                 (SELECT thread FROM thread_jobs WHERE job=?1)""",
+                                     (row["id"],)).fetchone()
+        if history is not None:
+            out.update(requested_model="auto", route_history=json.loads(history))
         if sender=="owner" and row["account"] is not None:
             out["account"] = row["account"]
-        link=db.execute("SELECT thread FROM thread_jobs WHERE job=?",(row["id"],)).fetchone()
-        if link:
-            out["thread"]=link[0]
+        if thread is not None:
+            out["thread"]=thread
         return out
 
     @staticmethod
@@ -1398,9 +1414,19 @@ class Hub:
         reserve=len(json.dumps({"omitted":total}))+1 if total else 0
         used=sum(len(line.encode())+1 for line in pinned)
         require(max(0,used+reserve-1)<=room,"shared_prompt_too_large",413)
-        lines=[]
         # Stop at the first post that does not fit, so the cost follows the budget, not the thread.
-        for row in db.execute(conversation.POSTS+"WHERE p.thread=? ORDER BY p.seq DESC",(info["id"],)):
+        rows = db.execute(conversation.POSTS+"WHERE p.thread=? ORDER BY p.seq DESC",(info["id"],))
+        budget = room - used - reserve + 1
+        lines = (native.context_lines(rows, budget, CONTEXT_POST_BYTES) if native is not None
+                 else Hub._context_lines(rows, budget))
+        omitted=total-len(lines)
+        marker=[json.dumps({"omitted":omitted})] if omitted else []
+        return header+"\n".join(pinned+marker+lines[::-1])+footer+prompt
+
+    @staticmethod
+    def _context_lines(rows, budget):
+        lines = []
+        for row in rows:
             entry={"seq":row["seq"],"from":row["author"],"kind":row["kind"]}
             if row["recipient"]:
                 entry["to"]=row["recipient"]
@@ -1414,15 +1440,18 @@ class Hub:
             entry["text"]=clip(row["body"],CONTEXT_POST_BYTES)
             line=json.dumps(entry,ensure_ascii=False)
             size=len(line.encode())+1
-            if used+reserve+size-1>room:
+            if size > budget:
                 break
             lines.append(line)
-            used+=size
-        omitted=total-len(lines)
-        marker=[json.dumps({"omitted":omitted})] if omitted else []
-        return header+"\n".join(pinned+marker+lines[::-1])+footer+prompt
+            budget -= size
+        return lines
 
-    def notify(self):
+    def notify(self, job=None):
+        if self.receipts is not None:
+            self.receipts.publish(job)
+        self._notify_streams()
+
+    def _notify_streams(self):
         with self.cond:
             self.cond.notify_all()
         if self.stop.is_set():
@@ -1708,7 +1737,7 @@ class Hub:
                            (uid, json.dumps(remaining), json.dumps(history)))
             out=self._view(db,self._get(db,sender,uid),sender)
         self._wake(model,account)
-        self.notify()
+        self._notify_streams()
         return out,True
 
     @staticmethod
@@ -1720,7 +1749,11 @@ class Hub:
 
     def get(self,sender,uid,wait=0):
         until=time.monotonic()+wait
-        with self.cond if wait else nullcontext():
+        watch = None
+        if wait and self.receipts is not None:
+            require(isinstance(uid, str) and re.fullmatch("[a-f0-9-]{36}",uid), "invalid_id")
+            watch = self.receipts.watch(uid)
+        with self.cond if wait and watch is None else nullcontext():
             while True:
                 with self.tx(write=False) as db:
                     out=self._view(db,self._get(db,sender,uid),sender)
@@ -1728,7 +1761,7 @@ class Hub:
                 # A stopping hub answers its waiters at once with what is stored.
                 if out["state"] in FINAL or left<=0 or self.stop.is_set():
                     return out
-                self.cond.wait(left)
+                (watch or self.cond).wait(left)
 
     def runs(self,sender,uid,after=0):
         """The commands a delegated job ran in its project folder and how each ended, oldest first,
@@ -1754,7 +1787,7 @@ class Hub:
             db.execute("UPDATE jobs SET state='cancelled',ended_at=?,prompt=NULL WHERE id=?",
                        (int(time.time()),uid))
         self._wake(row["model"],row["account"])
-        self.notify()
+        self.notify(uid)
         if row["state"]=="running":
             self._cancel_external(row)
         return self.get(sender,uid)
@@ -1848,7 +1881,7 @@ class Hub:
                 state = outcome
                 self._hold(db, peer, state)
         if outcome == "completed":
-            self.conversations.flush()
+            self.conversations.flush_async()
         if outcome == "completed" and output and (self.path.parent / "memories").is_dir():
             try:
                 import mnemopi_store
@@ -1953,11 +1986,11 @@ class Hub:
                            (seq,to,reply_to,sender,idem))
                 if to is not None or reply_to is not None:
                     db.execute("INSERT INTO address_hops(seq,hops) VALUES(?,?)", (seq, hops))
-        self.notify()
+        self._notify_streams()
         if to is not None:
             with self.inboxes[to]:
                 self.inboxes[to].notify_all()
-        self.conversations.flush()
+        self.conversations.flush_async()
         result = {"thread":thread,"seq":seq}
         if to is not None or reply_to is not None:
             result["hops"] = hops
@@ -1979,7 +2012,7 @@ class Hub:
                            (thread,text,now))
             db.execute("UPDATE threads SET updated_at=max(updated_at,?) WHERE id=?",(now,thread))
             out=conversation.summary(self._thread(db,sender,thread),brief=True)
-        self.notify()
+        self._notify_streams()
         return out
 
     def auto_key(self,sender,request):
@@ -2042,7 +2075,7 @@ class Hub:
             removed=db.execute("DELETE FROM posts WHERE thread=?",(thread,)).rowcount
             db.execute("DELETE FROM thread_jobs WHERE thread=?",(thread,))
             db.execute("DELETE FROM threads WHERE id=?",(thread,))
-        self.notify()
+        self._notify_streams()
         return {"thread":thread,"deleted":True,"posts":removed}
 
     def read(self,sender,thread=None,after=0,wait=0,*,inbox=False):
@@ -2375,7 +2408,7 @@ class Hub:
             db.execute("UPDATE auto_routes SET remaining=?,history=? WHERE job=?",
                        (json.dumps(rest), json.dumps(history), uid))
         self._wake(dest, account)
-        self.notify()
+        self._notify_streams()
         return True
 
     def _record_hold(self, db, row, result):
@@ -2395,15 +2428,15 @@ class Hub:
         refused=False
         can_advance=False
         with self.tx(write=False) as db:
-            discord = db.execute("SELECT 1 FROM discord_jobs WHERE job=?", (row["id"],)).fetchone() is not None
+            discord, automatic = db.execute("""SELECT EXISTS(SELECT 1 FROM discord_jobs WHERE job=?1),
+                                                     EXISTS(SELECT 1 FROM auto_routes WHERE job=?1)""",
+                                            (row["id"],)).fetchone()
         sending=row
         try:
             self.access(row["sender"],model,row["workspace"])
             pin={"account":row["account"]} if row["account"] is not None else {}
-            if send and model in SINGLES and "key_file" in self.routes.settings.get(model, {}):
-                with self.tx(write=False) as db:
-                    if db.execute("SELECT 1 FROM auto_routes WHERE job=?", (row["id"],)).fetchone():
-                        pin["require_ready"] = True
+            if automatic and send and model in SINGLES and "key_file" in self.routes.settings.get(model, {}):
+                pin["require_ready"] = True
             binding=self.routes.precheck(model,row["workspace"],**pin) if send else self.routes.binding(model,**pin)
             if send and model=="gemini" and ":" not in row["route"]:
                 # Release 1.4.0 kept no pool with a job for one fixed account. It is still sent, and
@@ -2425,8 +2458,9 @@ class Hub:
                 result={"state":"blocked" if send else "uncertain","error":code}
         else:
             try:
-                if self.get("owner",row["id"])["state"]!=expected:
-                    return False
+                with self.tx(write=False) as db:
+                    if not db.execute("SELECT 1 FROM jobs WHERE id=? AND state=?", (row["id"],expected)).fetchone():
+                        return False
                 if row["deadline"]<=int(time.time()):
                     unsent=send or self._cancel_external(row)
                     result={"state":"expired" if unsent else "uncertain","error":"deadline"}
@@ -2466,15 +2500,15 @@ class Hub:
             except Problem:
                 # No eligible replacement. Record the original refusal and hold normally.
                 pass
-        done=self._record(row,expected,result,refused)
+        done=self._record(row,expected,result,refused,discord=discord)
         if done is not None:
             return done
         # A running receipt reached the write lock too late. Cancel outside the transaction.
         unsent=self._cancel_external({**row,"handle":result["handle"]})
         result={"state":"expired" if unsent else "uncertain","error":"deadline" if unsent else "late_receipt"}
-        return self._record(row,expected,result,False)
+        return self._record(row,expected,result,False,discord=discord)
 
-    def _record(self,row,expected,result,refused):
+    def _record(self,row,expected,result,refused,*,discord):
         model,state,send=row["model"],result["state"],expected=="sending"
         with self.tx() as db:
             now=int(time.time())
@@ -2502,14 +2536,15 @@ class Hub:
                 self._record_hold(db, row, result)
         if not changed and send and state=="running":
             self._cancel_external({**row,"handle":result["handle"]})
-        if changed and (send or state in FINAL):
-            self.notify()
+        if changed and state in FINAL:
+            self.notify(row["id"])
+        elif changed and send:
+            self._notify_streams()
+        if discord:
+            return state in FINAL
         if changed and state == "completed":
-            self.conversations.flush()
+            self.conversations.flush_async()
         if changed and state == "completed" and result.get("output") and (self.path.parent / "memories").is_dir():
-            with self.tx(write=False) as db:
-                if db.execute("SELECT 1 FROM discord_jobs WHERE job=?", (row["id"],)).fetchone():
-                    return True
             try:
                 import mnemopi_store
                 mnemopi_store.retain(self.path.parent, model,
@@ -2571,8 +2606,9 @@ class Hub:
             return max(.05,min(first,last[0]+18000)-now) if last else .05
 
     def run(self,model,account=None):
+        import mnemopi_store
         signal=self.wake[model,account] if account is not None else self.wake[model]
-        with self.session():
+        with self.session(), mnemopi_store.session():
             while not self.stop.is_set():
                 signal.clear()
                 if not self.step(model,account) and not self.stop.is_set():

@@ -70,7 +70,10 @@ def measure(sibling, jobs, poll):
             proc.stdout.readline()
             owner = {"port": owner_port, "enabled": True, "key_file": str(state / "owner.key")}
             agent = {"port": worker_port, "key_file": str(state / f"{prod}.key")}
-            hub = core.Hub(root / "hub.sqlite3", core.Routes({model: owner}), cap=10000, create=True)
+            # The benchmark's synthetic messages must never enter a user's archive.
+            from unittest.mock import patch
+            with patch.dict(os.environ, HOME=str(root)):
+                hub = core.Hub(root / "hub.sqlite3", core.Routes({model: owner}), cap=10000, create=True)
             for target, extra in ((hub.run, (model,)), (synthetic_worker, (agent, stop, poll))):
                 threading.Thread(target=target, args=extra, daemon=True).start()
             samples = []
@@ -84,6 +87,8 @@ def measure(sibling, jobs, poll):
                         raise SystemExit("Unexpected job state: " + done["state"])
                     samples.append(time.perf_counter() - begin)
             total = time.perf_counter() - started
+            if not hub.conversations.drain(timeout=10):
+                raise SystemExit("Memory delivery still pending")
         finally:
             stop.set()
             proc.terminate()

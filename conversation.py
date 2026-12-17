@@ -5,6 +5,8 @@ import json
 import sqlite3
 from typing import Final, TypedDict
 
+from bothub_native import native
+
 
 SCHEMA: Final = (
     """CREATE TABLE IF NOT EXISTS addresses(
@@ -96,7 +98,8 @@ def page(rows: list[sqlite3.Row], after: int, *, inbox: bool, max_hops: int = 6)
             item["thread"] = row["thread"]
             limit = row["limit_hops"] if "limit_hops" in keys and row["limit_hops"] is not None else max_hops
             item["auto_wake_allowed"] = row["author"] == "owner" or item.get("hops", 0) < limit
-        size += len(json.dumps(json.dumps(item, ensure_ascii=False), ensure_ascii=False).encode()) + 1
+        line = json.dumps(item, ensure_ascii=False)
+        size += (native.quoted_size(line) if native is not None else len(json.dumps(line, ensure_ascii=False).encode())) + 1
         if posts and size > READ_BYTES:
             break
         posts.append(item)

@@ -52,7 +52,7 @@ def guide() -> dict:
             "Developer Portal의 New Application에서 공용 봇 1개 또는 팀 봇 6개를 만드세요.",
             "Installation에서 Guild Install을 사용하세요. General Information의 Application ID가 봇 ID입니다.",
             "Bot 탭의 봇 토큰은 비밀번호 관리자에 보관하세요. Reset Token은 기존 토큰을 무효화합니다.",
-            "Privileged Gateway Intents는 모두 꺼 두세요. 지정된 소유자가 직접 멘션한 메시지만 처리합니다.",
+            "전용 채팅과 담당 작업에서 멘션 없이 대화하려면 Bot 탭의 Message Content Intent를 켜세요. 전체 채팅에서는 봇을 멘션하세요.",
             "Discord 사용자 설정 → 고급 → 개발자 모드를 켜고 본인, 서버, 채널의 ID를 복사하세요.",
             "python3 -B bothub.py discord setup을 본인 터미널에서 실행하세요. 토큰은 숨김 입력란에만 넣으세요.",
             "출력된 봇별 초대 링크에서 서버와 권한을 확인하세요. 봇의 채널 접근은 전용 채널로 제한하세요.",

@@ -1,0 +1,41 @@
+[workspace]
+members = ["native-cli"]
+default-members = [".", "native-cli"]
+resolver = "3"
+
+[package]
+name = "bothub-runtime"
+version = "1.10.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "_bothub"
+crate-type = ["cdylib"]
+
+[dependencies]
+httparse = "1.10"
+pyo3 = { version = "0.29.2", features = ["abi3-py310", "extension-module"] }
+regex = "1"
+serde = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.11.3"
+
+[build-dependencies]
+pyo3-build-config = "0.29.2"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

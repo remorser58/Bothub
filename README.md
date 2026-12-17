@@ -18,6 +18,17 @@ CLI 오케스트레이터가 Dots, Claude Duet, Meta Muse, Pickle, Keyring, Gemi
 
 Bot Hub의 작업과 채팅 모델에 `dots2api`, `Duet2api`, `Muse2api`, `Pickle2api`, `Keyring2api`, `gemini2api`, `modu2api`, 긴 이름(`dotomation`, `duetomation`, `musemation`, `picklimation`, `keyrimation`, `gemination`, `modutomation`), 스마트 라우팅 `auto`, 또는 등록된 외부 피어 ID(`horon` 등)를 쓸 수 있습니다. Bot Hub에 중앙 추론 모델은 없습니다. 모델 호출, 앱에서 발생하는 사용량, 별도 오케스트레이터의 추론 비용은 해당 서비스에 귀속됩니다.
 
+## Rust 빌드로 실행하기
+
+이 소스 트리에서 CPython 3.10 이상과 Rust 1.88 이상을 사용해 빌드합니다. 빌드할 때 사용한 Python에서 서비스 설정과 기존 작업 기록을 그대로 읽을 수 있습니다.
+
+```sh
+PYO3_PYTHON=python3 cargo build --release --locked
+./target/release/bothub --help
+```
+
+허브를 다시 시작하면 로컬 통신과 작업 알림에 Rust 모듈을 사용합니다. 실행 중인 허브에서 `./target/release/bothub status`로 경로별 상태를 확인하세요. `python3 -B bothub.py`로 시작한 경우에도 빌드된 실행 파일이 있으면 조회, 제출, 취소, MCP 명령을 Rust로 처리합니다. 설정과 서비스 관리는 Python에서 실행합니다. Python으로만 실행하려면 `BOTHUB_NATIVE=0 python3 -B bothub.py status`처럼 지정하세요.
+
 ## Discord와 Slack에서 시작하기
 
 **[Discord 팀 공간과 복구 안내](DISCORD.md)** · **[Slack 설정과 미러링 안내](SLACK.md)**
@@ -35,7 +46,7 @@ Discord가 받는 권한은 소유자 한 명의 텍스트 요청으로 제한�
 
 ## 일곱 제품을 한 번에 설치하기
 
-[Bot Hub 릴리즈](https://github.com/remorser58/Bothub/releases/latest)에서 `bothub-stack-1.9.0.zip`을 받으세요. 압축을 푼 뒤 `bothub` 폴더에서 실행합니다. macOS 또는 Linux와 Python 3.10 이상이 필요합니다.
+[Bot Hub 릴리즈](https://github.com/remorser58/Bothub/releases/latest)에서 `bothub-stack-1.10.0.zip`을 받으세요. 압축을 푼 뒤 `bothub` 폴더에서 실행합니다. macOS 또는 Linux와 Python 3.10 이상이 필요합니다.
 
 ```sh
 python3 -B bothub.py setup --start

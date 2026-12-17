@@ -1,17 +1,37 @@
 """Bot Hub. Named routes stay pinned. Explicit auto jobs may switch on a confirmed refusal."""
+import os
+import sys
+
+def _exec_client(args: list[str]) -> None:
+    """Keep existing launcher paths without importing the server for short commands."""
+    if not args or os.getenv("BOTHUB_NATIVE_CLI") == "0" or os.getenv("BOTHUB_NATIVE") == "0":
+        return
+    pos = 2 if args[0] == "--as-peer" else int(args[0].startswith("--as-peer="))
+    if pos >= len(args) or args[pos] not in {
+        "ask", "submit", "status", "jobs", "get", "cancel", "runs", "usage", "mcp", "inbox",
+    }:
+        return
+    root = os.path.dirname(os.path.realpath(__file__))
+    cli = os.path.join(root, "target", "release", "bothub")
+    if os.path.isfile(cli) and os.access(cli, os.X_OK):
+        env = dict(os.environ, BOTHUB_ROOT=root, BOTHUB_PYTHON=sys.executable)
+        os.execve(cli, [cli, *args], env)
+
+
+if __name__ == "__main__":
+    _exec_client(sys.argv[1:])
+
 import argparse
 from contextlib import ExitStack, contextmanager
 import fcntl
 import http.client
 import sqlite3
 import json
-import os
 from pathlib import Path
 import re
 import secrets
 import signal
 import stat
-import sys
 import threading
 import time
 import urllib.parse
@@ -21,6 +41,7 @@ from providers import account_configs, fixed_account, valid_account, _read_json,
 from protocol import rpc, check, peer_spec
 from web import Endpoint, LIMIT
 from sources import SourceError
+from bothub_native import native
 
 
 OPTIONAL_ROUTES = (*DEVICE_MODELS, "modu")
@@ -267,9 +288,16 @@ def start(home,host,*,providers=None,keyless=False):
             peers={name:token for name,token in auth.items() if name!="owner"}
             services.append(stack.enter_context(listener(peer_port,hub,peers,False,host)))
         hub.recover()
+        # Disabled routes cannot admit new work. Keep their workers only if
+        # they still owe an outcome for a job accepted before a restart.
+        with hub.tx(write=False) as db:
+            pending = {r[0] for r in db.execute(
+                "SELECT DISTINCT model FROM jobs WHERE state IN ('queued','running')")}
         workers=[threading.Thread(target=hub.run,args=(m,account),
                                   name=f"{m}-{account}" if account is not None else m,daemon=True)
-                 for m in PRODUCTS if m not in hub.peers for account in (hub.routes.accounts(m) or (None,))]
+                 for m in PRODUCTS if m not in hub.peers
+                 and (m in pending or hub.routes.settings[m].get("enabled", True))
+                 for account in (hub.routes.accounts(m) or (None,))]
         for srv in services:
             reader=threading.Thread(target=srv.serve_forever,daemon=True)
             reader.start()
@@ -292,6 +320,7 @@ def start(home,host,*,providers=None,keyless=False):
             owner.drain(1)
             for t in workers:
                 t.join(.25)
+            hub.conversations.drain(timeout=2.0)
 
 
 def send(home,user,path,body=None,key=None,wait=0):
@@ -302,23 +331,28 @@ def send(home,user,path,body=None,key=None,wait=0):
     if key is not None:
         require(isinstance(key,str) and re.fullmatch("[a-zA-Z0-9._:-]{1,96}",key),"invalid_idempotency_key")
         headers["Idempotency-Key"]=key
-    conn=http.client.HTTPConnection("127.0.0.1",port,timeout=wait+12)
     try:
-        conn.request("GET" if body is None else "POST",path,body=None if body is None else
-                     json.dumps(body,ensure_ascii=False,allow_nan=False).encode(),headers=headers)
-        response=conn.getresponse()
-        raw=response.read(LIMIT+1)
+        payload = None if body is None else json.dumps(body,ensure_ascii=False,allow_nan=False).encode()
+        # Python signal handlers must be able to interrupt a foreground long poll.
+        if native is not None and not (wait and threading.current_thread() is threading.main_thread()):
+            status, raw = native.exchange(port, path, headers, wait+12, payload)
+        else:
+            conn=http.client.HTTPConnection("127.0.0.1",port,timeout=wait+12)
+            try:
+                conn.request("GET" if body is None else "POST",path,body=payload,headers=headers)
+                response=conn.getresponse()
+                status, raw = response.status, response.read(LIMIT+1)
+            finally:
+                conn.close()
         require(len(raw)<=LIMIT and token.encode() not in raw,"bad_response",502)
         result=_read_json(raw)
-        if response.status not in (200,201):
+        if status not in (200,201):
             code=result.get("error",{}).get("code")
-            raise Problem(response.status,code if isinstance(code,str) and
+            raise Problem(status,code if isinstance(code,str) and
                           re.fullmatch("[a-z0-9_]{1,80}",code) else "upstream_error")
         return result
     except (OSError,ValueError,http.client.HTTPException,RecursionError,TypeError,AttributeError):
         raise Problem(503,"connection_or_reply_unconfirmed") from None
-    finally:
-        conn.close()
 
 
 def call(home,user,name,args):
@@ -429,16 +463,22 @@ def main():
     svc_cmd.add_argument("--target",choices=("launchd","systemd"),required=True)
     svc_cmd.add_argument("--out")
     cmds.add_parser("mcp").add_argument("--room", help="Default thread for posting notes.")
-    import onboarding
-    onboarding.arguments(cmds)
-    import management
-    management.arguments(cmds)
-    import discord_bridge
-    discord_bridge.register(cmds)
-    import slack_bridge
-    slack_bridge.register(cmds)
-    import peer_wake
-    peer_wake.register(cmds)
+    # Avoid importing both chat stacks, setup and peer tools in every daemon.
+    daemon = sys.argv[1] if len(sys.argv)>1 and sys.argv[1] in {"up", "serve", "discord", "slack"} else None
+    if daemon is None:
+        import onboarding
+        onboarding.arguments(cmds)
+        import management
+        management.arguments(cmds)
+    if daemon in (None, "discord"):
+        import discord_bridge
+        discord_bridge.register(cmds)
+    if daemon in (None, "slack"):
+        import slack_bridge
+        slack_bridge.register(cmds)
+    if daemon is None:
+        import peer_wake
+        peer_wake.register(cmds)
     usage=cmds.add_parser("duet-usage",help="Duet의 두 사용량 한도를 로컬에서 확인합니다.")
     usage.add_argument("--record",action="store_true",help="Claude 사용량 화면에서 복사한 두 항목을 표준 입력으로 받습니다.")
     cmds.add_parser("peer-spec").add_argument("host",type=str.lower)
