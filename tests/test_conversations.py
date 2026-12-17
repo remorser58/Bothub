@@ -11,7 +11,7 @@ from tests.loopback import ForegroundHub
 
 
 class ConversationTests(ForegroundHub):
-    bots = ("dots", "gemini", "modu", "duet", "muse", "cataly", "superagent", "openbot", "keyring", "pickle")
+    bots = ("dots", "gemini", "gemini-agent", "modu", "duet", "muse", "cataly", "superagent", "openbot", "keyring", "pickle")
 
     def setUp(self) -> None:
         super().setUp()

@@ -44,7 +44,7 @@ from sources import SourceError
 from bothub_native import native
 
 
-OPTIONAL_ROUTES = (*DEVICE_MODELS, "modu")
+OPTIONAL_ROUTES = (*DEVICE_MODELS, "gemini-agent", "modu")
 DEFAULTS = {
     "duet":{"enabled":True,"port":8087,"key_file":"~/.duetomation/owner.key"},
     "muse":{"enabled":True,"port":8089,"key_file":"~/.musemation/owner.key"},
@@ -54,6 +54,8 @@ DEFAULTS = {
             "dot":"REV","project":"bothub"},
     "gemini":{"enabled":False,"port":8083,"model":"gemini-web",
               "key_file":"~/.bothub/gemini.key","timeout":120},
+    "gemini-agent":{"enabled":False,"port":8084,"model":"gemini-agents",
+                    "key_file":"~/.bothub/gemini-agent.key","timeout":600},
     "modu":{"enabled":False,"port":8790,"model":"modu/auto",
             "key_file":"~/.config/modutomation/owner.key","timeout":120},
     "edges":[], "dispatch_cap_5h":25, "chat_wait":30
@@ -198,6 +200,27 @@ def init(home):
             for name in ("owner",*PRODUCTS):
                 with (home/(name+".key")).open("x") as fp:
                     fp.write(secrets.token_urlsafe(32)+"\n")
+        else:
+            hub, tokens, _ = load(home)
+            import peer_setup
+            used = set(tokens.values())
+            for name in OPTIONAL_ROUTES:
+                kp = home / (name + ".key")
+                if name in hub.peers or os.path.lexists(kp) or os.path.lexists(home / f"peer-{name}.key"):
+                    continue
+                try:
+                    peer_setup.require_unused(hub, [name])
+                except Problem:
+                    if hub.routes.settings[name].get("enabled"):
+                        raise
+                    continue
+                token = secrets.token_urlsafe(32)
+                while token in used:
+                    token = secrets.token_urlsafe(32)
+                used.add(token)
+                fd = os.open(kp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                    fp.write(token + "\n")
         load(home)
         return {"ready":True,"home":str(home)}
 
@@ -233,7 +256,7 @@ def doctor(home,targets=None):
             check=hub.routes.backends.probe(name,account=members[0]["account"])
         else:
             check={}
-        if name in ("gemini", "modu") and check.get("error")=="provider_preflight":
+        if name in ("gemini", "gemini-agent", "modu") and check.get("error")=="provider_preflight":
             import stack_setup
             check = stack_setup.diagnosis(home, name, check, cfg)
         if members:

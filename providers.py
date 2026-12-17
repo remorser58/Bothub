@@ -344,12 +344,22 @@ def _gemini(settings, key, instruction, mark_sent, *, token=None, pool=None, che
         return _gemini_request(conn, config, token, pool, check_pool, key, instruction, mark_sent)
 
 
-def _gemini_request(conn, config, token, pool, check_pool, key, instruction, mark_sent):
-    model = _name(config.get("model", "gemini-web"))
+def _gemini_agent(settings, key, instruction, mark_sent, *, token=None):
+    config = _obj(settings)
+    _require(config.get("enabled", True) is True)
+    _require(not config.keys() - {"enabled", "port", "timeout", "key_file", "model"})
+    if token is None:
+        token = _secret(config["key_file"])
+    with _gateway(config, 8084) as conn:
+        return _gemini_request(conn, config, token, None, False, key, instruction, mark_sent, expected_backend="agent")
+
+
+def _gemini_request(conn, config, token, pool, check_pool, key, instruction, mark_sent, *, expected_backend="browser"):
+    model = _name(config.get("model", "gemini-agents" if expected_backend == "agent" else "gemini-web"))
     status, _, cap = _http(conn, config, token)
     if status in (401, 403):
         return {"state": "login_required", "error": "gemini_gateway_auth"}
-    _require(status == 200 and cap.get("backend") == "browser"
+    _require(status == 200 and cap.get("backend") == expected_backend
              and cap.get("object") == "gemination.capabilities")
     replay = _chat_contract(cap)
     if check_pool or pool is not None:
@@ -376,28 +386,34 @@ def _gemini_request(conn, config, token, pool, check_pool, key, instruction, mar
     if pins:
         _require(pins == [config.get("account")])
     if status != 200:
+        declined = not receipt and not headers.get_all("X-Gemination-Dispatch", [])
+        if expected_backend == "agent" and status == 401 and data.get("error") == "unauthorized" and declined:
+            return {"state": "login_required", "error": "gemini_gateway_auth", "rejected": True}
         code = _obj(data.get("error", {})).get("code")
         # A known, completed generation (even a failed one) has a receipt.
         if not _clear_refusal(data):
             return {"state": "uncertain", "error": "gemini_unknown_delivery"}
-        declined = not receipt and not headers.get_all("X-Gemination-Dispatch", [])
+        if expected_backend == "agent" and status == 403 and code == "agent_billing_disabled":
+            return {"state": "failed", "error": "gemini_agent_billing_disabled", **({"rejected": True} if declined else {})}
+        if expected_backend == "agent" and status == 503 and code in ("GEMINI_API_KEY_required", "invalid_agent_configuration"):
+            return {"state": "failed", "error": "gemini_agent_not_configured", **({"rejected": True} if declined else {})}
         if status in (401, 403):
             reason = "gemini_browser_login" if code == "browser_login_required" else "gemini_gateway_auth"
-            if declined and code in ("browser_login_required", "invalid_api_key"):
+            if declined and code in ("browser_login_required", "invalid_api_key", "unauthorized"):
                 return {"state": "login_required", "error": reason, "rejected": True}
             return {"state": "login_required", "error": reason}
         if declined and status == 429:
             if code in ("pool_cooldown", "google_sorry_cooldown", "gemini_error_cooldown"):
                 return {"state": "failed", "error": "gemini_cooldown", "rejected": True}
-            if code in ("quota_exhausted", "quota_exceeded", "waiting_for_quota"):
+            if code in ("quota_exhausted", "quota_exceeded", "waiting_for_quota", "google_agent_http_429"):
                 return {"state": "quota_exhausted", "error": "gemini_limit", "rejected": True}
-            if code in ("browser_busy", "journal_busy", "pool_unavailable"):
+            if code in ("browser_busy", "journal_busy", "pool_unavailable", "agent_busy"):
                 return {"state": "failed", "error": "gemini_busy", "rejected": True}
         if code in ("pool_cooldown", "google_sorry_cooldown", "gemini_error_cooldown"):
             return {"state": "failed", "error": "gemini_cooldown"}
-        if code in ("quota_exhausted", "quota_exceeded", "waiting_for_quota"):
+        if code in ("quota_exhausted", "quota_exceeded", "waiting_for_quota", "google_agent_http_429"):
             return {"state": "quota_exhausted", "error": "gemini_limit"}
-        if code in ("browser_busy", "pool_unavailable", "journal_busy"):
+        if code in ("browser_busy", "pool_unavailable", "journal_busy", "agent_busy"):
             return {"state": "failed", "error": "gemini_busy"}
         if status in (400, 404, 413, 422):
             return {"state": "failed", "error": "gemini_rejected"}
@@ -665,7 +681,7 @@ class Providers:
             cfg = self._member(model, account)
             if model == "gemini" and account is not None:
                 return _gemini(cfg, None, None, None, check_pool=True)
-            fn={"dots":_dots_submit, "gemini":_gemini, "modu":_modu}[model]
+            fn={"dots":_dots_submit, "gemini":_gemini, "gemini-agent":_gemini_agent, "modu":_modu}[model]
             return fn(cfg,None,None,None)
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError,
                 OverflowError, RecursionError, RuntimeError):
@@ -688,6 +704,8 @@ class Providers:
                     pool, members = gemini_pool(cfg)
                     _require(account in members)
                 result = _gemini(cfg, key, instruction, mark_sent, token=token, pool=pool)
+            elif model == "gemini-agent":
+                result = _gemini_agent(cfg, key, instruction, mark_sent, token=token)
             elif model == "modu":
                 result = _modu(cfg, key, instruction, mark_sent, token=token, pool=pool)
             else:

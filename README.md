@@ -14,9 +14,10 @@ CLI 오케스트레이터가 Dots, Claude Duet, Meta Muse, Pickle, Keyring, Gemi
 | `pickle` | [Picklimation](https://github.com/remorser58/Picklimation) | Pickle 로컬/원격 MCP 커넥터 또는 macOS Accessibility · Android ADB · DroidPod(결제/예약 승인 게이트 포함)를 사용합니다. |
 | `keyring` | [Keyrimation](https://github.com/remorser58/Keyrimation) | Keyring 앱을 Android ADB · DroidPod · macOS Accessibility로 제어하며, 유료 젤리(Jelly) 보호 게이트(`free_quota_only` 기본)를 적용합니다. |
 | `gemini` | [Gemination](https://github.com/remorser58/gemination) | 브라우저 게이트웨이의 Chat Completions 계약을 확인하고 계정 풀에서는 지정한 계정만 씁니다. |
+| `gemini-agent` | [Gemination](https://github.com/remorser58/gemination) | Google 관리형 Gemini Agent 트랙의 Chat Completions·idempotency 계약을 확인하고, Bot Hub 스레드·위임·양방향 피어 통신에 참여합니다. |
 | `modu` | [모듀메이션](https://github.com/remorser58/Modutomation) | 에이닷올·이음큐브·톡톡박사 중 한 곳을 지정해 로컬 게이트웨이로 전송합니다. |
 
-Bot Hub의 작업과 채팅 모델에 `dots2api`, `Duet2api`, `Muse2api`, `Pickle2api`, `Keyring2api`, `gemini2api`, `modu2api`, 긴 이름(`dotomation`, `duetomation`, `musemation`, `picklimation`, `keyrimation`, `gemination`, `modutomation`), 스마트 라우팅 `auto`, 또는 등록된 외부 피어 ID(`horon` 등)를 쓸 수 있습니다. Bot Hub에 중앙 추론 모델은 없습니다. 모델 호출, 앱에서 발생하는 사용량, 별도 오케스트레이터의 추론 비용은 해당 서비스에 귀속됩니다.
+Bot Hub의 작업과 채팅 모델에 `dots2api`, `Duet2api`, `Muse2api`, `Pickle2api`, `Keyring2api`, `gemini2api`, `gemini-agent`, `geminiagent`, `gemini-agents`, `geminiagents`, `modu2api`, 긴 이름(`dotomation`, `duetomation`, `musemation`, `picklimation`, `keyrimation`, `gemination`, `gemination-agent`, `modutomation`), 스마트 라우팅 `auto`, 또는 등록된 외부 피어 ID(`horon` 등)를 쓸 수 있습니다. Bot Hub에 중앙 추론 모델은 없습니다. 모델 호출, 앱에서 발생하는 사용량, 별도 오케스트레이터의 추론 비용은 해당 서비스에 귀속됩니다.
 
 ## Rust 빌드로 실행하기
 
@@ -46,7 +47,7 @@ Discord가 받는 권한은 소유자 한 명의 텍스트 요청으로 제한�
 
 ## 일곱 제품을 한 번에 설치하기
 
-[Bot Hub 릴리즈](https://github.com/remorser58/Bothub/releases/latest)에서 `bothub-stack-1.10.0.zip`을 받으세요. 압축을 푼 뒤 `bothub` 폴더에서 실행합니다. macOS 또는 Linux와 Python 3.10 이상이 필요합니다.
+[Bot Hub 릴리즈](https://github.com/remorser58/Bothub/releases/latest)에서 `bothub-stack-1.11.0.zip`을 받으세요. 압축을 푼 뒤 `bothub` 폴더에서 실행합니다. macOS 또는 Linux와 Python 3.10 이상이 필요합니다.
 
 ```sh
 python3 -B bothub.py setup --start

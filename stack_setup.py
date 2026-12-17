@@ -60,6 +60,15 @@ def diagnosis(home, name, check, cfg):
     if (name == 'gemini' and Path(cfg['key_file']).expanduser() == _gateway_config(home, name)[1]
             and stack_sources.active(home) and not _gateway_binding(home)):
         return {'state': 'setup_required', 'next_command': 'bothub.py setup --aside-profile ID --google-account EMAIL'}
+    if name == 'gemini-agent':
+        return {
+            'state': 'setup_required',
+            'error': check.get('error', 'provider_preflight'),
+            'next_command': (
+                f'GEMINI_API_KEY=... GEMINATION_AGENTS_ALLOW_PAID=1 '
+                f'gemination agents serve --port {cfg["port"]} --key-file {cfg["key_file"]} --local-mcp'
+            ),
+        }
     return check
 
 
@@ -121,6 +130,9 @@ def _configure(api, home, root, record):
     ports = set(api.ports())
     for name in PRODUCTS:
         cfg = routes[name] = {**api.DEFAULTS[name], **routes[name]}
+        if name == 'gemini-agent':
+            # Optional externally managed Gemini Agent track; keep the owner's setting.
+            continue
         if name == 'dots':
             cfg['enabled'] = True
             continue
@@ -146,7 +158,7 @@ def _configure(api, home, root, record):
         if routes != _read_json(original):
             management._save(home, routes, [])
         stack_sources.activate(home, record)
-    return {'prepared': list(PRODUCTS), 'directory': str(root), 'version': record['version'],
+    return {'prepared': [name for name in PRODUCTS if name != 'gemini-agent'], 'directory': str(root), 'version': record['version'],
             'account_verified': False, 'gemini': 'configured' if _gateway_binding(home) else 'account_required',
             'next_command': 'python3 -B bothub.py up'}
 

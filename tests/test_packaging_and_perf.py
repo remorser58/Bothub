@@ -127,3 +127,23 @@ class PackagingAndPerfTests(unittest.TestCase):
         finally:
             sup.shutdown()
         self.assertFalse(bothub_product._port_open(port))
+
+    def test_re_init_backfills_missing_optional_route_keys_for_existing_home(self):
+        import os, stat
+        bothub.init(self.home)
+        owner_before = (self.home / "owner.key").read_text(encoding="utf-8")
+        agent_key = self.home / "gemini-agent.key"
+        agent_key.unlink()
+        bothub.load(self.home)
+
+        bothub.init(self.home)
+        self.assertTrue(agent_key.is_file())
+        self.assertEqual(os.stat(agent_key).st_mode & 0o777, 0o600)
+        self.assertEqual(len(agent_key.read_text(encoding="utf-8").strip()), 43)
+        self.assertEqual((self.home / "owner.key").read_text(encoding="utf-8"), owner_before)
+
+        cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        cfg["gemini-agent"]["enabled"] = True
+        (self.home / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        _, tokens, _ = bothub.load(self.home)
+        self.assertEqual(tokens["gemini-agent"], agent_key.read_text(encoding="utf-8").strip())
