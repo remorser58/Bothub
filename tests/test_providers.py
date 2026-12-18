@@ -15,8 +15,9 @@ import threading
 import unittest
 import uuid
 
+import bothub
 from providers import Providers
-from core import Hub, Routes, Problem, NAMES
+from core import Hub, Routes, Problem, NAMES, HINTS, remote
 
 
 JOB = "a4eea0ad-5d5a-4dda-9a18-9949f3228e1a"
@@ -897,3 +898,93 @@ class ModuTests(Fixtures):
         self.assertEqual(j1["account"], "adot")
         self.assertTrue(hub.step("modu", "adot"))
         self.assertEqual(hub.get("owner", j1["id"])["output"], "adot")
+
+
+class BirdTests(Fixtures):
+    def test_bird_aliases_headers_hints_and_legacy_config_backfill(self):
+        old_umask = os.umask(0o077)
+        self.addCleanup(os.umask, old_umask)
+        for alias in ("bird", "birdomation", "bird2api", "Bird2api"):
+            self.assertEqual(NAMES[alias], "bird")
+        self.assertIn("bird_transport_changed", HINTS)
+        self.assertIn("invalid_bird_transport", HINTS)
+
+        key = self.home / "bird.key"
+        key.write_text(TOKEN + "\n", encoding="utf-8")
+        key.chmod(0o600)
+        device_binding = "macos:" + ("a" * 64)
+
+        class BirdHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, data):
+                raw = json.dumps(data).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                self.server.calls.append((self.command, self.path, self.headers, b""))
+                if self.path == "/v1/capabilities":
+                    return self._send(200, {
+                        "object": "birdomation.capabilities", "fallback": False,
+                        "transport": {"birdomation": device_binding},
+                        "worker_accounts": ["default"],
+                        "api_product": {
+                            "name": "Bird2api", "backend": "macos", "fallback": False,
+                            "device_binding": "a" * 64, "device_accounts": ["default"],
+                        },
+                    })
+                if self.path == "/v1/readiness":
+                    return self._send(200, {
+                        "object": "bird2api.readiness", "ready": True, "code": "ready",
+                        "transport": "macos", "provider": "birdomation",
+                        "device_accounts": {
+                            "default": {"transport": "macos", "provider": "birdomation", "ready": True, "code": "ready"},
+                        },
+                    })
+                return self._send(404, {"error": {"code": "not_found"}})
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.server.calls.append((self.command, self.path, self.headers, body))
+                return self._send(409, {"error": {"code": "bird_transport_changed"}})
+
+        api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BirdHandler)
+        self.run_fixture(api)
+        cfg = {"enabled": True, "port": api.server_port, "key_file": str(key)}
+
+        for val in ("connector", device_binding):
+            status, _ = remote(cfg, "/v1/jobs", {"prompt": "hi"}, device_transport=("bird", val))
+            self.assertEqual(status, 409)
+            hdrs = api.calls[-1][2]
+            self.assertEqual(hdrs.get("X-Bird-Transport"), val)
+            self.assertIsNone(hdrs.get("X-Keyring-Transport"))
+
+        routes = Routes({"bird": cfg})
+        row = {"id": JOB, "model": "bird", "account": None, "prompt": "hi", "role": "worker",
+               "workspace": "none", "deadline": 9999999999,
+               "route": f"{routes.binding('bird')}:{device_binding}"}
+        self.assertEqual(routes.submit(row), {"state": "blocked", "error": "bird_transport_changed"})
+
+        legacy_home = self.home / "legacy"
+        bothub.init(legacy_home)
+        bird_key = legacy_home / "bird.key"
+        bird_key.unlink()
+        cfg_file = legacy_home / "config.json"
+        saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+        saved.pop("bird")
+        cfg_file.write_text(json.dumps(saved, indent=2) + "\n", encoding="utf-8")
+
+        hub, tokens, _ = bothub.load(legacy_home)
+        self.assertFalse(hub.routes.settings["bird"]["enabled"])
+        self.assertNotIn("bird", tokens)
+
+        bothub.init(legacy_home)
+        self.assertTrue(bird_key.is_file())
+        self.assertEqual(stat.S_IMODE(bird_key.stat().st_mode), 0o600)

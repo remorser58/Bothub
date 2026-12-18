@@ -1,4 +1,4 @@
-# Dots, Gemini, Modu, Pickle, Keyring 및 외부 피어 연결
+# Dots, Gemini, Modu, Pickle, Keyring, Bird 및 외부 피어 연결
 
 내장 어댑터와 외부 피어 워커 연결 방법을 설명합니다. 호스트 파일이나 커넥터에 소유자 키 또는 제어 소켓을 공유하지 마세요.
 
@@ -20,6 +20,11 @@
     "enabled": false,
     "port": 8093,
     "key_file": "~/.keyrimation/owner.key"
+  },
+  "bird": {
+    "enabled": false,
+    "port": 8095,
+    "key_file": "~/.birdomation/owner.key"
   },
   "gemini": {
     "enabled": true,
@@ -184,12 +189,13 @@ Reverse MCP로 연결된 작업자도 같은 방식으로 응답합니다. 역�
 - `GET /v1/capabilities`에서 계약 v1과 중복 방지 기능을 확인한 뒤 같은 연결에서 `POST /v1/chat/completions`를 한 번 보냅니다. 요청에는 작업별 `Idempotency-Key`, 배정된 `X-Modutomation-Account`와 `X-Modutomation-No-Fallback: 1`을 넣습니다.
 - `X-Modutomation-Idempotency: unknown`이면 `modu_unknown_delivery`로 기록합니다. 응답을 잃거나 제공자가 일치하지 않아도 자동으로 다시 보내지 않습니다. 해당 제공자에서 작업을 확인한 뒤 보류를 푸세요.
 
-## Pickle(Picklimation)과 Keyring(Keyrimation) 연결 (`v0.2.0`)
+## Pickle(Picklimation), Keyring(Keyrimation) 및 Bird(Birdomation) 연결 (`v0.2.0`)
 
 | 대상 | 소유자 / 작업자 포트 | 소유자 키 파일 |
 |---|---|---|
 | Pickle | `8085` / `8086` | `~/.picklimation/owner.key` |
 | Keyring | `8093` / `8094` | `~/.keyrimation/owner.key` |
+| Bird | `8095` / `8096` | `~/.birdomation/owner.key` |
 
 처음에는 `python3 -B bothub.py up --check`로 설정을 확인하세요. `ready_scope=hub_configuration`은 허브 자체 설정의 상태입니다. 각 공급자의 `provider_state`와 `next_command`를 확인하세요. `setup_required`이면 기기 모드를 쓰려는 제품의 설정을 먼저 저장하거나, 커넥터용으로 안내된 준비 명령을 실행하세요.
 
@@ -197,14 +203,16 @@ Reverse MCP로 연결된 작업자도 같은 방식으로 응답합니다. 역�
 
 ```sh
 python3 -B bothub.py connect --only pickle
-# 키링만 연결할 때는 위 명령 대신 다음 명령을 사용합니다.
+# 키링만 연결할 때는 다음 명령을 사용합니다.
 python3 -B bothub.py connect --only keyring
+# 버드만 연결할 때는 다음 명령을 사용합니다.
+python3 -B bothub.py connect --only bird
 ```
 
 - 명시적으로 선택한 연결은 이번 실행에 적용됩니다. 이후에도 사용하려면 `config.json`에서 해당 모델의 `enabled`를 `true`로 설정하세요. `connect`는 저장된 작업 폴더 권한을 사용하지 않습니다.
-- 임시 실행 중에는 다른 터미널에서 `python3 -B bothub.py doctor --only pickle` 또는 `python3 -B bothub.py doctor --only keyring`을 실행하세요. `provider_accounts`는 선택한 계정별 준비 상태와 문제를 해결할 방법을 보여 줍니다. `doctor`만 실행하면 저장된 설정을 기준으로 조회합니다.
+- 임시 실행 중에는 다른 터미널에서 `python3 -B bothub.py doctor --only pickle`, `--only keyring` 또는 `--only bird`를 실행하세요. `provider_accounts`는 선택한 계정별 준비 상태와 문제를 해결할 방법을 보여 줍니다. `doctor`만 실행하면 저장된 설정을 기준으로 조회합니다.
 - 커넥터 모드에서 모델을 직접 지정하면 작업자가 접속하기 전에도 큐에 등록할 수 있습니다. 자동 선택은 최근 60초 안에 접속한 활성 계정을 확인합니다.
-- 로컬 Android 전송은 대상 기기에 ADB Keyboard가 필요합니다. 웹 연결은 실험 기능입니다. 공식 홈페이지는 채팅 입력창이 없는 앱 소개 페이지입니다.
+- 로컬 Android 전송은 대상 기기에 ADB Keyboard가 필요합니다. Birdomation은 iPhone 미러링(`bird2api setup --backend mirroring`), Android ADB/DroidPod, 커넥터/릴레이를 지원합니다. 웹 연결은 실험 기능입니다. 공식 홈페이지는 채팅 입력창이 없는 앱 소개 페이지입니다.
 - 키링의 기본 정책은 `free_quota_only`입니다. 전송 전에 정책이 바뀌면 요청을 중단합니다. 실제 차감 내역은 키링 앱에서 확인하세요.
 - `uncertain`은 전송 여부를 확정할 수 없다는 뜻입니다. 다시 제출하기 전에 원래 대화와 작업 기록을 확인하세요.
 

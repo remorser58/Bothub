@@ -21,7 +21,7 @@ from providers import unique_fields
 
 
 PINS = Path(__file__).with_name("pins.json")
-REPOS = {"duet": "Duetomation", "muse": "Musemation", "pickle": "Picklimation", "keyring": "Keyrimation"}
+REPOS = {"duet": "Duetomation", "muse": "Musemation", "pickle": "Picklimation", "keyring": "Keyrimation", "bird": "Birdomation"}
 TOOLKIT_REPOS = {"dots": "dotomation"}
 
 
@@ -186,7 +186,7 @@ def resolve_sources(parent: Path, providers: list[str], fetch: bool = False) -> 
     """Check every existing sibling before any optional fetch. Never update in place."""
     if (type(fetch) is not bool or not isinstance(providers, (list, tuple)) or not providers or
             any(not isinstance(n, str) or n not in REPOS for n in providers)):
-        raise SourceError("duet, muse, pickle 또는 keyring을 선택하고 다운로드는 --fetch로 지정하세요.")
+        raise SourceError("duet, muse, pickle, keyring 또는 bird를 선택하고 다운로드는 --fetch로 지정하세요.")
     _alone.cache_clear()  # who is in a group is read once per resolution, never kept from an earlier one
     pins = _pins(providers)
     try:

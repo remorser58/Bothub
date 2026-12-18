@@ -1,4 +1,4 @@
-"""Owner-only setup for the seven bundled products and their supervised gateways."""
+"""Owner-only setup for the eight bundled products and their supervised gateways."""
 import json
 import os
 from pathlib import Path
@@ -173,7 +173,7 @@ def setup(api, home, *, start, repair, fetch, aside_profile, google_account):
     with api.exclusive(guard):
         with api.exclusive(home):
             if os.path.lexists(home / 'peer-modu.key'):
-                raise SourceError('기존 modu 피어의 키와 이력을 보존했습니다. 일곱 제품 설치에는 별도 BOTHUB_HOME을 사용하세요.')
+                raise SourceError('기존 modu 피어의 키와 이력을 보존했습니다. 여덟 제품 설치에는 별도 BOTHUB_HOME을 사용하세요.')
             root, record = stack_sources.stage_install(home, repair=repair, fetch=fetch)
             if binding:
                 record['gemini'] = binding

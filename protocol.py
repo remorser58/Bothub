@@ -3,7 +3,7 @@ import json
 from core import GRANTS, PRODUCTS, ROLES, UUID, Problem, error_body, require
 
 VERSIONS=("2025-11-25","2025-06-18","2025-03-26","2024-11-05")
-VERSION="1.11.0"
+VERSION="1.12.0"
 OWNER_ONLY={"hub_thread_open","hub_thread_delete","hub_thread_brief","hub_runs"}
 PEER_ONLY={"hub_work_reserve","hub_work_receive","hub_work_report"}
 
@@ -23,7 +23,7 @@ TOOLS=[
          "workspace access. With thread, the request and its outcome are posted there; share (default true "
          "without workspace) also gives the target earlier thread messages.",
          {"model":{"type":"string","minLength":1,"maxLength":64,
-                   "description":"Target model (duet, muse, pickle, keyring, dots, gemini, gemini-agent, modu), 'auto', or a registered peer ID."},
+                   "description":"Target model (duet, muse, pickle, keyring, bird, dots, gemini, gemini-agent, modu), 'auto', or a registered peer ID."},
           "account":{"type":"string","minLength":1,"maxLength":64,
                      "description":"Owner only. Use this configured member without fallback."},
           "prompt":{"type":"string","minLength":1,"maxLength":32768},

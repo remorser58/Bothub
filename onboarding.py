@@ -20,13 +20,14 @@ from core import DEVICE_MODELS, PRODUCTS, FINAL, SINGLES, Hub, Problem, Routes, 
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONNECT = ("duet", "muse")
-WORKER_PORTS = {"pickle": 8086, "duet": 8088, "muse": 8090, "keyring": 8094}
+WORKER_PORTS = {"pickle": 8086, "duet": 8088, "muse": 8090, "keyring": 8094, "bird": 8096}
 LINKS = {"muse":"https://muse.ai/", "duet":"https://claude.ai/settings/usage",
-         "pickle":"https://www.pickle.com/", "keyring":"https://keyringapp.ai/"}
+         "pickle":"https://www.pickle.com/", "keyring":"https://keyringapp.ai/",
+         "bird":"https://bird.naver.com/"}
 
 
 def arguments(commands):
-    ap=commands.add_parser("connect",help="Muse · Duet · Pickle · Keyring 첫 연결 · 설정과 로컬 서버 시작")
+    ap=commands.add_parser("connect",help="Muse · Duet · Pickle · Keyring · Bird 첫 연결 · 설정과 로컬 서버 시작")
     ap.add_argument("--wizard",action="store_true",help="한국어로 연결 방식을 안내받고 선택")
     ap.add_argument("--only",choices=(*SINGLES,"all"),help="선택한 서비스만 준비하고 실행 (all은 전체, 설정 변경 없음)")
     ap.add_argument("--parent",type=Path,default=ROOT.parent,help="저장소들이 있는 상위 폴더")
@@ -403,14 +404,14 @@ def guide(only,options):
     """Collect choices before creating files or starting any service."""
     if not sys.stdin.isatty():
         raise SystemExit("--wizard는 직접 입력 가능한 터미널에서 실행하세요. 자동 실행은 옵션으로 지정하세요.")
-    if any(options.get(k) is not None for k in ("duet_host","muse_host","muse_gadget","pickle_host","keyring_host")):
+    if any(options.get(k) is not None for k in ("duet_host","muse_host","muse_gadget","pickle_host","keyring_host","bird_host")):
         raise SystemExit("연결 방법을 옵션으로 지정했다면 --wizard를 빼세요.")
     print("Bot Hub 첫 연결  ·  비밀번호, 토큰, 인증번호는 입력하지 마세요.")
     try:
         if not only:
-            choice=_choice("시작할 앱  [1] Muse와 Duet  [2] Muse  [3] Duet  [4] Pickle  [5] Keyring  [6] 전체  (기본 1)",
-                           ("","1","2","3","4","5","6"))
-            only={"2":"muse","3":"duet","4":"pickle","5":"keyring","6":"all"}.get(choice)
+            choice=_choice("시작할 앱  [1] Muse와 Duet  [2] Muse  [3] Duet  [4] Pickle  [5] Keyring  [6] Bird  [7] 전체  (기본 1)",
+                           ("","1","2","3","4","5","6","7"))
+            only={"2":"muse","3":"duet","4":"pickle","5":"keyring","6":"bird","7":"all"}.get(choice)
         selected = list(SINGLES) if only == "all" else ([only] if only else list(DEFAULT_CONNECT))
         if "muse" in selected:
             binary=shutil.which("musegadget") if sys.platform.startswith("linux") else None
@@ -430,7 +431,7 @@ def guide(only,options):
             print("Duet의 구독 사용 승인 상태는 바꾸지 않습니다. 신규 설정은 전송이 차단됩니다.")
             if _choice("Duet  [1] 로컬 준비  [2] 기존 HTTPS 커넥터  (기본 1)",("","1","2"))=="2":
                 options["duet_host"]=_hostname("Duet")
-        for extra_name, label in (("pickle","Pickle"),("keyring","Keyring")):
+        for extra_name, label in (("pickle","Pickle"),("keyring","Keyring"),("bird","Bird")):
             if extra_name in selected:
                 if _choice(f"{label}  [1] 로컬 준비  [2] 기존 HTTPS 커넥터  (기본 1)",("","1","2"))=="2":
                     options[extra_name+"_host"]=_hostname(label)
@@ -482,7 +483,7 @@ def launch(api,home,only,parent,fetch,prepare,open,wizard,**options):
         _write_fragment(api,home)
         print("2/3  로컬 설정 완료  ·  계정으로 보낸 작업 없음",flush=True)
         if any(name in DEVICE_MODELS for name in names):
-            print("설정에서 꺼진 Pickle·Keyring은 이번 연결에서만 활성화됩니다. "
+            print("설정에서 꺼진 Pickle·Keyring·Bird는 이번 연결에서만 활성화됩니다. "
                   "doctor와 serve에서도 사용하려면 config.json의 해당 모델에 enabled를 true로 설정하세요.", flush=True)
         if open:
             for name in names:

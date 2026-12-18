@@ -29,6 +29,7 @@ _SIBLING_SPEC = {
     "muse": ("muse2api.py", "MUSEMATION_HOME", 8089),
     "pickle": ("pickle2api.py", "PICKLIMATION_HOME", 8085),
     "keyring": ("keyring2api.py", "KEYRIMATION_HOME", 8093),
+    "bird": ("bird2api.py", "BIRDOMATION_HOME", 8095),
 }
 
 
@@ -307,11 +308,11 @@ def init_all(
         db_path = home / "ledger.sqlite3"
         cfg = json.loads(json.dumps(bothub.DEFAULTS))
         # Enable discovered providers cleanly while keeping unconfigured external keys safe.
-        for mod_name in ("duet", "muse", "pickle", "keyring", "dots"):
+        for mod_name in ("duet", "muse", "pickle", "keyring", "bird", "dots"):
             if mod_name in cfg and isinstance(cfg[mod_name], dict):
                 cfg[mod_name]["enabled"] = mod_name in discovered or mod_name in ("duet", "muse")
         cfg["gemini"]["enabled"] = bool(enable_gemini)
-        enabled_workers = [m for m in ("muse", "dots", "pickle", "keyring", "duet") if cfg.get(m, {}).get("enabled")]
+        enabled_workers = [m for m in ("muse", "dots", "pickle", "keyring", "bird", "duet") if cfg.get(m, {}).get("enabled")]
         if not enabled_workers:
             enabled_workers = ["muse", "duet"]
         cfg["routing"] = {
@@ -331,7 +332,7 @@ def init_all(
                 fh.write("\n")
 
         # A 1.6 peer may have owned this name even after its key was retired.
-        for opt_name in ("modu", "gemini-agent"):
+        for opt_name in ("modu", "gemini-agent", "bird"):
             if not os.path.lexists(home / f"{opt_name}.key"):
                 import peer_setup
                 require(not os.path.lexists(home / f"peer-{opt_name}.key"), "peer_identity_used", 409)

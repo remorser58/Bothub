@@ -15,7 +15,7 @@ from providers import _read_json
 
 
 MODELS = ("dots", "duet", "muse", "gemini")
-TEAM_MODELS = ("dots", "duet", "muse", "pickle", "keyring", "modu")
+TEAM_MODELS = ("dots", "duet", "muse", "pickle", "keyring", "modu", "bird")
 ALLOWED_MODELS = (*TEAM_MODELS, "gemini", "auto")
 PORTAL = "https://discord.com/developers/applications"
 PERMISSIONS = (1 << 10) | (1 << 11) | (1 << 16)
@@ -49,7 +49,7 @@ def guide() -> dict:
         "portal": PORTAL,
         "steps": [
             "개인용 비공개 서버에 일반 텍스트 채널을 만드세요. 채널을 볼 수 있는 사람에게 답변이 보입니다.",
-            "Developer Portal의 New Application에서 공용 봇 1개 또는 팀 봇 6개를 만드세요.",
+            "Developer Portal의 New Application에서 공용 봇 1개 또는 팀 봇 7개를 만드세요.",
             "Installation에서 Guild Install을 사용하세요. General Information의 Application ID가 봇 ID입니다.",
             "Bot 탭의 봇 토큰은 비밀번호 관리자에 보관하세요. Reset Token은 기존 토큰을 무효화합니다.",
             "전용 채팅과 담당 작업에서 멘션 없이 대화하려면 Bot 탭의 Message Content Intent를 켜세요. 전체 채팅에서는 봇을 멘션하세요.",
@@ -66,7 +66,7 @@ def guide() -> dict:
             "directory": "BOTHUB_HOME/discord (기본 ~/.bothub/discord), 두 디렉터리 모두 본인 소유 0700",
             "config.json": {"bots": [{"bot_id":"APPLICATION_ID", "owner_id":"USER_ID",
                                      "guild_id":"SERVER_ID", "channel_id":"CHANNEL_ID", "models":list(ALLOWED_MODELS)}]},
-            "files": "ID를 실제 숫자 문자열로 바꾸고 봇 1~7개에 각각 허용할 대상만 models에 남기세요.",
+            "files": "ID를 실제 숫자 문자열로 바꾸고 봇 1~8개에 각각 허용할 대상만 models에 남기세요.",
             "auto": "auto를 추가하기 전에 python3 -B bothub.py routing list로 worker 정책을 확인하세요. 허브는 봇의 models 목록과 별도로 정책에 따라 대상을 고릅니다.",
             "secrets": "봇마다 <bot_id>.key에 Bot 접두어 없이 토큰 한 줄만 저장하세요. config.json과 키는 본인 소유 0600입니다.",
             "privacy": "로컬에 평문으로 저장됩니다. 채팅, 명령 인자, 저장소에 토큰을 넣지 마세요. 사용자 토큰은 지원하지 않습니다.",
@@ -88,7 +88,7 @@ def _token(value):
 
 
 def _validate(records, get_token, *, local_token=None):
-    require(type(records) is list and 1 <= len(records) <= 7, "discord_invalid_bot_count")
+    require(type(records) is list and 1 <= len(records) <= 8, "discord_invalid_bot_count")
     result = []
     for item in records:
         optional = _OPTIONAL_FIELDS | ({"local_token"} if local_token else set())
@@ -203,13 +203,13 @@ def _collect():
     print("Discord 개인 봇 설정", PORTAL, file=sys.stderr)
     print("봇 토큰은 이 기기에 평문 0600으로 보관됩니다. 사용자 토큰은 입력하지 마세요.", file=sys.stderr)
     print(f"공용 봇의 기본 대상은 {', '.join(MODELS)}입니다. discord/config.json의 models에서 {', '.join(ALLOWED_MODELS)} 중 선택할 수 있습니다.", file=sys.stderr)
-    count = input("공용 봇 1개 또는 팀 봇 6개를 선택하세요 [1/6, 기존 구성 4]  ").strip()
-    require(count in ("1", "4", "6"), "discord_invalid_bot_count")
+    count = input("공용 봇 1개 또는 팀 봇 7개를 선택하세요 [1/7, 기존 구성 4/6]  ").strip()
+    require(count in ("1", "4", "6", "7"), "discord_invalid_bot_count")
     owner = _snowflake(input("본인 Discord 사용자 ID  ").strip())
     guild = _snowflake(input("Discord 서버 ID  ").strip())
     records = []
-    # Keep the original four-route preset for existing installations.
-    selected = TEAM_MODELS if count == "6" else MODELS
+    # Keep the original four-route and six-route presets for existing installations.
+    selected = TEAM_MODELS if count == "7" else TEAM_MODELS[:6] if count == "6" else MODELS
     for targets in ([selected] if count == "1" else [(m,) for m in selected]):
         label = ", ".join(targets)
         bot = _snowflake(input(f"{label} 봇의 Application ID  ").strip())

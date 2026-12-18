@@ -22,7 +22,7 @@ QA 전용 `BOTHUB_HOME`을 초기화하고 그 안의 `discord/config.json`에 Q
 ## 1. Discord에서 봇 준비하기
 
 1. 본인과 봇만 접근할 수 있는 **일반 텍스트 채널**을 만드세요. 지정한 사용자 ID의 요청만 처리하지만 채널에 접근할 수 있는 사람은 요청과 답변을 볼 수 있습니다.
-2. [Discord Developer Portal](https://discord.com/developers/applications)에서 **New Application**으로 앱을 만드세요. 공용 봇 하나 또는 서비스별 전용 봇 여섯 개를 등록할 수 있습니다. 전용 봇끼리 채널을 공유할 수 있습니다.
+2. [Discord Developer Portal](https://discord.com/developers/applications)에서 **New Application**으로 앱을 만드세요. 공용 봇 하나 또는 서비스별 전용 봇 일곱 개를 등록할 수 있습니다. 전용 봇끼리 채널을 공유할 수 있습니다.
 3. 각 앱의 **Installation**에서 **Guild Install**을 사용하세요. **General Information**의 **Application ID**를 기록합니다. 전용 대화를 쓰려면 **Bot → Message Content Intent**를 켜고 저장합니다. 이 권한이 없으면 Discord가 멘션 없는 메시지 본문을 숨깁니다. 봇 토큰은 비밀번호 관리자에 보관하세요. **Reset Token**은 이전 토큰을 무효화합니다.
 4. Discord 사용자 설정의 **고급 → 개발자 모드**를 켜고 본인 계정, 서버, 채널의 메뉴에서 각각 ID를 복사하세요. 이름 대신 숫자 ID가 필요합니다.
 
@@ -36,13 +36,13 @@ python3 -B bothub.py discord guide
 python3 -B bothub.py discord setup
 ```
 
-- 직접 조작하는 터미널에서 공용 봇 `1` 또는 팀 봇 `6`을 선택합니다. 팀 구성은 dots, duet, muse, pickle, keyring, modu 순입니다. Gemini는 공용 봇에서 선택할 수 있는 모델입니다. 기존 `4` 설정은 이전 모델 순서를 유지합니다. 소유자와 서버 ID를 입력하고, 각 봇의 Application ID와 채널 ID를 지정합니다. 두 번째 봇부터 채널 입력란에서 Enter로 직전 채널을 재사용할 수 있습니다.
+- 직접 조작하는 터미널에서 공용 봇 `1` 또는 팀 봇 `7`을 선택합니다. 팀 구성은 dots, duet, muse, pickle, keyring, modu, bird 순입니다. Gemini는 공용 봇에서 선택할 수 있는 모델입니다. 기존 `4`·`6` 설정은 이전 모델 순서를 유지합니다. 소유자와 서버 ID를 입력하고, 각 봇의 Application ID와 채널 ID를 지정합니다. 두 번째 봇부터 채널 입력란에서 Enter로 직전 채널을 재사용할 수 있습니다.
 - 매핑을 확인하고 `SAVE`를 입력한 뒤 각 봇의 숨김 입력란에 **봇 토큰만** 붙여넣습니다. `Bot ` 접두어, 사용자 토큰, 계정 비밀번호는 사용하지 않습니다. 토큰을 채팅, 명령줄 인자, 저장소에 넣지 마세요.
 - 설정 결과의 `authenticated=false`는 로컬 저장까지만 수행했다는 뜻입니다. `invites`의 봇별 URL을 열고 서버와 권한을 확인한 뒤 초대를 승인하세요. 단일 채널용 초대 범위는 `bot`이며 **채널 보기, 메시지 보내기, 메시지 기록 보기**만 요청합니다. 서버에서 다른 채널에 접근할 수 있는지도 확인해 제한하세요.
 
 설정은 기본적으로 `~/.bothub/discord/config.json`에, 토큰은 봇마다 `~/.bothub/discord/<bot_id>.key`에 평문 한 줄로 저장됩니다. 허브 폴더와 그 아래 `discord` 폴더는 본인 소유 `0700`, 설정과 키는 본인 소유 일반 파일 `0600`이어야 합니다. `BOTHUB_HOME`을 바꿨다면 모든 터미널에 같은 값을 사용하세요.
 
-기존 설정이나 초기화 중 남은 폴더는 자동으로 덮어쓰지 않습니다. 설정 마법사의 기본 대상은 `dots`, `duet`, `muse`, `gemini`입니다. `pickle`, `keyring`, `modu`를 포함한 일곱 서비스와 `auto` 중 원하는 대상만 허용할 수 있습니다. 진행 중인 요청을 확인하고 `discord run`을 멈춘 뒤 `discord guide`의 형식대로 `bots` 배열과 각 봇의 `models`를 조정하세요.
+기존 설정이나 초기화 중 남은 폴더는 자동으로 덮어쓰지 않습니다. 설정 마법사의 기본 대상은 `dots`, `duet`, `muse`, `gemini`입니다. `pickle`, `keyring`, `modu`, `bird`를 포함한 여덟 서비스와 `auto` 중 원하는 대상만 허용할 수 있습니다. 진행 중인 요청을 확인하고 `discord run`을 멈춘 뒤 `discord guide`의 형식대로 `bots` 배열과 각 봇의 `models`를 조정하세요.
 
 ## 팀 공간 만들기
 

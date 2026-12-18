@@ -1,4 +1,8 @@
 {
+  "bird": {
+    "commit": "6c86deaee68777f5efa8c9ac612f2a199b919ffe",
+    "sha256": "21809ec61f3373eb57b60d142050f2a2f35e1b0b7150c4e3d84078dfd679b55b"
+  },
   "dots": {
     "commit": "3d7758d3a42e1620678c8be689a3b88b90e0ca29",
     "sha256": "33798c3b140c929dfd516c02b13848defbd4d21d178828b7356914c152d33821"

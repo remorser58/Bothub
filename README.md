@@ -4,7 +4,7 @@
 
 # Bot Hub
 
-CLI 오케스트레이터가 Dots, Claude Duet, Meta Muse, Pickle, Keyring, Gemini Web, 모듀메이션 및 등록된 외부 피어 워커에 직접 작업을 맡기고 결과를 회수하는 개인용 로컬 허브입니다. 이름을 지정한 요청은 해당 서비스에만 전달되며(`auto`를 명시하고 소유자가 `routing`을 설정한 경우에만 역할별 정상 경로 우선순위로 라우팅), 에이전트 간 의뢰도 소유자가 허용한 방향에서만 가능합니다. Python 3.10 이상과 표준 라이브러리를 사용합니다.
+CLI 오케스트레이터가 Dots, Claude Duet, Meta Muse, Pickle, Keyring, Bird, Gemini Web, 모듀메이션 및 등록된 외부 피어 워커에 직접 작업을 맡기고 결과를 회수하는 개인용 로컬 허브입니다. 이름을 지정한 요청은 해당 서비스에만 전달되며(`auto`를 명시하고 소유자가 `routing`을 설정한 경우에만 역할별 정상 경로 우선순위로 라우팅), 에이전트 간 의뢰도 소유자가 허용한 방향에서만 가능합니다. Python 3.10 이상과 표준 라이브러리를 사용합니다.
 
 | 호출 이름 | 연결되는 저장소 | 작업 경로 |
 |---|---|---|
@@ -13,11 +13,12 @@ CLI 오케스트레이터가 Dots, Claude Duet, Meta Muse, Pickle, Keyring, Gemi
 | `muse` | [Musemation](https://github.com/remorser58/Musemation) | 개인 Muse 커넥터 또는 이미 페어링된 Linux 기기를 사용합니다. |
 | `pickle` | [Picklimation](https://github.com/remorser58/Picklimation) | Pickle 로컬/원격 MCP 커넥터 또는 macOS Accessibility · Android ADB · DroidPod(결제/예약 승인 게이트 포함)를 사용합니다. |
 | `keyring` | [Keyrimation](https://github.com/remorser58/Keyrimation) | Keyring 앱을 Android ADB · DroidPod · macOS Accessibility로 제어하며, 유료 젤리(Jelly) 보호 게이트(`free_quota_only` 기본)를 적용합니다. |
+| `bird` | [Birdomation](https://github.com/remorser58/Birdomation) | 네이버 버드 AI를 iPhone 미러링 · Android ADB · DroidPod · 커넥터/릴레이로 제어합니다. |
 | `gemini` | [Gemination](https://github.com/remorser58/gemination) | 브라우저 게이트웨이의 Chat Completions 계약을 확인하고 계정 풀에서는 지정한 계정만 씁니다. |
 | `gemini-agent` | [Gemination](https://github.com/remorser58/gemination) | Google 관리형 Gemini Agent 트랙의 Chat Completions·idempotency 계약을 확인하고, Bot Hub 스레드·위임·양방향 피어 통신에 참여합니다. |
 | `modu` | [모듀메이션](https://github.com/remorser58/Modutomation) | 에이닷올·이음큐브·톡톡박사 중 한 곳을 지정해 로컬 게이트웨이로 전송합니다. |
 
-Bot Hub의 작업과 채팅 모델에 `dots2api`, `Duet2api`, `Muse2api`, `Pickle2api`, `Keyring2api`, `gemini2api`, `gemini-agent`, `geminiagent`, `gemini-agents`, `geminiagents`, `modu2api`, 긴 이름(`dotomation`, `duetomation`, `musemation`, `picklimation`, `keyrimation`, `gemination`, `gemination-agent`, `modutomation`), 스마트 라우팅 `auto`, 또는 등록된 외부 피어 ID(`horon` 등)를 쓸 수 있습니다. Bot Hub에 중앙 추론 모델은 없습니다. 모델 호출, 앱에서 발생하는 사용량, 별도 오케스트레이터의 추론 비용은 해당 서비스에 귀속됩니다.
+Bot Hub의 작업과 채팅 모델에 `dots2api`, `Duet2api`, `Muse2api`, `Pickle2api`, `Keyring2api`, `Bird2api`, `gemini2api`, `gemini-agent`, `geminiagent`, `gemini-agents`, `geminiagents`, `modu2api`, 긴 이름(`dotomation`, `duetomation`, `musemation`, `picklimation`, `keyrimation`, `birdomation`, `gemination`, `gemination-agent`, `modutomation`), 스마트 라우팅 `auto`, 또는 등록된 외부 피어 ID(`horon` 등)를 쓸 수 있습니다. Bot Hub에 중앙 추론 모델은 없습니다. 모델 호출, 앱에서 발생하는 사용량, 별도 오케스트레이터의 추론 비용은 해당 서비스에 귀속됩니다.
 
 ## Rust 빌드로 실행하기
 
@@ -34,7 +35,7 @@ PYO3_PYTHON=python3 cargo build --release --locked
 
 **[Discord 팀 공간과 복구 안내](DISCORD.md)** · **[Slack 설정과 미러링 안내](SLACK.md)**
 
-Discord에서 공용 봇 하나 또는 서비스별 전용 봇 여섯 개를 연결합니다. 각 봇의 전용 채팅과 전체 채팅을 만들고, 협업할 때 프로젝트별 전체 채팅과 작업 채널·스레드를 엽니다. 봇 사이의 토론은 전체 채팅에서 확인할 수 있습니다. 결정이 필요하면 봇이 소유자를 비공개 스레드에 초대하고 결정이 끝나면 해당 스레드에서만 내보냅니다.
+Discord에서 공용 봇 하나 또는 서비스별 전용 봇 일곱 개를 연결합니다. 각 봇의 전용 채팅과 전체 채팅을 만들고, 협업할 때 프로젝트별 전체 채팅과 작업 채널·스레드를 엽니다. 봇 사이의 토론은 전체 채팅에서 확인할 수 있습니다. 결정이 필요하면 봇이 소유자를 비공개 스레드에 초대하고 결정이 끝나면 해당 스레드에서만 내보냅니다.
 
 ```sh
 python3 -B bothub.py discord guide && python3 -B bothub.py discord setup
@@ -45,23 +46,23 @@ python3 -B bothub.py slack guide && python3 -B bothub.py slack setup
 
 Discord가 받는 권한은 소유자 한 명의 텍스트 요청으로 제한됩니다. Discord에서 작업 폴더 권한을 추가하거나 Claude 구독 사용을 승인할 수 없습니다. 기본 설정에서 Duet 전달은 차단됩니다. Muse 커넥터 경로에서는 앱이 작업을 가져와야 답변이 생깁니다.
 
-## 일곱 제품을 한 번에 설치하기
+## 여덟 제품을 한 번에 설치하기
 
-[Bot Hub 릴리즈](https://github.com/remorser58/Bothub/releases/latest)에서 `bothub-stack-1.11.0.zip`을 받으세요. 압축을 푼 뒤 `bothub` 폴더에서 실행합니다. macOS 또는 Linux와 Python 3.10 이상이 필요합니다.
+[Bot Hub 릴리즈](https://github.com/remorser58/Bothub/releases/latest)에서 `bothub-stack-1.12.0.zip`을 받으세요. 압축을 풀고 `bothub` 폴더에서 실행합니다. macOS 또는 Linux와 Python 3.10 이상이 필요합니다.
 
 ```sh
 python3 -B bothub.py setup --start
 ```
 
-첫 실행은 인터넷 연결이 필요합니다. 일곱 제품의 원본 지문을 확인하고, Bun 의존성을 잠금 파일대로 설치하고, Go로 Gemination 게이트웨이를 빌드합니다. Bun 1.4 이상과 Go 1.23 이상이 PATH에 없으면 macOS·Linux의 arm64와 x86_64에서는 공식 배포본을 받아 SHA-256을 검사합니다. 시스템 전역에는 설치하지 않습니다. 허브 단독 ZIP에서는 같은 명령이 GitHub CLI(`gh`)로 비공개 릴리즈에서 통합본을 받으므로 해당 저장소의 읽기 권한이 필요합니다.
+첫 실행은 인터넷 연결이 필요합니다. 여덟 제품의 원본 지문을 확인하고, Bun 의존성을 잠금 파일대로 설치하고, Go로 Gemination 게이트웨이를 빌드합니다. Bun 1.4 이상과 Go 1.23 이상이 PATH에 없으면 macOS·Linux의 arm64와 x86_64에서는 공식 배포본을 받아 SHA-256을 검사합니다. 시스템 전역에는 설치하지 않습니다. 허브 단독 ZIP에서는 같은 명령이 GitHub CLI(`gh`)로 릴리즈에서 통합본을 받으므로 네트워크와 `gh` 환경을 확인하세요.
 
-- `setup`은 일곱 경로를 활성화하고 준비한 뒤 종료합니다. 기존 허브를 먼저 중지하세요. 기존 포트, 키, 계정 목록과 대화 기록은 유지합니다. 이전에 꺼 둔 경로도 활성화하므로 일부 제품만 쓰려면 아래의 개별 연결 방식을 이용하세요.
-- 1.6에서 `modu`라는 외부 피어를 등록했다면 기존 홈에서는 그 피어와 기록을 유지합니다. 새 공급자와 같은 이름을 공유할 수 없으므로 일곱 제품을 설치할 때는 별도 `BOTHUB_HOME`을 지정하세요. `modu2api` 또는 `modutomation`이라는 기존 피어도 그대로 유지되며 이 이름보다 직접 지정한 `modu`가 새 공급자 호출에 적합합니다.
+- `setup`은 여덟 경로를 활성화하고 준비한 뒤 종료합니다. 기존 허브를 먼저 중지하세요. 기존 포트, 키, 계정 목록과 대화 기록은 유지합니다. 이전에 꺼 둔 경로도 활성화하므로 일부 제품만 쓰려면 아래의 개별 연결 방식을 이용하세요.
+- 1.6에서 `modu`라는 외부 피어를 등록했다면 기존 홈에서는 그 피어와 기록을 유지합니다. 새 공급자와 같은 이름을 공유할 수 없으므로 여덟 제품을 설치할 때는 별도 `BOTHUB_HOME`을 지정하세요. `modu2api` 또는 `modutomation`이라는 기존 피어도 그대로 유지되며 이 이름보다 직접 지정한 `modu`가 새 공급자 호출에 적합합니다.
 - `setup --start`는 준비 후 로컬 서버를 실행합니다. 메신저는 자동 연결하지 않습니다. 두 번째 터미널에서 `python3 -B bothub.py doctor`로 상태를 확인하세요. 이후에는 `python3 -B bothub.py up --no-bridges`로 다시 기동하면 됩니다. 닷동화의 subdots 데몬은 별도로 유지됩니다. 종료하려면 `python3 -B bothub.py dot subdots hub stop`을 사용하세요.
 - Gemini를 쓰려면 로그인한 Aside 프로필 ID와 Google 계정을 지정해 `python3 -B bothub.py setup --aside-profile PROFILE_ID --google-account EMAIL --start`를 실행하세요. 프로필을 지정하지 않으면 해당 서버만 설정 대기로 남습니다. 이미 별도로 관리하는 게이트웨이는 기존 설정을 사용합니다.
 - 설치는 외부 계정에 로그인하거나 결제·구독 사용을 승인하지 않습니다. 닷동화는 작업자 등록, 듓동화는 승인, 커넥터 방식은 작업자 연결이 필요합니다. 모듀메이션은 계정별 상태를 표시합니다. 로컬 준비가 끝나도 외부 서비스의 가용성은 실제 사용 시 달라질 수 있습니다.
 - `python3 -B bothub.py update`는 GitHub 최신 정식 릴리즈를 검사하고, 새 버전이 있으면 해시를 검증한 후 별도 경로에 설치합니다. 출력된 새 실행 경로를 사용하세요. 제품 파일을 복구하려면 `python3 -B bothub.py setup --repair`를 실행하세요. 통합 원본까지 손상됐다면 `setup --fetch`로 다시 받으세요. 사용자 데이터와 예전 설치 폴더는 자동 삭제하지 않습니다.
-- 뮺동화와 듓동화는 허브와 전송 규격을 맞춘 전용 버전입니다. 기존 독립 CLI 폴더와 분리하세요. 기존 `connect --only all --prepare`는 네 Python 커넥터만 준비하며 전체 설치에는 `setup`을 사용합니다.
+- 뮺동화와 듓동화는 허브와 전송 규격을 맞춘 전용 버전입니다. 기존 독립 CLI 폴더와 분리하세요. 기존 `connect --only all --prepare`는 다섯 Python 커넥터만 준비하며 전체 설치에는 `setup`을 사용합니다.
 
 ## 피클과 키링 통합 ZIP으로 시작하기
 
@@ -127,7 +128,7 @@ python3 -B bothub.py connect --only muse --muse-gadget "$(command -v musegadget)
 python3 -B bothub.py connect --only duet --duet-host duet.example.com
 ```
 
-`connect`의 기본 대상은 Muse와 Duet입니다. 피클과 키링은 `--only pickle` 또는 `--only keyring`으로 지정할 수 있습니다. 저장된 Dots, Gemini 설정과 에이전트 간 포트는 이번 실행에서 사용하지 않습니다. `doctor`는 설정 파일을 기준으로 각 서비스에 직접 물어봅니다. 현재 허브의 활성 경로는 `python3 -B bothub.py status`를 확인하세요. 진행 중인 작업이 남아 있으면 자동 시작을 중단합니다. 복구와 4개 서비스 전체 실행에는 원래 옵션의 제품 서버와 아래의 `serve`를 사용하세요.
+`connect`의 기본 대상은 Muse와 Duet입니다. 피클·키링·버드는 `--only pickle`, `--only keyring`, `--only bird`로 지정할 수 있습니다. 저장된 Dots, Gemini 설정과 에이전트 간 포트는 이번 실행에서 사용하지 않습니다. `doctor`는 설정 파일을 기준으로 각 서비스에 직접 물어봅니다. 현재 허브의 활성 경로는 `python3 -B bothub.py status`를 확인하세요. 진행 중인 작업이 남아 있으면 자동 시작을 중단합니다. 복구와 전체 서비스 실행에는 원래 옵션의 제품 서버와 아래의 `serve`를 사용하세요.
 
 ### 실제 답변 판정
 
@@ -469,7 +470,7 @@ conn.close()
 - 텍스트만 받습니다. 마지막 사용자 메시지까지의 전체 이력을 보내세요. 함수 호출·멀티모달·실제 토큰 통계는 지원하지 않습니다. `temperature` 같은 생성 옵션은 받되 적용하지 않습니다. `stream=true`는 최종 결과를 보관한 후 SSE로 전달합니다. 토큰 단위 실시간 스트리밍은 지원하지 않습니다. 202를 처리하지 못하는 호스트는 MCP나 작업 API를 쓰세요.
 - 등록, 전송 의사 기록, 외부 응답, 저장을 분리합니다. 동일 발신자와 동일 키의 동일 요청은 기존 ID로 복구됩니다. 다른 본문은 409로 거절합니다. 이미 전달된 요청은 재시작 시 기존 수신증으로 조회합니다. 수신증이 없으면 `uncertain`으로 멈춥니다.
 - 전송 결과가 불명확하거나 계정 한도·로그인 문제로 보류되면 원서비스의 작업 기록을 먼저 확인하세요. 풀에서는 `python3 -B bothub.py resume muse --account team`으로 해당 계정의 허브 배정을 재개합니다. 단일 경로는 `--account`를 생략합니다. 종료된 작업의 상태와 배정은 재개 후에도 보존됩니다.
-- 피클·키링에서 `uncertain`이 뜨면 새 키로 재전송하지 마세요. 앱에서 이전 요청의 처리 여부와 대기 중인 작업을 확인한 뒤, 해당 제품 폴더에서 서버와 같은 홈·포트로 `python3 -B client.py accounts`를 실행하세요. `route_paused`가 있으면 `python3 -B client.py resume`으로 경로를 재개합니다. 다시 조회해 계정 보류가 남아 있다면 원인을 해결한 계정만 `python3 -B client.py account-resume 계정명`으로 재개하세요. 허브 폴더에서 `python3 -B bothub.py doctor --only pickle`을 실행해 `hub_paused`가 남아 있으면 `python3 -B bothub.py resume pickle`을 실행하세요. 키링은 `pickle`을 `keyring`으로 바꿉니다. 재개하면 대기 중인 작업이 전송될 수 있습니다.
+- 피클·키링·버드에서 `uncertain`이 뜨면 새 키로 재전송하지 마세요. 앱에서 이전 요청의 처리 여부와 대기 중인 작업을 확인한 뒤, 해당 제품 폴더에서 서버와 같은 홈·포트로 `python3 -B client.py accounts`를 실행하세요. `route_paused`가 있으면 `python3 -B client.py resume`으로 경로를 재개합니다. 다시 조회해 계정 보류가 남아 있다면 원인을 해결한 계정만 `python3 -B client.py account-resume 계정명`으로 재개하세요. 허브 폴더에서 `python3 -B bothub.py doctor --only pickle`을 실행해 `hub_paused`가 남아 있으면 `python3 -B bothub.py resume pickle`을 실행하세요. 키링과 버드는 `pickle`을 각각 `keyring`, `bird`로 바꿉니다. 재개하면 대기 중인 작업이 전송될 수 있습니다.
 - 기본 경로는 제품마다 한 건씩 처리합니다. 풀에서는 계정마다 한 건씩 처리하며, 제품별 대기열은 100건입니다. `dispatch_cap_5h`는 풀 전체에 적용되는 5시간 배정 시도 상한이며 제품당 기본 25회입니다. 기한 만료나 전달 직전 거절도 시도에 포함될 수 있습니다. 제공사 잔여량은 `null`로 표시합니다.
 - 유휴 경로는 작업 신호를 기다립니다. 실행 중인 Duet·Muse 작업은 형제 서버에서 최대 10초씩 대기 조회하므로 답변이 보고되는 즉시 반영됩니다. Dots는 1.25초 간격으로 읽습니다. 작업 기록과 최종 결과는 로컬 SQLite 평문으로 남습니다. 전용 OS 계정과 암호화된 디스크를 권장합니다. 연결된 앱과 기기의 권한은 각 서비스에서 최소화하세요.
 - 실행 위치는 `BOTHUB_HOME`, 포트는 `BOTHUB_PORT`, `BOTHUB_PEER_PORT`로 변경할 수 있습니다. 신뢰하는 단일 사용자 환경을 전제로 합니다. HTTPS 프록시를 사용할 때는 재시도와 본문·헤더 로그를 끄고 요청 크기 512 KiB 및 요청 빈도 제한을 설정하세요. 브라우저 Origin, 중복 헤더와 중복 JSON 필드를 제한합니다.
@@ -506,7 +507,7 @@ OpenAI Python SDK는 504 `still_running`을 받으면 스스로 다시 보내 �
 
 ## 자동화 패키징 · Cataly 컨트롤 · Mnemopi · Dot 지침 관리
 
-- **원커맨드 초기화 및 상시 실행**: `python3 -B bothub.py init --all`은 소유자/모델 키, Mnemopi 메모리 DB, Portal 디렉터리 및 탐지된 형제 저장소(`Duetomation`, `Musemation`, `Picklimation`, `Keyrimation`, `dotomation`) 기본 라우팅을 한 번에 구성합니다. `python3 -B bothub.py up`으로 허브·포털·subdots·Discord/Slack 브리지를 통합 기동하고, `bothub.py render-service --target launchd|systemd`로 백그라운드 서비스 파일을 생성합니다.
+- **원커맨드 초기화 및 상시 실행**: `python3 -B bothub.py init --all`은 소유자/모델 키, Mnemopi 메모리 DB, Portal 디렉터리 및 탐지된 형제 저장소(`Duetomation`, `Musemation`, `Picklimation`, `Keyrimation`, `Birdomation`, `dotomation`) 기본 라우팅을 한 번에 구성합니다. `python3 -B bothub.py up`으로 허브·포털·subdots·Discord/Slack 브리지를 통합 기동하고, `bothub.py render-service --target launchd|systemd`로 백그라운드 서비스 파일을 생성합니다.
 - **Dotomation 네이티브 연동 및 개인 지침 갱신**: `bothub.py dot status|get|set|append|clear|sync-rules|history|restore` 및 `GET /v1/dots`, `POST /v1/dots/instructions`로 subdots 제어와 Dot 개인 지침을 안전하게 관리합니다(`<!-- dotomation:assignment-rule ... -->` 마커 보존, 0600 이력 백업, Aside 실시간 동기화).
 - **Cataly Discord / Slack 컨트롤 & Web Portal**: `@Bot dot`/`닷지침`(Undo 버튼 포함), `@Bot ask` / `@Bot approve` / `@Bot decide`(`owner` vs `routine` 60초/180초 거버넌스 및 비소유자 ephemeral 차단), `@Bot board`/`#ops` 단일 메시지 PATCH 라이브 보드, `@Bot page`/`vm` 능력 토큰 포털(`/p/<token>`), `@Bot thread done|working`(`✅ ` 제목 접두어), `/superkit on|off` 다단계 자율 실행과 `Done = url ...` 라이브 HTTP 검증, CJK GFM 테이블 렌더링 및 Gateway/Socket Mode를 지원합니다.
 - **OMP Mnemopi SQLite FTS5 메모리**: 각 봇 및 공용 `shared` 메모리를 19-테이블 + FTS5 스키마(`<home>/memories/<bot>.db`)에 축적하며, `bothub.py memory`, `hub_memory_retain|recall|edit`, `/v1/memories*`, `bothub.py omp` 및 `inbox.mjs`의 `ctx.memory.save` 훅을 제공합니다.
