@@ -23,7 +23,7 @@ from providers import (ACCOUNT_ID, GatewayAuthError, Providers, account_configs,
                        gemini_pool, modu_pool, valid_account, _clear_refusal, _secret, _deadline, _read_json)
 
 PRODUCTS = {"duet":"duetomation", "muse":"musemation", "pickle":"picklimation", "keyring":"keyrimation",
-            "dots":"dotomation","gemini":"gemination","gemini-agent":"gemination-agent","modu":"modutomation"}
+            "bird":"birdomation", "dots":"dotomation","gemini":"gemination","gemini-agent":"gemination-agent","modu":"modutomation"}
 NAMES = {v:k for k,v in PRODUCTS.items()} | {k:k for k in PRODUCTS} | {"auto":"auto"}
 NAMES.update({alias: name for name in PRODUCTS for alias in (name+"2api", name.title()+"2api")})
 NAMES.update({
@@ -31,7 +31,7 @@ NAMES.update({
     "gemini-agents": "gemini-agent", "geminiagents": "gemini-agent",
     "geminiagents2api": "gemini-agent", "GeminiAgents2api": "gemini-agent",
 })
-DEVICE_MODELS = ("pickle", "keyring")
+DEVICE_MODELS = ("pickle", "keyring", "bird")
 SINGLES = ("duet", "muse", *DEVICE_MODELS)
 JELLY_POLICIES = ("free_quota_only", "jelly_spend_opt_in")
 BROWSER = re.compile(r"browser:[0-9a-f]{64}")
@@ -157,7 +157,7 @@ HINTS = {
     "unauthorized": "Use the Bearer key issued for this listener.",
     "invalid_idempotency_key": "Send Idempotency-Key with 1 to 96 characters from a-z, A-Z, 0-9 and ._:-.",
     "idempotency_conflict": "This key already holds a different request. Use a new key for a new request.",
-    "unknown_model": "Use dots, duet, muse, pickle, keyring, gemini, gemini-agent, modu, auto, "
+    "unknown_model": "Use dots, duet, muse, pickle, keyring, bird, gemini, gemini-agent, modu, auto, "
                      "a registered peer worker, or an alias listed by GET /v1/models.",
     "route_paused": "Check the job and account at the provider, then resume the route.",
     "accounts_paused": "Check the pool members in owner status. Resume a member after resolving its hold.",
@@ -218,9 +218,11 @@ HINTS = {
     "muse_transport_changed": "Musemation now uses another transport than the job pinned. Nothing was sent. Send it again.",
     "pickle_transport_changed": "Picklimation now uses another transport than the job pinned. Nothing was sent. Send it again.",
     "keyring_transport_changed": "The Keyrimation transport or Jelly policy changed. Check the settings before sending again.",
-    "invalid_device_transport": "The stored route of this job names an unknown Pickle or Keyring device transport.",
+    "bird_transport_changed": "Birdomation now uses another transport than the job pinned. Nothing was sent. Send it again.",
+    "invalid_device_transport": "The stored route of this job names an unknown Pickle, Keyring or Bird device transport.",
     "invalid_pickle_transport": "The stored route of this job names an unknown Picklimation transport.",
     "invalid_keyring_transport": "The stored route of this job names an unknown Keyrimation transport.",
+    "invalid_bird_transport": "The stored route of this job names an unknown Birdomation transport.",
     "late_receipt": "The reply came after the deadline and was not used. Check the provider for that job, "
                     "then resume the held account or route.",
     "restart_without_receipt": "The hub stopped between sending and the receipt. Check the provider for that "
@@ -253,7 +255,7 @@ HINTS = {
     "modu_busy": "Modutomation refused the request because the provider was busy. Send it again later.",
     "modu_rejected": "Modutomation rejected the request as invalid. Change it before sending again.",
     "shared_context_workspace_denied": "Thread posts never reach a job with file access. Send share=false.",
-    "workspace_unsupported": "Only Duet, Muse, Pickle and Keyring connectors support workspace access.",
+    "workspace_unsupported": "Only Duet, Muse, Pickle, Keyring and Bird connectors support workspace access.",
     "write_scope_denied": "Write and exec access require role=worker.",
     "invalid_days": "days must be a whole number from 1 to 90.",
     "manual": "The owner paused this destination. Resume the named route or account after checking it.",
@@ -362,6 +364,7 @@ HINTS = {
     "muse_disabled": "Muse is disabled in config.json. Enable it before connect.",
     "pickle_disabled": "Use connect --only pickle for one session or enable pickle in config.json.",
     "keyring_disabled": "Use connect --only keyring for one session or enable keyring in config.json.",
+    "bird_disabled": "Use connect --only bird for one session or enable bird in config.json.",
     "duet_local_check_failed": "Duetomation's local server did not pass the check. Read its output, then run "
                                "connect again.",
     "muse_local_check_failed": "Musemation's local server did not pass the check. Read its output, then run "
@@ -370,6 +373,8 @@ HINTS = {
                                  "connect again.",
     "keyring_local_check_failed": "Keyrimation's local server did not pass the check. Read its output, then run "
                                   "connect again.",
+    "bird_local_check_failed": "Birdomation's local server did not pass the check. Read its output, then run "
+                               "connect again.",
     "duet_server_stopped": "The Duetomation server that connect started has exited. Read its output, then "
                            "run connect again.",
     "muse_server_stopped": "The Musemation server that connect started has exited. Read its output, then "
@@ -378,12 +383,14 @@ HINTS = {
                              "run connect again.",
     "keyring_server_stopped": "The Keyrimation server that connect started has exited. Read its output, then "
                               "run connect again.",
+    "bird_server_stopped": "The Birdomation server that connect started has exited. Read its output, then "
+                           "run connect again.",
     "connect_requires_owner_key_path": "For connect, key_file of that route in config.json must be the "
                                        "absolute path of the provider's own owner.key.",
     "overlapping_private_storage": "Providers and the hub must each keep their keys in a different folder.",
     "connect_port_collision": "The ports of the hub and of the providers must all differ and lie between 1 "
                               "and 65535.",
-    "invalid_verification_key": "Pass duet, muse, pickle or keyring and a key of 1 to 72 characters from a-z, A-Z, 0-9 and ._:-.",
+    "invalid_verification_key": "Pass duet, muse, pickle, keyring or bird and a key of 1 to 72 characters from a-z, A-Z, 0-9 and ._:-.",
     "verification_route_mismatch": "The job under this key is not an owner request to that provider. Use the "
                                    "key that connect printed.",
     "manual_muse_only": "web-check works for muse only.",
@@ -397,7 +404,7 @@ HINTS = {
     "discord_invalid_id": "Discord ids are numbers of 15 to 20 digits. Copy them with Developer Mode on.",
     "discord_invalid_bot_token": "That does not have the shape of a Discord bot token. Copy it again from "
                                  "the Developer Portal.",
-    "discord_invalid_bot_count": "Choose 1, 4 or 6 in setup, or configure one to seven bots in discord/config.json.",
+    "discord_invalid_bot_count": "Choose 1, 4, 6 or 7 in setup, or configure one to eight bots in discord/config.json.",
     "discord_space_scope": "Check the bot, project members, room parent and owner permissions. Use discord spaces for setup.",
     "discord_space_name": "Use 1–40 letters, digits, underscores or hyphens for project and task names.",
     "discord_space_pending": "Verify the previous creation in Discord and repeat the original spaces, project or task command.",
@@ -405,7 +412,7 @@ HINTS = {
                               "file that setup wrote.",
     "discord_invalid_owner": "The owner id must be your own Discord user, not the bot's id.",
     "discord_invalid_models": "Each bot needs one or more distinct targets out of dots, duet, muse, pickle, "
-                              "keyring, gemini, gemini-agent, modu or auto.",
+                              "keyring, bird, gemini, gemini-agent, modu or auto.",
     "discord_duplicate_bot": "Each bot may be configured once.",
     "discord_duplicate_token": "Two bots share one token. Each bot needs its own.",
     "discord_unsafe_directory": "The hub's home and its discord folder must be yours, with mode 700.",
@@ -535,7 +542,7 @@ HINTS = {
     "slack_invalid_bot_count": "Configure 1 to 4 Slack bots in slack/config.json.",
     "slack_invalid_config": "A bot entry in slack/config.json has missing or unknown fields. Restore the file setup wrote.",
     "slack_invalid_owner": "owner_id must be your own Slack user ID, not the bot user ID.",
-    "slack_invalid_models": "Each bot needs one or more distinct targets out of dots, duet, muse, pickle, keyring, gemini, modu or auto.",
+    "slack_invalid_models": "Each bot needs one or more distinct targets out of dots, duet, muse, pickle, keyring, bird, gemini, gemini-agent, modu or auto.",
     "slack_duplicate_bot": "Each Slack bot user ID may be configured once.",
     "slack_duplicate_token": "Two Slack bots share one token. Each bot needs its own.",
     "slack_unsafe_directory": "The hub's home and its slack folder must be yours, with mode 700.",
@@ -763,7 +770,7 @@ def remote(cfg, path, payload=None, key=None, epoch=None, *, muse_transport=None
         require(dev_model in DEVICE_MODELS and (transport_val == "connector"
                 or isinstance(transport_val, str) and DEVICE.fullmatch(transport_val)),
                 "invalid_device_transport")
-        headers["X-Pickle-Transport" if dev_model == "pickle" else "X-Keyring-Transport"] = transport_val
+        headers[f"X-{dev_model.title()}-Transport"] = transport_val
     if jelly_policy is not None:
         require(device_transport and device_transport[0] == "keyring" and jelly_policy in JELLY_POLICIES,
                 "invalid_keyring_transport")

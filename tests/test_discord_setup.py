@@ -174,3 +174,42 @@ class DiscordSetupTests(unittest.TestCase):
             self.key.write_text(text)
             with self.assertRaisesRegex(Problem, "invalid_bot_token"):
                 ds.load(self.home)
+
+    def test_bird_and_seven_bot_team_presets_and_limits(self):
+        self.assertIn("bird", ds.TEAM_MODELS)
+        self.assertIn("bird", ds.ALLOWED_MODELS)
+        self.create()
+        item = json.loads(self.config.read_bytes())["bots"][0]
+        item["models"] = ["bird", "modu"]
+        self.config.write_text(json.dumps({"bots": [item]}))
+        self.assertEqual(ds.load(self.home)[0].models, ("bird", "modu"))
+
+        for count, expected in (("6", ds.TEAM_MODELS[:6]), ("7", ds.TEAM_MODELS)):
+            home = self.home.with_name(f"team_{count}")
+            n = len(expected)
+            bots = [str(333333333333333330 + i) for i in range(n)]
+            toks = [f"fake.team.{i}." + ("y" * 48) for i in range(n)]
+            answers = [count, OWNER, GUILD, bots[0], CHANNEL]
+            for b in bots[1:]:
+                answers.extend([b, ""])
+            answers.append("SAVE")
+            with prompts(answers, toks):
+                summary = ds.setup(home)
+            self.assertEqual(summary["configured"], n)
+            loaded = ds.load(home)
+            self.assertEqual([b.models for b in loaded], [(m,) for m in expected])
+
+        eight = [dict(item, bot_id=str(444444444444444440 + i), models=[ds.ALLOWED_MODELS[i]])
+                 for i in range(8)]
+        key_dir = self.home / "discord"
+        for i in range(8):
+            k = key_dir / (eight[i]["bot_id"] + ".key")
+            k.write_text(f"fake.eight.{i}." + ("z" * 48) + "\n")
+            k.chmod(0o600)
+        self.config.write_text(json.dumps({"bots": eight}))
+        self.assertEqual(len(ds.load(self.home)), 8)
+
+        nine = eight + [dict(item, bot_id=str(444444444444444448), models=["auto"])]
+        self.config.write_text(json.dumps({"bots": nine}))
+        with self.assertRaisesRegex(Problem, "discord_invalid_bot_count"):
+            ds.load(self.home)

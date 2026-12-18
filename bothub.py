@@ -50,6 +50,7 @@ DEFAULTS = {
     "muse":{"enabled":True,"port":8089,"key_file":"~/.musemation/owner.key"},
     "pickle":{"enabled":False,"port":8085,"key_file":"~/.picklimation/owner.key"},
     "keyring":{"enabled":False,"port":8093,"key_file":"~/.keyrimation/owner.key"},
+    "bird":{"enabled":False,"port":8095,"key_file":"~/.birdomation/owner.key"},
     "dots":{"enabled":False,"socket":"~/.subdots/c.sock","agent":"bothub-worker",
             "dot":"REV","project":"bothub"},
     "gemini":{"enabled":False,"port":8083,"model":"gemini-web",
@@ -464,7 +465,7 @@ def main():
     cmds=ap.add_subparsers(dest="cmd",required=True)
     init_cmd=cmds.add_parser("init",help="Initialize Bot Hub (add --all to configure providers, Mnemopi, and automation defaults).")
     init_cmd.add_argument("--all",action="store_true")
-    setup = cmds.add_parser("setup", help="Install or update all seven products and prepare their local settings.")
+    setup = cmds.add_parser("setup", help="Install or update all eight products and prepare their local settings.")
     cmds.add_parser("update", help="Install the latest stable Bot Hub and its matching products side by side.")
     setup.add_argument("--start", action="store_true", help="Run the prepared services in the foreground.")
     setup.add_argument("--repair", action="store_true", help="Rebuild a clean installation, preserving user state.")

@@ -125,5 +125,40 @@
       "tools/test_dots_pilot.py": "84d102e1be7150d6f5139020fe52bdaa9e03b2ed417a55e4ef6e14cd19243521",
       "tools/test_subdots.py": "26a645ffc127d76756f20518152e9cd699a75db35e971bdf3988be56ee7f7457"
     }
+  },
+  "bird": {
+    "repo": "Birdomation",
+    "commit": "6c86deaee68777f5efa8c9ac612f2a199b919ffe",
+    "files": {
+      "api_product.py": "04f5faee4c37c655082b3cb40ac0afc47be969685ced5298cd1e5ac0530a35f9",
+      "bird2api.py": "3f97dfc7d0e3460eebc730e32b2e0a577fc4d502c078ef8ac61ba7f0682aae48",
+      "bird2cli.py": "cf4f98c520577035af4a7a31fd99c1c665401b69ec7a37451104377e9b013228",
+      "booking.py": "d78c2397fbb010d5a1f8f1ff8cee234d443dfc8558bf933706d2c2a99f77be65",
+      "browser_bridge.py": "55a302c14f0cd767527ea0d1b3baaec445e1d293c98b4c523f5b91ff0d6b5197",
+      "browser_queue.py": "56ca8bb4880452a03ed4b40953cd972ddea9ef5552cb04de44c6cb40dacc51a3",
+      "chat.py": "de196af847551126bc8d8bd54d90737fe8353f9a04fae04d6f60c2ee73e93f4b",
+      "client.py": "cf6ecf0fe0e59aee0a5b9facea11ca48c3d3eaa4e13c4ac0aedda7638692e10e",
+      "config.py": "a299dbe2d76c33c4e4e9c3b6da1aafa26e71a95efb935a7539f2ea250a059970",
+      "connect.py": "ba0798bb2bbd5434a1aa68b60bce99b7e656e10a7b1305b32475e787e971e5a4",
+      "device_bridge.py": "7d3fb43c3563a6e882f2ce594a0a413eb68a039ef06a79e916cd3f146cbef9b9",
+      "device_queue.py": "a9729b7c8b58399532800d030adcdc57e15ad649c54259f816263723010f8a2a",
+      "ledger.py": "647b0189f6b85655d08fe60a43b69530af482cd9c7bb2f229fe8f0bd775579c9",
+      "local_mcp.py": "711849d1acf82578a21b61688bf02c2815c445443ea0ea9044854abbbe1ed21f",
+      "mcp_wire.py": "26cbbef8746a6640f1bcbd5bf704cfca4139f9e3211c9fff343abe75e19f9a3c",
+      "native_input.py": "62c173cd8b6c60c7280075ffc12ab680964d1bb10384837d52813a37f63ae2a9",
+      "native_jxa.py": "8bfa3dff5ab6add65693a5bbf863a31dcb455740113fc3ca3f8040f7ee1b2adf",
+      "naver_proxy.py": "eff047e053109e58bceeeffd843dae219e4e74a1bcc1c9c9572f40868a3c1bb1",
+      "omation_memory.py": "b4764b8884839240330f51c8d942cc27564ac56a07287e82b795cdde39a3f1bb",
+      "omp_profile.py": "864b7f9ac29b39aa4945495e0806d48a576b467d1de676baff88acab4d71fc92",
+      "relay.py": "9605e22ecca5942d79444ff40953f8bce382075e42298d00a6bb2ec3582e4f88",
+      "responses_api.py": "9c91b966963b353f1927ff7599dff083ec931e5e20ae7a55fde3b13ad0df8395",
+      "server.py": "2add6cbbd2b302bfc92e35c420ff180a685bf0f162fad4ce3b0fe7ffd272796a",
+      "service_results.py": "b32f2e7b2d3cfd4b45bdd3cd5516587217ae7935a97ac97af8648311cbf45736",
+      "targets.py": "16347a5c6aefd2e547a2a68f25a3cce39607a679f55bd0c3b50232ef69c1b3b1",
+      "tools/build_release.py": "542cbcdde00ce7974c7706cdc29d2269a694470d36829e03794d5d4b89a70684",
+      "web_turn.py": "6c39a884d9fab736266c785dbed38524dad8b71da587ad848630524ee9fd2a3b",
+      "worker.py": "d1748770071be5789afe72b92dad73051cc47359e920cbe6b3eeec9c5ed7cf2e",
+      "workspace.py": "97791f5d0dfa1c91c1083202c7861d38cccb2387c226c48e00530f5eb92f385d"
+    }
   }
 }

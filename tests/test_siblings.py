@@ -21,6 +21,7 @@ DUET = ROOT / "Duetomation"
 MUSE = ROOT / "Musemation"
 PICKLE = ROOT / "Picklimation"
 KEYRING = ROOT / "Keyrimation"
+BIRD = ROOT / "Birdomation"
 
 
 def confined():
@@ -311,6 +312,20 @@ class SiblingTests(unittest.TestCase):
             done = hub.get("owner", job["id"])
             self.assertEqual((done["state"], done["output"]), ("completed", "키링 확인"))
 
+    @unittest.skipUnless((BIRD / "server.py").is_file(), "requires sibling Birdomation")
+    def test_bird_roundtrip_connector_contract(self):
+        with self.service(BIRD) as (owner, agent):
+            hub = core.Hub(self.root / "hub.sqlite3", core.Routes({"bird": owner}), create=True)
+            job, _ = hub.submit("owner", "b1", {"model": "bird", "prompt": "오늘 네이버 일정 확인해 줘."})
+            hub.step("bird")
+            ticket = self.command(agent, "reserve")
+            proof = {k: ticket[k] for k in ("id", "ticket")}
+            self.assertEqual(self.command(agent, "receive", proof)["input"], "오늘 네이버 일정 확인해 줘.")
+            self.command(agent, "report", {**proof, "outcome": "completed", "output": "버드 확인"})
+            hub.step("bird")
+            done = hub.get("owner", job["id"])
+            self.assertEqual((done["state"], done["output"]), ("completed", "버드 확인"))
+
 
 class SharedParser(unittest.TestCase):
     @unittest.skipUnless((DUET / "chat.py").is_file() and (MUSE / "chat.py").is_file(),
@@ -320,6 +335,6 @@ class SharedParser(unittest.TestCase):
         hub = (Path(__file__).resolve().parents[1] / "chat.py").read_text()
         self.assertEqual(hub.count(ours), 1)
         shared = hub.replace(ours, "from ledger import PROMPT_BYTES, require, valid_text\n")
-        for repo in (DUET, MUSE, PICKLE, KEYRING):
+        for repo in (DUET, MUSE, PICKLE, KEYRING, BIRD):
             if repo in (DUET, MUSE) or (repo / "chat.py").is_file():
                 self.assertEqual((repo / "chat.py").read_text(), shared, repo.name)

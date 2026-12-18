@@ -50,9 +50,9 @@ def synthetic_worker(agent, stop, poll):
 
 def measure(sibling, jobs, poll):
     name = sibling.name.lower()
-    model = "pickle" if "pickle" in name or "picklimation" in name else "keyring" if "keyring" in name or "keyrimation" in name else "duet" if "duet" in name else "muse"
-    env_prefix = {"muse": "MUSEMATION", "duet": "DUETOMATION", "pickle": "PICKLIMATION", "keyring": "KEYRIMATION"}[model]
-    prod = {"muse": "musemation", "duet": "duetomation", "pickle": "picklimation", "keyring": "keyrimation"}[model]
+    model = "bird" if "bird" in name or "birdomation" in name else "pickle" if "pickle" in name or "picklimation" in name else "keyring" if "keyring" in name or "keyrimation" in name else "duet" if "duet" in name else "muse"
+    env_prefix = {"muse": "MUSEMATION", "duet": "DUETOMATION", "pickle": "PICKLIMATION", "keyring": "KEYRIMATION", "bird": "BIRDOMATION"}[model]
+    prod = {"muse": "musemation", "duet": "duetomation", "pickle": "picklimation", "keyring": "keyrimation", "bird": "birdomation"}[model]
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         state = root / "state"
